@@ -11,6 +11,7 @@
 //! Errors are collected (never just the first) and located by file, token
 //! span and JSON pointer.
 
+mod assets;
 mod checks;
 mod doc;
 mod locate;
@@ -19,6 +20,7 @@ mod precheck;
 mod reload;
 mod shorthand;
 
+pub use assets::{AssetConflict, AssetFile};
 pub use reload::Reloaded;
 
 use crate::apply::History;
@@ -134,6 +136,7 @@ pub struct Content {
     pub(crate) history: History,
     pub(crate) ledger: Option<Ledger>,
     pub(crate) conflicts: Vec<Conflict>,
+    pub(crate) asset_conflicts: Vec<AssetConflict>,
     /// `reach[later][earlier]` over overlay positions (see the ledger).
     pub(crate) reach: Vec<Vec<bool>>,
 }

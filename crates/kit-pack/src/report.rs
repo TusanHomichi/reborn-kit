@@ -4,6 +4,7 @@
 
 use crate::constraints::Violation;
 use crate::error::{PatchError, PatchErrorKind, Seg};
+use crate::loader::AssetConflict;
 use crate::manifest::{PackId, PackIdError, PackKind, RelationKind, RelationProblem};
 use crate::provenance::ConflictKind;
 use crate::source::{FileError, RelPath, SourceError};
@@ -157,6 +158,10 @@ pub enum KitPackErrorKind {
         /// The later writer.
         later: PackId,
     },
+    /// Two overlays supply one asset in a way the host's policy refuses
+    /// (by default: neither is ordered after the other and the bytes
+    /// differ, so which one wins depends on load order alone).
+    AssetConflict(AssetConflict),
     /// A post-merge rule failed (dangling reference or exceeded budget).
     Constraint(Violation),
     /// A pack holds content derived from the original release and may not
@@ -373,6 +378,19 @@ impl fmt::Display for KitPackErrorKind {
             } => match earlier {
                 Some(e) => write!(f, "{kind:?} between `{e}` and `{later}`"),
                 None => write!(f, "{kind:?} by `{later}`"),
+            },
+            Self::AssetConflict(c) => match c.kind {
+                ConflictKind::UnorderedFieldConflict => write!(
+                    f,
+                    "`{}` and `{}` both supply asset `{}` and neither loads after the other; \
+                     declare `load_after` on the one that should win",
+                    c.earlier, c.later, c.path
+                ),
+                kind => write!(
+                    f,
+                    "{kind:?} between `{}` and `{}` at asset `{}`",
+                    c.earlier, c.later, c.path
+                ),
             },
             Self::Constraint(v) => write!(f, "{v:?}"),
             Self::DerivedContent { path } => write!(

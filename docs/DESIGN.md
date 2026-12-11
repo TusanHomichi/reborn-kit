@@ -83,6 +83,17 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   overlay's `assets/<path>` replaces (or adds) the asset at `<path>`;
   overlays put patches under `patches/<path>` and game files under declared
   extra directories, and anything else is refused.
+- **Assets.** `Content::asset(path)` names the pack that supplies an asset
+  (the latest layer wins) and its file inside that pack, `<path>` in a root
+  and `assets/<path>` in an overlay, and reads it; a game never spells the
+  two layouts itself. With provenance on, an overlay replacing another
+  overlay's asset is classified like a second write of one field: the same
+  bytes are a redundant write, a pack ordered after the other
+  (`requires`, `load_after`, `load_before`) overrides on purpose, and two
+  unordered packs with different bytes conflict, which the default policy
+  refuses at `load`. Replacing a root's asset is what overlays are for and
+  is never a conflict. `Content::asset_conflicts` lists every
+  classification.
 - **Open families.** A family is closed by default: a patch for a member
   the root does not ship is `UnknownPatchTarget`. `open_family` lets
   overlays add members. A file under `patches/<dir>/` with no root member is
