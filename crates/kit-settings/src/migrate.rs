@@ -38,9 +38,13 @@ pub struct MigrationContext {
 }
 
 impl MigrationContext {
-    /// The pack whose id is `raw`, or whose path ends with `raw`.
+    /// The pack whose id is `raw`, or whose path ends with `raw`. A blank
+    /// `raw` names no pack.
     #[must_use]
     pub fn find(&self, raw: &str) -> Option<&KnownPack> {
+        if raw.trim().is_empty() {
+            return None;
+        }
         self.packs
             .iter()
             .find(|p| p.id.as_str() == raw)
@@ -98,6 +102,20 @@ pub enum RunError {
     Decode(DecodeError),
     /// The layout decoded but cannot be migrated.
     Migration(MigrationError),
+    /// Older than the oldest version the chain reads.
+    TooOld {
+        /// Version asked for.
+        found: u32,
+        /// Oldest version in the chain.
+        oldest: u32,
+    },
+    /// Newer than the chain's final version.
+    TooNew {
+        /// Version asked for.
+        found: u32,
+        /// Newest version in the chain.
+        newest: u32,
+    },
 }
 
 impl<T: DeserializeOwned + 'static> Chain<T> {
@@ -151,17 +169,30 @@ impl<T: 'static> Chain<T> {
     }
 
     /// Decodes `node` as `version` and migrates it to `T`, returning the
-    /// keys a lenient decode dropped. `version` must be within the chain.
+    /// keys a lenient decode dropped.
     ///
     /// # Errors
     ///
-    /// The file does not match its version's layout, or a step refused it.
+    /// `version` is outside the chain, the file does not match its
+    /// version's layout, or a step refused it.
     pub fn run(
         &self,
         version: u32,
         node: &JsonNode,
         cx: &MigrationContext,
     ) -> Result<(T, Vec<JsonPointer>), RunError> {
+        if version < self.first {
+            return Err(RunError::TooOld {
+                found: version,
+                oldest: self.first,
+            });
+        }
+        if version > self.current() {
+            return Err(RunError::TooNew {
+                found: version,
+                newest: self.current(),
+            });
+        }
         let index = usize::try_from(version - self.first).expect("index fits");
         let (mut value, dropped) = (self.decoders[index])(node).map_err(RunError::Decode)?;
         for step in &self.steps[index..] {
