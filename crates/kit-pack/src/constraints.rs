@@ -26,6 +26,7 @@ pub struct Contributor {
 
 /// A post-merge violation.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Violation {
     /// A reference to a record that does not exist after merge.
     DanglingRef {

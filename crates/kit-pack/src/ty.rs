@@ -426,6 +426,10 @@ pub enum SpecProblem {
     /// A read-only or capability field inside a nullable value: a mod could
     /// null it, and writing it back would need the field it may not write.
     UnwritableInNullable,
+    /// An optional field whose value needs a field a mod may not write (a
+    /// required read-only or capability field with no declared default):
+    /// a mod could `$unset` it, and no `$replace` could write it back.
+    UnwritableInOptional,
     /// A declared default that does not decode as its field's type.
     BadDefault,
 }

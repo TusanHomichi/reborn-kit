@@ -134,6 +134,9 @@ impl V<'_> {
                 return Err(self.fail(SpecProblem::BadFieldName));
             }
             self.at.push(name.clone());
+            if !f.required && unrestorable(&f.ty) {
+                return Err(self.fail(SpecProblem::UnwritableInOptional));
+            }
             self.check(&f.ty)?;
             if let Some(default) = &f.default {
                 self.check_default(&f.ty, default)?;
@@ -308,6 +311,27 @@ fn has_unwritable(ty: &Ty) -> bool {
             Rows::Uniform(row) => has_unwritable(row),
             Rows::BySlot(classes) => classes.iter().any(|c| has_unwritable(&c.row)),
         },
+        _ => false,
+    }
+}
+
+/// Whether a complete value of `ty` written by a patch needs a field some
+/// mod may not write: a required read-only or capability field without a
+/// default, directly or inside a required struct or union field. Nullable
+/// values are refused whole ([`SpecProblem::UnwritableInNullable`]).
+fn unrestorable(ty: &Ty) -> bool {
+    let fields = |st: &StructTy| {
+        st.fields.values().any(|f| {
+            f.required
+                && match f.access {
+                    Access::Write => unrestorable(&f.ty),
+                    Access::ReadOnly | Access::Capability(_) => f.default.is_none(),
+                }
+        })
+    };
+    match ty {
+        Ty::Struct(st) => fields(st),
+        Ty::Union(u) => u.variants.values().any(fields),
         _ => false,
     }
 }

@@ -83,6 +83,7 @@ pub enum Expected {
 
 /// Why a decode, parse, apply, or diff step failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PatchErrorKind {
     // Shape errors: a Draft 2020-12 patch schema rejects these too.
     /// Input bytes are not JSON.

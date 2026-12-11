@@ -51,6 +51,7 @@ impl Recorder for Off {
 
 /// How two mods' writes to overlapping paths relate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum ConflictKind {
     /// Different writes, and neither mod depends on the other: the result
     /// depends on load order alone.

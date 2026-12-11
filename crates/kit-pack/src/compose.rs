@@ -226,6 +226,7 @@ pub struct ModInput {
 
 /// Why a mod set could not compose.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ComposeError {
     /// Two mods share an id.
     DuplicateModId(String),
