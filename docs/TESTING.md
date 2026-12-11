@@ -7,18 +7,24 @@
   deterministic and independent edits commute or conflict; the byte and
   value entry points never panic.
 - **Semantics** (`semantics.rs`, `deletes.rs`, `replace.rs`, `defaults.rs`,
-  `encodings.rs`, `conflicts.rs`): engine rules by example, each asserting the
-  typed error and path the rule promises.
-- **Loader** (`loader.rs`, `post_merge.rs`, `content_api.rs`, `reload.rs`):
-  each file parsed once, lazy documents untouched until asked for, errors
-  located in the file an author fixes, and post-merge constraints only over
-  a whole merged state.
+  `encodings.rs`, `conflicts.rs`, `patch_edges.rs`): engine rules by
+  example, each asserting the typed error and path the rule promises.
+- **Loader** (`loader.rs`, `post_merge.rs`, `content_api.rs`, `reload.rs`,
+  `byte_order_marks.rs`): each file parsed once, lazy documents untouched
+  until asked for, errors located in the file an author fixes, and
+  post-merge constraints only over a whole merged state.
+- **Lazy documents and families** (`lazy_refs.rs`, `lazy_conflicts.rs`,
+  `open_families.rs`, `footprint.rs`): references out of lazy documents
+  checked when they compose, unordered conflicts refused at `load` without
+  parsing a lazy base, mod-added family members, and a property test that
+  whatever the mount-time conflict check refuses, composition refuses too.
 - **Packs** (`manifest_and_spec.rs`, `share_and_saves.rs`): manifests and
   content specs refuse inconsistencies with located errors; what a pack
   touched decides its save scope and whether it may be shared.
-- **Resolver** (`resolver_matrix.rs`): the matrix in
+- **Resolver** (`resolver_matrix.rs`, `resolver_edges.rs`): the matrix in
   [DESIGN.md](DESIGN.md#resolver) is generated from the resolver and must
-  match the committed table.
+  match the committed table; the edges file covers rules naming their own
+  pack, no root, mutual conflicts and rows of a plan that is not ready.
 - **Schemas** (`schema_equiv.rs`): the generated Draft 2020-12 patch
   schemas and the runtime parser agree on generated valid patches and on
   single mutations of them. A schema sees one file, so the merged-directory
@@ -26,8 +32,12 @@
 - **Consumers** (`kit-test-consumers`): three differently shaped games use
   only the public API, so a seam that leaks one game's shape fails to
   compile or to test for another.
-- **Settings** (`kit-settings/tests/settings.rs`): fail-closed loading,
-  atomic saves, backups that never overwrite, and the migration chain.
+- **Settings** (`kit-settings/tests/settings.rs`, `edges.rs`): fail-closed
+  loading, atomic saves, backups that never overwrite, and the migration
+  chain, including versions outside it and a damaged file behind a symlink.
+- **Diagnostics** (`kit-diag/tests/edges.rs`): every string escape, `\u`
+  escapes and surrogate pairs, and strict decoding of unknown fields and
+  malformed enums.
 
 ## Mutation testing [local]
 
@@ -70,4 +80,4 @@ search), so the suite does notice it. The ten survivors left:
 | `resolve_target`, `write_atomic`, `move_to_backup_with`: a non-`NotFound` metadata error taken as `NotFound` | A later step meets the same I/O error, so the save still fails and writes nothing. |
 | `write_atomic`: no directory check | Loading already locks a directory at the path; renaming onto one fails with the same kind. |
 | `write_atomic`: removing the temporary file after success too | The rename already moved it; the ignored removal error is the only effect. |
-| `sync_dir` skipped | Durability against power loss; no test can observe it without fault injection. |
+| `sync_dir` skipped | Skipping a sync that would succeed is unobservable; a failing one is injected and reported as a `SaveWarning` (`file.rs` and `store.rs` unit tests). |
