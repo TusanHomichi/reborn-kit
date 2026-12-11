@@ -12,8 +12,8 @@ use kit_pack::num::FloatPolicy;
 use kit_pack::source::SourceErrorKind;
 use kit_pack::source::{ContainerFormat, MemorySource, PackSource, RelPath, SourceError};
 use kit_pack::ty::{
-    Budget, DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, SlotClass, StructTy,
-    TableSpec, Ty,
+    Budget, BudgetPart, DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, SlotClass,
+    StructTy, TableSpec, Ty,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -199,9 +199,8 @@ pub fn pack_spec() -> PackSpec {
             ),
         ]),
         budgets: vec![Budget {
-            table: "squads".into(),
-            field: "player_name".into(),
-            per_record: 1,
+            name: "player names".into(),
+            parts: vec![BudgetPart::field("squads", "player_name", 1)],
             max_bytes: NAME_BUDGET,
         }],
     }

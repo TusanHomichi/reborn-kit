@@ -167,6 +167,9 @@ impl V<'_> {
     }
 
     fn check_table(&mut self, t: &TableSpec) -> Result<(), SpecError> {
+        if t.max_rows.is_some_and(|max| max < t.min_rows) {
+            return Err(self.fail(SpecProblem::BadRowCount));
+        }
         let key_ok = !t.key.0.is_empty()
             && t.key.0.iter().all(|a| match a {
                 AtomTy::Int { digits } => (1..=15).contains(digits),
@@ -275,27 +278,56 @@ pub(crate) fn validate_spec_with(
         seen.insert(name);
     }
     for b in &spec.budgets {
-        let Some(loc) = named.get(b.table.as_str()) else {
+        if b.parts.is_empty() {
             return Err(SpecError {
-                at: vec![b.table.clone()],
-                problem: SpecProblem::BadTableName,
+                at: vec![b.name.clone()],
+                problem: SpecProblem::BadBudget,
             });
-        };
-        let field_is_str = match &loc.ty.rows {
-            Rows::Uniform(Ty::Struct(st)) => st
-                .fields
-                .get(&b.field)
-                .is_some_and(|f| matches!(f.ty, Ty::Str { .. })),
-            _ => false,
-        };
-        if !field_is_str {
-            return Err(SpecError {
-                at: vec![b.table.clone(), b.field.clone()],
-                problem: SpecProblem::BadTableName,
-            });
+        }
+        for part in &b.parts {
+            let Some(loc) = named.get(part.table.as_str()) else {
+                return Err(SpecError {
+                    at: vec![b.name.clone(), part.table.clone()],
+                    problem: SpecProblem::BadTableName,
+                });
+            };
+            let leaf = match &loc.ty.rows {
+                Rows::Uniform(row) => measured(row, &part.path),
+                Rows::BySlot(_) => None,
+            };
+            if !matches!(leaf, Some(Ty::Str { .. })) {
+                let mut at = vec![b.name.clone(), part.table.clone()];
+                at.extend(part.path.iter().cloned());
+                return Err(SpecError {
+                    at,
+                    problem: SpecProblem::BadBudget,
+                });
+            }
         }
     }
     Ok(())
+}
+
+/// The type a budget measures at `path` from a row of type `row`: struct
+/// fields by name, through nullable values, nested tables (uniform rows),
+/// lists and sets.
+fn measured<'t>(row: &'t Ty, path: &[String]) -> Option<&'t Ty> {
+    fn through(ty: &Ty) -> Option<&Ty> {
+        match ty {
+            Ty::Nullable(inner) | Ty::Set(inner) | Ty::List { item: inner, .. } => through(inner),
+            Ty::Table(t) => match &t.rows {
+                Rows::Uniform(row) => through(row),
+                Rows::BySlot(_) => None,
+            },
+            ty => Some(ty),
+        }
+    }
+    let mut ty = through(row)?;
+    for field in path {
+        let Ty::Struct(st) = ty else { return None };
+        ty = through(&st.fields.get(field)?.ty)?;
+    }
+    Some(ty)
 }
 
 fn count_names(spec: &PackSpec, count: &mut usize) {

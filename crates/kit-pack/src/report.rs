@@ -392,7 +392,7 @@ impl fmt::Display for KitPackErrorKind {
                     c.earlier, c.later, c.path
                 ),
             },
-            Self::Constraint(v) => write!(f, "{v:?}"),
+            Self::Constraint(v) => write!(f, "{v}"),
             Self::DerivedContent { path } => write!(
                 f,
                 "`{path}` is derived from the original release; export needs the derived-content opt-in"

@@ -1,10 +1,11 @@
-//! Post-merge checks that only make sense once every mod has applied:
-//! typed cross-references and cross-record aggregate budgets.
+//! Checks that only make sense once mods have applied: typed
+//! cross-references and byte budgets over every eager document, row
+//! counts of each composed table, and a game's own rules.
 
 use crate::apply::History;
 use crate::compose::Pack;
 use crate::error::Seg;
-use crate::key::Key;
+use crate::key::{Atom, Key};
 use crate::node::{Node, Table};
 use crate::num::{FloatPolicy, FloatWidth};
 use crate::provenance::Ledger;
@@ -12,11 +13,11 @@ use crate::ty::{PackSpec, TableLoc, Ty, named_tables};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// A record that contributes to a budget.
+/// A string that contributes to a budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contributor {
-    /// Record key.
-    pub key: Key,
+    /// Where the string is.
+    pub at: Vec<Seg>,
     /// Bytes it uses, overhead included.
     pub bytes: u64,
     /// Mod whose write determined the field; `None` means base data, or
@@ -39,19 +40,67 @@ pub enum Violation {
         /// Mod that deleted the target, if one did.
         deleted_by: Option<String>,
     },
-    /// An aggregate budget exceeded.
+    /// A byte budget exceeded.
     BudgetExceeded {
-        /// Table.
-        table: String,
-        /// Field.
-        field: String,
+        /// The budget's name.
+        budget: String,
         /// Bytes used.
         total: u64,
         /// Limit.
         max: u64,
-        /// Every contributing record, largest first.
+        /// Every contributing string, largest first.
         contributors: Vec<Contributor>,
     },
+    /// A composed table holding fewer or more rows than its spec allows.
+    RowCount {
+        /// Where the table is.
+        at: Vec<Seg>,
+        /// Rows it holds.
+        rows: usize,
+        /// Fewest allowed.
+        min: u32,
+        /// Most allowed, if limited.
+        max: Option<u32>,
+    },
+    /// A game's own rule failed ([`crate::loader::Rule`]).
+    Rule {
+        /// Where.
+        at: Vec<Seg>,
+        /// What is wrong, in the rule's words.
+        message: String,
+    },
+}
+
+impl std::fmt::Display for Violation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DanglingRef {
+                table,
+                key,
+                deleted_by,
+                ..
+            } => {
+                write!(f, "`{table}` has no `{}`", key.name())?;
+                match deleted_by {
+                    Some(by) => write!(f, " (`{by}` deleted it)"),
+                    None => Ok(()),
+                }
+            }
+            Self::BudgetExceeded {
+                budget, total, max, ..
+            } => write!(f, "budget `{budget}` needs {total} bytes, over its {max}"),
+            Self::RowCount { rows, min, max, .. } => {
+                let s = if *rows == 1 { "" } else { "s" };
+                write!(f, "the table has {rows} row{s}, ")?;
+                match max {
+                    Some(max) if max == min => write!(f, "not {min}"),
+                    Some(max) => write!(f, "not {min} to {max}"),
+                    None => write!(f, "fewer than {min}"),
+                }
+            }
+            Self::Rule { message, .. } => f.write_str(message),
+        }
+    }
 }
 
 /// Inputs for [`check`].
@@ -238,43 +287,142 @@ pub(crate) fn check_with(cx: &CheckCx<'_>, members: Members<'_>) -> Vec<Violatio
         }
     }
     for b in &cx.spec.budgets {
-        let Some(loc) = named.get(b.table.as_str()) else {
-            continue;
-        };
-        let Some(table) = table_at(cx.pack, loc) else {
-            continue;
-        };
-        let base_path = table_path(loc);
         let mut contributors = Vec::new();
-        for (key, row) in &table.rows {
-            let Node::Struct(m) = row else { continue };
-            let Some(Node::Prim(Value::String(s))) = m.get(&b.field) else {
+        for part in &b.parts {
+            let Some(loc) = named.get(part.table.as_str()) else {
                 continue;
             };
-            let mut path = base_path.clone();
-            path.push(Seg::Key(key.clone()));
-            path.push(Seg::Field(b.field.clone()));
-            let writer = cx
-                .ledger
-                .and_then(|l| l.last_writer(&path))
-                .and_then(name_of);
-            contributors.push(Contributor {
-                key: key.clone(),
-                bytes: s.len() as u64 + b.per_record,
-                writer,
-            });
+            // An absent optional document holds nothing to count.
+            let Some(table) = table_at(cx.pack, loc) else {
+                continue;
+            };
+            let mut found = Vec::new();
+            let mut at = table_path(loc);
+            for (key, row) in &table.rows {
+                at.push(Seg::Key(key.clone()));
+                measure(row, &part.path, &mut at, &mut found);
+                at.pop();
+            }
+            contributors.extend(found.into_iter().map(|(at, len)| {
+                let writer = cx.ledger.and_then(|l| l.last_writer(&at)).and_then(name_of);
+                Contributor {
+                    at,
+                    bytes: len + part.per_value,
+                    writer,
+                }
+            }));
         }
         let total: u64 = contributors.iter().map(|c| c.bytes).sum();
         if total > b.max_bytes {
-            contributors.sort_by(|a, c| c.bytes.cmp(&a.bytes).then_with(|| a.key.cmp(&c.key)));
+            contributors.sort_by(|a, c| c.bytes.cmp(&a.bytes).then_with(|| a.at.cmp(&c.at)));
             out.push(Violation::BudgetExceeded {
-                table: b.table.clone(),
-                field: b.field.clone(),
+                budget: b.name.clone(),
                 total,
                 max: b.max_bytes,
                 contributors,
             });
         }
     }
+    out
+}
+
+/// Every string `path` reaches from `node` (a table's rows, a list's
+/// items and a set's elements each in turn), with its UTF-8 length.
+fn measure(node: &Node, path: &[String], at: &mut Vec<Seg>, out: &mut Vec<(Vec<Seg>, u64)>) {
+    match node {
+        Node::Table(t) => {
+            for (key, row) in &t.rows {
+                at.push(Seg::Key(key.clone()));
+                measure(row, path, at, out);
+                at.pop();
+            }
+        }
+        Node::List(items) => {
+            for (i, item) in items.iter().enumerate() {
+                at.push(Seg::Index(i));
+                measure(item, path, at, out);
+                at.pop();
+            }
+        }
+        Node::Set(atoms) if path.is_empty() => {
+            for atom in atoms {
+                if let Atom::Str(s) = atom {
+                    let mut here = at.clone();
+                    here.push(Seg::Elem(atom.clone()));
+                    out.push((here, s.len() as u64));
+                }
+            }
+        }
+        Node::Prim(Value::String(s)) if path.is_empty() => out.push((at.clone(), s.len() as u64)),
+        Node::Struct(fields) => {
+            if let Some((field, rest)) = path.split_first()
+                && let Some(child) = fields.get(field)
+            {
+                at.push(Seg::Field(field.clone()));
+                measure(child, rest, at, out);
+                at.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every table of document `doc` (root type `root`, composed as `node`),
+/// nested ones in each row included, holding fewer or more rows than its
+/// spec allows.
+pub(crate) fn row_counts(doc: &str, root: &Ty, node: &Node) -> Vec<Violation> {
+    fn walk(ty: &Ty, node: &Node, at: &mut Vec<Seg>, out: &mut Vec<Violation>) {
+        match (ty, node) {
+            (Ty::Nullable(inner), n) => walk(inner, n, at, out),
+            (Ty::Struct(st), Node::Struct(m)) => {
+                for (k, child) in m {
+                    if let Some(f) = st.fields.get(k) {
+                        at.push(Seg::Field(k.clone()));
+                        walk(&f.ty, child, at, out);
+                        at.pop();
+                    }
+                }
+            }
+            (Ty::Union(u), Node::Struct(m)) => {
+                for (k, child) in m {
+                    if let Some(f) = u.field(k) {
+                        at.push(Seg::Field(k.clone()));
+                        walk(&f.ty, child, at, out);
+                        at.pop();
+                    }
+                }
+            }
+            (Ty::List { item, .. }, Node::List(items)) => {
+                for (i, child) in items.iter().enumerate() {
+                    at.push(Seg::Index(i));
+                    walk(item, child, at, out);
+                    at.pop();
+                }
+            }
+            (Ty::Table(t), Node::Table(table)) => {
+                let rows = table.rows.len();
+                let few = rows < t.min_rows as usize;
+                let many = t.max_rows.is_some_and(|max| rows > max as usize);
+                if few || many {
+                    out.push(Violation::RowCount {
+                        at: at.clone(),
+                        rows,
+                        min: t.min_rows,
+                        max: t.max_rows,
+                    });
+                }
+                for (key, row) in &table.rows {
+                    if let Some(row_ty) = t.row_ty(key) {
+                        at.push(Seg::Key(key.clone()));
+                        walk(row_ty, row, at, out);
+                        at.pop();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, node, &mut vec![Seg::Doc(doc.to_owned())], &mut out);
     out
 }

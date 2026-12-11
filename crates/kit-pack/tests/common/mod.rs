@@ -18,8 +18,8 @@ use kit_pack::num::{FloatPolicy, FloatWidth};
 use kit_pack::provenance::Off;
 use kit_pack::testkit::generate::{Gen, Rng};
 use kit_pack::ty::{
-    Budget, DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, SlotClass, StructTy,
-    TableSpec, Ty, UnionTy, validate_spec,
+    Budget, BudgetPart, DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, SlotClass,
+    StructTy, TableSpec, Ty, UnionTy, validate_spec,
 };
 use proptest::test_runner::Config;
 use serde_json::{Value, json};
@@ -361,9 +361,8 @@ pub fn spec(floats: FloatPolicy) -> PackSpec {
     let spec = PackSpec {
         docs,
         budgets: vec![Budget {
-            table: "squads".into(),
-            field: "player_name".into(),
-            per_record: 1,
+            name: "player names".into(),
+            parts: vec![BudgetPart::field("squads", "player_name", 1)],
             max_bytes: 40,
         }],
     };

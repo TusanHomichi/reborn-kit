@@ -229,6 +229,24 @@ impl Ledger {
             .map(|r| r.mod_ix)
     }
 
+    /// The mod whose write last decided anything at `path`, above it or
+    /// below it: who to blame for a finding about a whole row or table.
+    #[must_use]
+    pub fn last_writer_within(&self, path: &[Seg]) -> Option<u32> {
+        let above = (0..path.len()).filter_map(|n| self.entries.get(&path[..n]));
+        // Paths extending `path` sort right after it.
+        let at_or_below = self
+            .entries
+            .range(path.to_vec()..)
+            .take_while(|(k, _)| k.starts_with(path))
+            .map(|(_, recs)| recs);
+        above
+            .chain(at_or_below)
+            .flatten()
+            .max_by_key(|r| r.seq)
+            .map(|r| r.mod_ix)
+    }
+
     /// The latest write at `path` or at an ancestor of it, with whether it
     /// is at `path` itself: what decided the value there, if any write did.
     pub(crate) fn decided(&self, path: &[Seg]) -> Option<(bool, &WriteRec)> {

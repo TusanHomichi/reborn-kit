@@ -318,19 +318,42 @@ pub struct DocSpec {
     pub layout: Layout,
 }
 
-/// Cross-record aggregate byte budget: the summed UTF-8 length of `field`
-/// over every record of `table`, plus `per_record` for each record holding
-/// the field, must not exceed `max_bytes`.
+/// A byte budget over strings in eagerly loaded tables: the summed UTF-8
+/// length of every string its parts reach, plus each part's `per_value`
+/// for each string, must not exceed `max_bytes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Budget {
-    /// Table name.
-    pub table: String,
-    /// String field measured.
-    pub field: String,
-    /// Bytes added per contributing record (pointer, terminator).
-    pub per_record: u64,
+    /// Name reported when the budget is exceeded.
+    pub name: String,
+    /// What counts toward it.
+    pub parts: Vec<BudgetPart>,
     /// Limit.
     pub max_bytes: u64,
+}
+
+/// The strings one table contributes to a [`Budget`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetPart {
+    /// Named table whose rows are measured.
+    pub table: String,
+    /// Field names from a row to the measured strings. A nested table,
+    /// list or set reached along the way counts each of its rows, items
+    /// or elements.
+    pub path: Vec<String>,
+    /// Bytes added per string measured (pointer, terminator).
+    pub per_value: u64,
+}
+
+impl BudgetPart {
+    /// The strings of field `field` of every row of `table`.
+    #[must_use]
+    pub fn field(table: &str, field: &str, per_value: u64) -> Self {
+        Self {
+            table: table.to_owned(),
+            path: vec![field.to_owned()],
+            per_value,
+        }
+    }
 }
 
 /// Everything declarative a game tells the engine.
@@ -445,6 +468,9 @@ pub enum SpecProblem {
     EmptyCharset,
     /// A table whose fewest rows exceed its most.
     BadRowCount,
+    /// A budget with no parts, or a part whose path does not lead from a
+    /// row to strings.
+    BadBudget,
 }
 
 mod validate;
