@@ -5,6 +5,7 @@ use crate::manifest::{PackId, PackKind, Relations};
 use crate::report::KitPackError;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// One saved mod-list entry, in the player's order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,10 +51,14 @@ impl ModInfo {
 pub enum Candidate {
     /// A pack whose manifest validated.
     Valid(ModInfo),
-    /// A pack candidate that failed to open.
+    /// A pack candidate that failed to open: it never loads and never
+    /// blocks the plan.
     Invalid {
         /// Where it was found.
         source: String,
+        /// The id its `mod.json` claims, if readable (see
+        /// [`DiscoveryEntry::Invalid`](crate::discovery::DiscoveryEntry::Invalid)).
+        id: Option<PackId>,
         /// Why.
         error: KitPackError,
     },
@@ -71,9 +76,13 @@ pub enum Strategy {
 /// Resolver input.
 #[derive(Debug, Clone, Copy)]
 pub struct ResolveInput<'a> {
-    /// Root used when no total conversion is enabled (base, else sandbox).
-    pub default_root: Option<&'a ModInfo>,
-    /// Everything discovered under `mods/`.
+    /// Every root the game ships (its base and sandbox packs), whether or
+    /// not it is the default: a mod or another root sharing one's id is a
+    /// [`PlanError::DuplicateId`] without the caller listing it twice.
+    pub roots: &'a [ModInfo],
+    /// Which of `roots` loads when no total conversion is enabled.
+    pub default_root: Option<&'a PackId>,
+    /// Every discovered mod candidate.
     pub candidates: &'a [Candidate],
     /// The player's saved entries.
     pub entries: &'a [ModEntry],
@@ -123,6 +132,12 @@ pub enum Adjustment {
         /// Pack id.
         id: PackId,
     },
+    /// A total conversion not in the saved entries was found and left
+    /// disabled: enabling it replaces the root, so only the player does.
+    NewModDisabled {
+        /// Pack id.
+        id: PackId,
+    },
     /// A new pack was placed to satisfy a rule (player order untouched).
     NewModPlaced {
         /// Pack id.
@@ -164,6 +179,8 @@ pub enum MissingProblem {
     },
     /// A root cannot require a pack (nothing loads before a root).
     RootCannotRequire,
+    /// Only a candidate whose `mod.json` failed claims the id.
+    Invalid,
 }
 
 /// An unmet `requires` entry.
@@ -190,18 +207,23 @@ pub struct Conflict {
     pub range: VersionReq,
 }
 
+/// A candidate whose `mod.json` failed (fix or remove it). It is
+/// isolated: it never loads and never blocks the plan.
+#[derive(Debug, Clone)]
+pub struct InvalidPack {
+    /// Where it was found.
+    pub source: String,
+    /// The id it claims, if readable.
+    pub id: Option<PackId>,
+    /// Why.
+    pub error: KitPackError,
+}
+
 /// Errors no reordering can fix.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum PlanError {
-    /// A candidate whose `mod.json` failed (fix or remove it).
-    InvalidPack {
-        /// Where it was found.
-        source: String,
-        /// Why.
-        error: KitPackError,
-    },
-    /// Two candidates share an id; neither loads.
+    /// Two packs (mods or roots) share an id; none of them loads.
     DuplicateId {
         /// The id.
         id: PackId,
@@ -217,6 +239,11 @@ pub enum PlanError {
     },
     /// No root is available.
     NoRoot,
+    /// [`ResolveInput::default_root`] names no pack of `roots`.
+    UnknownRoot {
+        /// The id named.
+        id: PackId,
+    },
     /// More than one total conversion is enabled.
     MultipleTotalConversions {
         /// The enabled total conversions.
@@ -274,7 +301,8 @@ pub enum RowState {
     Duplicate,
     /// A root kind found in `mods/`.
     Misplaced,
-    /// `mod.json` failed.
+    /// `mod.json` failed (a saved entry keeps its place; otherwise listed
+    /// last).
     Invalid,
 }
 
@@ -304,7 +332,8 @@ pub struct ResolvedPlan {
     pub root: Option<PackId>,
     /// Root then overlays, in load order (empty unless `Ready`).
     pub load_order: Vec<PackId>,
-    /// Normalized entries to persist (new packs added, stale ones dropped).
+    /// Normalized entries to persist (new packs added, stale ones dropped;
+    /// an entry whose pack is invalid is kept, with its flag and place).
     pub entries: Vec<ModEntry>,
     /// Rows to display, in entry order, invalid candidates last.
     pub rows: Vec<PlanRow>,
@@ -320,4 +349,79 @@ pub struct ResolvedPlan {
     pub missing: Vec<MissingDependency>,
     /// Errors no reorder can fix.
     pub errors: Vec<PlanError>,
+    /// Candidates whose `mod.json` failed: never loaded, never blocking.
+    pub invalid: Vec<InvalidPack>,
 }
+
+impl EdgeKind {
+    /// The relation (or `player_order`) as written in `mod.json`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requires => "requires",
+            Self::LoadAfter => "load_after",
+            Self::LoadBefore => "load_before",
+            Self::PlayerOrder => "player_order",
+        }
+    }
+}
+
+impl fmt::Display for Edge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} before {} ({})",
+            self.from,
+            self.to,
+            self.kind.as_str()
+        )
+    }
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateId { id, sources } => write!(
+                f,
+                "{} packs declare the id `{id}` ({}); none of them loads",
+                sources.len(),
+                sources.join(", ")
+            ),
+            Self::RootInMods { id, kind } => write!(
+                f,
+                "`{id}` is a {kind} pack, which ships with the game and cannot be installed as a mod"
+            ),
+            Self::NoRoot => f.write_str(
+                "no root pack is available: the game's data is missing and no total conversion is enabled",
+            ),
+            Self::UnknownRoot { id } => {
+                write!(f, "the default root `{id}` is not one of the game's roots")
+            }
+            Self::MultipleTotalConversions { ids } => {
+                let ids: Vec<&str> = ids.iter().map(PackId::as_str).collect();
+                write!(
+                    f,
+                    "{} total conversions are enabled ({}); enable at most one",
+                    ids.len(),
+                    ids.join(", ")
+                )
+            }
+            Self::LoadBeforeRoot { id, root } => write!(
+                f,
+                "`{id}` declares load_before `{root}`, but the root always loads first"
+            ),
+            Self::RuleCycle { edges } => {
+                f.write_str("the load rules form a cycle: ")?;
+                for (i, edge) in edges.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{edge}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}

@@ -184,13 +184,13 @@ fn rows_cover_every_candidate_with_a_state() {
                 m.id
             );
         }
-        for source in &s.invalid {
-            let row = b
-                .rows
-                .iter()
-                .find(|r| r.source == *source)
-                .expect("invalid row");
-            assert_eq!(row.state, RowState::Invalid);
+        for (source, claims) in &s.invalid {
+            let rows: Vec<_> = b.rows.iter().filter(|r| r.source == *source).collect();
+            let [row] = rows.as_slice() else {
+                panic!("{}: one row for {source}: {rows:?}", s.name)
+            };
+            assert_eq!(row.state, RowState::Invalid, "{}", s.name);
+            assert_eq!(row.id, claims.map(id), "{}", s.name);
         }
     }
     let s = scenarios()

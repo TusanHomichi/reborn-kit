@@ -133,6 +133,23 @@ impl PackKind {
     pub const fn is_root(self) -> bool {
         !matches!(self, Self::Overlay)
     }
+
+    /// The kind as written in `mod.json`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Sandbox => "sandbox",
+            Self::TotalConversion => "total_conversion",
+            Self::Overlay => "overlay",
+        }
+    }
+}
+
+impl fmt::Display for PackKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// The four manifest relations the resolver understands.

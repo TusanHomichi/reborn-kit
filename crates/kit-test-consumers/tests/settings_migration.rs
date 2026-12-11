@@ -186,7 +186,8 @@ fn cartridge_v2_entries_resolve_without_new_pack_surprises() {
     let candidates: Vec<Candidate> = mods.iter().cloned().map(Candidate::Valid).collect();
     let plan = resolve(
         &ResolveInput {
-            default_root: Some(root),
+            roots: std::slice::from_ref(root),
+            default_root: Some(&root.id),
             candidates: &candidates,
             entries: &loaded.settings.mods.entries,
         },

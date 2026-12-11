@@ -8,7 +8,11 @@
 //! silently: a violation is *refused* with a suggestion.
 //!
 //! Owner decisions encoded here:
-//! - a pack newly dropped into `mods/` starts enabled;
+//! - a pack newly dropped into `mods/` starts enabled, except a total
+//!   conversion, which would replace the root and starts disabled;
+//! - a candidate whose `mod.json` failed is isolated: it never loads and
+//!   never blocks the other packs, and the player's entry for the id it
+//!   claims keeps its flag and place until the pack is fixed;
 //! - a player order that breaks a rule is refused with a suggested order;
 //! - every cycle names each edge and its kind;
 //! - the plan carries everything the mod-manager UI needs, so the UI holds
@@ -22,7 +26,7 @@ use crate::manifest::{PackId, PackKind};
 use graph::RuleGraph;
 use std::collections::{BTreeMap, BTreeSet};
 pub use types::{
-    Adjustment, Candidate, Conflict, Displacement, Edge, EdgeKind, MissingDependency,
+    Adjustment, Candidate, Conflict, Displacement, Edge, EdgeKind, InvalidPack, MissingDependency,
     MissingProblem, ModEntry, ModInfo, PlanError, PlanRow, PlanStatus, ResolveInput, ResolvedPlan,
     RowState, Strategy, Suggestion,
 };
@@ -40,20 +44,48 @@ pub fn resolve(input: &ResolveInput<'_>, strategy: Strategy) -> ResolvedPlan {
     let mut errors = Vec::new();
     let mut adjustments = Vec::new();
 
+    // Roots and mods share one id space: a mod or a second root reusing a
+    // root's id is a duplicate whether or not that root is the default.
     let mut by_id: BTreeMap<PackId, Vec<&ModInfo>> = BTreeMap::new();
+    for root in input.roots {
+        by_id.entry(root.id.clone()).or_default().push(root);
+    }
+    let mut invalid = Vec::new();
+    let mut misplaced = Vec::new();
     for c in input.candidates {
         match c {
-            Candidate::Valid(info) => by_id.entry(info.id.clone()).or_default().push(info),
-            Candidate::Invalid { source, error } => errors.push(PlanError::InvalidPack {
+            Candidate::Valid(info) => {
+                if matches!(info.kind, PackKind::Base | PackKind::Sandbox) {
+                    misplaced.push(PlanError::RootInMods {
+                        id: info.id.clone(),
+                        kind: info.kind,
+                    });
+                }
+                by_id.entry(info.id.clone()).or_default().push(info);
+            }
+            Candidate::Invalid { source, id, error } => invalid.push(InvalidPack {
                 source: source.clone(),
+                id: id.clone(),
                 error: error.clone(),
             }),
         }
     }
-    if let Some(root) = input.default_root
-        && let Some(list) = by_id.get_mut(&root.id)
-    {
-        list.push(root);
+    let is_root_id = |id: &PackId| input.roots.iter().any(|r| r.id == *id);
+    let default_root: Option<&ModInfo> = input.default_root.and_then(|id| {
+        let found = input.roots.iter().find(|r| r.id == *id);
+        if found.is_none() {
+            errors.push(PlanError::UnknownRoot { id: id.clone() });
+        }
+        found
+    });
+    // The first invalid candidate claiming each id. Where no valid pack has
+    // the id, the player's entry for it stays and its dependents name it; a
+    // valid pack with the id always wins.
+    let mut broken: BTreeMap<PackId, usize> = BTreeMap::new();
+    for (ix, p) in invalid.iter().enumerate() {
+        if let Some(id) = &p.id {
+            broken.entry(id.clone()).or_insert(ix);
+        }
     }
     let duplicates: BTreeSet<PackId> = by_id
         .iter()
@@ -71,27 +103,17 @@ pub fn resolve(input: &ResolveInput<'_>, strategy: Strategy) -> ResolvedPlan {
             .then(|| by_id.get(id).and_then(|v| v.first().copied()))
             .flatten()
     };
-    for list in by_id.values() {
-        for i in list
-            .iter()
-            .filter(|i| matches!(i.kind, PackKind::Base | PackKind::Sandbox))
-        {
-            if input.default_root.is_none_or(|r| !std::ptr::eq(r, *i)) {
-                errors.push(PlanError::RootInMods {
-                    id: i.id.clone(),
-                    kind: i.kind,
-                });
-            }
-        }
-    }
+    misplaced.sort_by(|a, b| plan_error_id(a).cmp(&plan_error_id(b)));
+    errors.extend(misplaced);
 
-    // Draft: saved entries first (normalized), then new packs, enabled.
+    // Draft: saved entries first (normalized), then new packs: enabled,
+    // except total conversions.
     let mut draft: Vec<Draft> = Vec::new();
     let mut seen = BTreeSet::new();
     for e in input.entries {
         if !seen.insert(e.id.clone()) {
             adjustments.push(Adjustment::DuplicateEntryDropped { id: e.id.clone() });
-        } else if by_id.contains_key(&e.id) && input.default_root.is_none_or(|r| r.id != e.id) {
+        } else if !is_root_id(&e.id) && (by_id.contains_key(&e.id) || broken.contains_key(&e.id)) {
             draft.push(Draft {
                 id: e.id.clone(),
                 enabled: e.enabled,
@@ -101,15 +123,21 @@ pub fn resolve(input: &ResolveInput<'_>, strategy: Strategy) -> ResolvedPlan {
             adjustments.push(Adjustment::StaleEntryDropped { id: e.id.clone() });
         }
     }
-    for id in by_id.keys() {
-        if !seen.contains(id) && input.default_root.is_none_or(|r| r.id != *id) {
-            adjustments.push(Adjustment::NewModEnabled { id: id.clone() });
-            draft.push(Draft {
-                id: id.clone(),
-                enabled: true,
-                from_player: false,
-            });
+    for (id, list) in &by_id {
+        if seen.contains(id) || is_root_id(id) {
+            continue;
         }
+        let enabled = !list.iter().any(|m| m.kind == PackKind::TotalConversion);
+        adjustments.push(if enabled {
+            Adjustment::NewModEnabled { id: id.clone() }
+        } else {
+            Adjustment::NewModDisabled { id: id.clone() }
+        });
+        draft.push(Draft {
+            id: id.clone(),
+            enabled,
+            from_player: false,
+        });
     }
 
     // Root.
@@ -120,9 +148,9 @@ pub fn resolve(input: &ResolveInput<'_>, strategy: Strategy) -> ResolvedPlan {
         .filter(|i| i.kind == PackKind::TotalConversion)
         .collect();
     let root: Option<&ModInfo> = match tcs.as_slice() {
-        [] => input.default_root,
+        [] => default_root,
         [tc] => {
-            if let Some(d) = input.default_root {
+            if let Some(d) = default_root {
                 adjustments.push(Adjustment::RootReplaced {
                     default: d.id.clone(),
                     by: tc.id.clone(),
@@ -156,11 +184,16 @@ pub fn resolve(input: &ResolveInput<'_>, strategy: Strategy) -> ResolvedPlan {
         .map(|(i, id)| (id, i))
         .collect();
 
-    let installed = |id: &PackId| {
-        (by_id.contains_key(id) && !duplicates.contains(id))
-            || input.default_root.is_some_and(|r| r.id == *id)
+    let inactive = |id: &PackId| {
+        if (by_id.contains_key(id) && !duplicates.contains(id)) || is_root_id(id) {
+            MissingProblem::Disabled
+        } else if broken.contains_key(id) {
+            MissingProblem::Invalid
+        } else {
+            MissingProblem::Absent
+        }
     };
-    let (missing, conflicts) = check_requirements(root, &active, &index_of, installed);
+    let (missing, conflicts) = check_requirements(root, &active, &index_of, inactive);
 
     let mut graph = RuleGraph {
         ids: &active_ids,
@@ -214,21 +247,56 @@ pub fn resolve(input: &ResolveInput<'_>, strategy: Strategy) -> ResolvedPlan {
         conflicts,
         missing,
         errors,
+        invalid,
     };
     if plan.errors.is_empty() && plan.missing.is_empty() && plan.conflicts.is_empty() {
         order_plan(&mut plan, &draft, &active, &graph, strategy);
     }
-    plan.rows = rows(&plan, input, &draft, &by_id, &duplicates);
+    // Mods reusing a root's id have no entry (a root is never one), but the
+    // player still sees them, as duplicates.
+    let shadowing: Vec<&ModInfo> = input
+        .candidates
+        .iter()
+        .filter_map(|c| match c {
+            Candidate::Valid(m) if is_root_id(&m.id) => Some(m),
+            _ => None,
+        })
+        .collect();
+    let found = Found {
+        by_id: &by_id,
+        duplicates: &duplicates,
+        broken: &broken,
+        shadowing: &shadowing,
+    };
+    plan.rows = rows(&plan, default_root, &draft, &found);
     plan
 }
 
-type ByIdRef<'a, 'b> = &'b BTreeMap<PackId, Vec<&'a ModInfo>>;
+/// The id a misplaced-root error names, for a stable order.
+fn plan_error_id(e: &PlanError) -> Option<&PackId> {
+    match e {
+        PlanError::RootInMods { id, .. } => Some(id),
+        _ => None,
+    }
+}
 
+/// What discovery found, as the rows read it.
+struct Found<'a, 'b> {
+    by_id: &'b BTreeMap<PackId, Vec<&'a ModInfo>>,
+    duplicates: &'b BTreeSet<PackId>,
+    /// The first invalid candidate claiming each id.
+    broken: &'b BTreeMap<PackId, usize>,
+    /// Mods reusing a root's id.
+    shadowing: &'b [&'a ModInfo],
+}
+
+/// Unmet requirements and declared conflicts of the root and the active
+/// overlays; `inactive` says why a pack that is not active is missing.
 fn check_requirements(
     root: Option<&ModInfo>,
     active: &[(usize, &ModInfo)],
     index_of: &BTreeMap<&PackId, usize>,
-    installed: impl Fn(&PackId) -> bool,
+    inactive: impl Fn(&PackId) -> MissingProblem,
 ) -> (Vec<MissingDependency>, Vec<Conflict>) {
     let mut missing = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
@@ -238,9 +306,11 @@ fn check_requirements(
         }
         index_of.get(id).map(|&i| active[i].1)
     };
-    let packs = root.into_iter().chain(active.iter().map(|(_, m)| *m));
-    for p in packs {
-        let is_root = root.is_some_and(|r| std::ptr::eq(r, p));
+    let packs = root
+        .into_iter()
+        .map(|r| (true, r))
+        .chain(active.iter().map(|(_, m)| (false, *m)));
+    for (is_root, p) in packs {
         for (dep, range) in &p.relations.requires {
             let problem = if is_root {
                 Some(MissingProblem::RootCannotRequire)
@@ -248,10 +318,8 @@ fn check_requirements(
                 (!range.matches(&found.version)).then(|| MissingProblem::Incompatible {
                     found: found.version.clone(),
                 })
-            } else if installed(dep) {
-                Some(MissingProblem::Disabled)
             } else {
-                Some(MissingProblem::Absent)
+                Some(inactive(dep))
             };
             if let Some(problem) = problem {
                 missing.push(MissingDependency {
@@ -427,15 +495,23 @@ fn lexicographic_entries(
     (entries, active_order)
 }
 
+/// The mod manager's rows: the default root, the entries in order (an
+/// invalid pack the player listed keeps its place), mods reusing a root's
+/// id, then every other invalid candidate.
 fn rows(
     plan: &ResolvedPlan,
-    input: &ResolveInput<'_>,
+    default_root: Option<&ModInfo>,
     draft: &[Draft],
-    by_id: ByIdRef<'_, '_>,
-    duplicates: &BTreeSet<PackId>,
+    found: &Found<'_, '_>,
 ) -> Vec<PlanRow> {
+    let Found {
+        by_id,
+        duplicates,
+        broken,
+        shadowing,
+    } = found;
     let mut rows = Vec::new();
-    if let Some(d) = input.default_root {
+    if let Some(d) = default_root {
         let state = if plan.root.as_ref() == Some(&d.id) {
             RowState::Root
         } else {
@@ -458,8 +534,23 @@ fn rows(
     } else {
         draft.iter().map(|d| (d.id.clone(), d.enabled)).collect()
     };
+    let mut listed = BTreeSet::new();
     for (id, enabled) in entries {
         let first = by_id.get(&id).and_then(|l| l.first());
+        if first.is_none()
+            && let Some(&ix) = broken.get(&id)
+        {
+            listed.insert(ix);
+            rows.push(PlanRow {
+                id: Some(id),
+                source: plan.invalid[ix].source.clone(),
+                version: None,
+                kind: None,
+                enabled,
+                state: RowState::Invalid,
+            });
+            continue;
+        }
         let state = if duplicates.contains(&id) {
             RowState::Duplicate
         } else if first.is_some_and(|m| matches!(m.kind, PackKind::Base | PackKind::Sandbox)) {
@@ -482,11 +573,21 @@ fn rows(
             state,
         });
     }
-    for c in input.candidates {
-        if let Candidate::Invalid { source, .. } = c {
+    for m in *shadowing {
+        rows.push(PlanRow {
+            id: Some(m.id.clone()),
+            source: m.source.clone(),
+            version: Some(m.version.clone()),
+            kind: Some(m.kind),
+            enabled: false,
+            state: RowState::Duplicate,
+        });
+    }
+    for (ix, p) in plan.invalid.iter().enumerate() {
+        if !listed.contains(&ix) {
             rows.push(PlanRow {
-                id: None,
-                source: source.clone(),
+                id: p.id.clone(),
+                source: p.source.clone(),
                 version: None,
                 kind: None,
                 enabled: true,

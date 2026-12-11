@@ -5,12 +5,12 @@
 //! `pack.json`), or an `Ignored` entry with the reason. Nothing is dropped
 //! silently, and duplicate ids are left for the resolver to report.
 
-use crate::manifest::{GameExt, LEGACY_MANIFEST_FILES, MANIFEST_FILE, PackManifest};
+use crate::manifest::{GameExt, LEGACY_MANIFEST_FILES, MANIFEST_FILE, PackId, PackManifest};
 use crate::report::{KitPackError, KitPackErrorKind};
 use crate::source::{
     ContainerFormat, DirectorySource, PackSource, SourceError, SourceErrorKind, read_json,
 };
-use kit_diag::{FileId, SourceMap};
+use kit_diag::{FileId, JsonNode, SourceMap};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -54,6 +54,10 @@ pub enum DiscoveryEntry<Ext> {
     Invalid {
         /// Source label (folder or archive path).
         label: String,
+        /// The id its `mod.json` claims, when that member alone is a valid
+        /// id: the resolver keeps the player's entry for it, so fixing the
+        /// pack restores its place.
+        id: Option<PackId>,
         /// The typed failure.
         error: KitPackError,
     },
@@ -77,26 +81,43 @@ pub fn open_pack<Ext: GameExt>(
     source: Arc<dyn PackSource>,
     sources: &mut SourceMap,
 ) -> Result<OpenPack<Ext>, KitPackError> {
+    open_claiming(source, sources).map_err(|(error, _)| error)
+}
+
+/// [`open_pack`], with the id a failed `mod.json` claims.
+fn open_claiming<Ext: GameExt>(
+    source: Arc<dyn PackSource>,
+    sources: &mut SourceMap,
+) -> Result<OpenPack<Ext>, (KitPackError, Option<PackId>)> {
     let files = source
         .list()
-        .map_err(|e| KitPackError::from(KitPackErrorKind::Source(e)))?;
+        .map_err(|e| (KitPackErrorKind::Source(e).into(), None))?;
     if let Some(legacy) = LEGACY_MANIFEST_FILES
         .iter()
         .find(|name| files.iter().any(|f| f.as_str() == **name))
     {
-        return Err(KitPackErrorKind::LegacyManifest { found: legacy }.into());
+        return Err((
+            KitPackErrorKind::LegacyManifest { found: legacy }.into(),
+            None,
+        ));
     }
     let Some(manifest_path) = files.iter().find(|f| f.as_str() == MANIFEST_FILE) else {
-        return Err(KitPackErrorKind::MissingManifest.into());
+        return Err((KitPackErrorKind::MissingManifest.into(), None));
     };
-    let (file, node) =
-        read_json(sources, source.as_ref(), manifest_path).map_err(KitPackError::file)?;
-    let manifest = PackManifest::<Ext>::from_node(file, &node)?;
+    let (file, node) = read_json(sources, source.as_ref(), manifest_path)
+        .map_err(|e| (KitPackError::file(e), None))?;
+    let manifest =
+        PackManifest::<Ext>::from_node(file, &node).map_err(|e| (e, claimed_id(&node)))?;
     Ok(OpenPack {
         manifest,
         source,
         manifest_file: file,
     })
+}
+
+/// The `id` member of a manifest that failed, when it is a valid id.
+fn claimed_id(manifest: &JsonNode) -> Option<PackId> {
+    PackId::new(manifest.member("id")?.value.as_str()?).ok()
 }
 
 fn listing_error(dir: &Path, e: &std::io::Error) -> KitPackError {
@@ -161,6 +182,7 @@ pub fn discover_mods<Ext: GameExt>(
                 Ok(source) => out.push(entry_for(Arc::from(source), label, sources)),
                 Err(e) => out.push(DiscoveryEntry::Invalid {
                     label,
+                    id: None,
                     error: KitPackErrorKind::Source(e).into(),
                 }),
             }
@@ -179,8 +201,8 @@ fn entry_for<Ext: GameExt>(
     label: String,
     sources: &mut SourceMap,
 ) -> DiscoveryEntry<Ext> {
-    match open_pack(source, sources) {
+    match open_claiming(source, sources) {
         Ok(pack) => DiscoveryEntry::Pack(pack),
-        Err(error) => DiscoveryEntry::Invalid { label, error },
+        Err((error, id)) => DiscoveryEntry::Invalid { label, id, error },
     }
 }

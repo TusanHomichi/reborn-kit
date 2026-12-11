@@ -23,7 +23,8 @@ pub struct KnownPack {
     /// Folder or archive it was found at.
     pub path: PathBuf,
     /// Whether a legacy descriptor asked for the pack to start enabled
-    /// (`true` for every current `mod.json`: new packs start enabled).
+    /// (for a current `mod.json`, what the resolver does with a new pack:
+    /// `true`, except for a total conversion).
     pub enabled_by_default: bool,
 }
 

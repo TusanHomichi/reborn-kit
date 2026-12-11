@@ -9,6 +9,7 @@ use kit_pack::discovery::{DiscoveryEntry, open_pack};
 use kit_pack::error::PatchErrorKind;
 use kit_pack::key::Key;
 use kit_pack::loader::{LoadOptions, check, load};
+use kit_pack::manifest::PackId;
 use kit_pack::report::{KitPackErrorKind, Report};
 use kit_pack::resolver::{ModEntry, PlanError, PlanStatus};
 use kit_pack::source::MemorySource;
@@ -205,12 +206,11 @@ fn defect_2_discovery_reports_every_folder_and_duplicate() {
         .collect();
     assert_eq!(ignored, ["empty", "notes.txt"]);
     let errors = &mounted.plan.errors;
-    let invalid: Vec<&KitPackErrorKind> = errors
+    let invalid: Vec<&KitPackErrorKind> = mounted
+        .plan
+        .invalid
         .iter()
-        .filter_map(|e| match e {
-            PlanError::InvalidPack { error, .. } => Some(&*error.kind),
-            _ => None,
-        })
+        .map(|p| &*p.error.kind)
         .collect();
     assert!(
         matches!(
@@ -226,6 +226,43 @@ fn defect_2_discovery_reports_every_folder_and_duplicate() {
         e,
         PlanError::DuplicateId { id, sources } if id.as_str() == "twin" && sources.len() == 2
     )));
+}
+
+/// One broken folder isolates itself: the other packs load, the player's
+/// entry for the id its manifest claims keeps its flag and place, and the
+/// failure is listed with that id.
+#[test]
+fn a_broken_pack_never_blocks_the_others_and_keeps_its_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mods = dir.path();
+    mod_dir(mods, "good", &[]);
+    mod_dir(mods, "later", &[]);
+    // Valid JSON whose `id` reads, but the manifest lacks its other fields.
+    write_dir(
+        &mods.join("half"),
+        &[("mod.json", br#"{"schema_version": 1, "id": "half"}"#)],
+    );
+    let entries =
+        [("good", true), ("half", true), ("later", false)].map(|(id, enabled)| ModEntry {
+            id: PackId::new(id).expect("id"),
+            enabled,
+        });
+    let (mounted, _) = mount_in(mods, &entries);
+    let plan = &mounted.plan;
+    assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.errors);
+    let order: Vec<&str> = plan.load_order.iter().map(PackId::as_str).collect();
+    assert_eq!(order, ["base-sim", "good"]);
+    assert!(mounted.content.is_some(), "{:?}", mounted.report);
+    assert_eq!(plan.entries, entries);
+    let [broken] = plan.invalid.as_slice() else {
+        panic!("{:?}", plan.invalid)
+    };
+    assert_eq!(broken.id.as_ref().map(PackId::as_str), Some("half"));
+    assert!(
+        matches!(*broken.error.kind, KitPackErrorKind::Decode(_)),
+        "{:?}",
+        broken.error
+    );
 }
 
 /// Defect 3: errors were located by searching the text for the key, so a

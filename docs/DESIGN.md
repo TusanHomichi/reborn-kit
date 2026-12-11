@@ -143,12 +143,26 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
 
 ## Resolver
 
-`resolve` turns discovered candidates and the player's saved entries into a
-UI-ready plan: the load order, rows to display, adjustments (new packs are
-added enabled, stale entries dropped), violations of the player's order
-with a one-click suggestion, missing dependencies, declared conflicts, and
-errors no reorder can fix. Disabled entries keep their slots and their
-rules are ignored. Strategy B (minimal displacement) is exact up to 16
+`resolve` turns the game's roots, discovered candidates and the player's
+saved entries into a UI-ready plan: the load order, rows to display,
+adjustments (new packs are added enabled, except a total conversion, which
+would replace the root and is added disabled; stale entries are dropped),
+violations of the player's order with a one-click suggestion, missing
+dependencies, declared conflicts, and errors no reorder can fix. Disabled
+entries keep their slots and their rules are ignored.
+
+- **Roots share the id space.** The input lists every root the game ships
+  and names the default; a mod or another root reusing a root's id is a
+  duplicate, so neither loads, without the caller offering roots as
+  candidates.
+- **A broken pack is isolated.** A candidate whose `mod.json` fails never
+  loads and never blocks the others; it is listed in `plan.invalid` and as
+  an `Invalid` row. When the manifest's `id` member alone is a valid id,
+  the player's entry for it keeps its flag and place (fixing the pack
+  restores it), and a pack requiring it is missing it as `invalid`. A
+  broken copy of a valid pack does not shadow it. Saves follow what loads
+  ([`save_plan`](#packs)), so a broken total conversion's saves are never
+  opened under the base. Strategy B (minimal displacement) is exact up to 16
 packs and heuristic above; strategy A (lexicographic Kahn) is the
 comparison baseline. The matrix below is rendered from
 `crates/kit-pack/tests/matrix/mod.rs` and checked by
@@ -175,15 +189,21 @@ comparison baseline. The matrix below is rendered from
 | 15 | `conflict` | a conflicts b (any version) | blocked; conflict a x b | blocked; conflict a x b | n/a |
 | 16 | `rule-cycle` | a requires b, b load_after c, c load_after a | blocked; cycle [a<c load_after, c<b load_after, b<a requires] | blocked; cycle [a<c load_after, c<b load_after, b<a requires] | n/a |
 | 17 | `total-conversion` | tc (total conversion) enabled with overlay o | ready: tc o; root base->tc | ready: tc o; root base->tc | n/a |
-| 18 | `two-total-conversions` | tc1 and tc2 both enabled | blocked; total conversions tc1 tc2 | blocked; total conversions tc1 tc2 | n/a |
-| 19 | `replaced-root-dependency` | tc enabled; o requires base | blocked; root base->tc; missing base for o (inactive) | blocked; root base->tc; missing base for o (inactive) | n/a |
-| 20 | `stale-and-repeated` | saved gone a a b; gone was removed | ready: base a b; stale gone; dup-entry a | ready: base a b; stale gone; dup-entry a | n/a |
-| 21 | `duplicate-id` | two folders declare id a | blocked; duplicate a in mods/a-v1, mods/a-v2 | blocked; duplicate a in mods/a-v1, mods/a-v2 | n/a |
-| 22 | `invalid-manifest` | a valid, mods/broken has no mod.json | blocked; invalid mods/broken | blocked; invalid mods/broken | n/a |
-| 23 | `load-before-root` | o load_before base | blocked; o load_before root base | blocked; o load_before root base | n/a |
-| 24 | `base-in-mods` | a second base-kind pack dropped into mods/ | blocked; +other-base; root kind in mods: other-base | blocked; +other-base; root kind in mods: other-base | n/a |
-| 25 | `disabled-rules-ignored` | a load_after b and d; d load_after a; d disabled; saved a b ~d | refuse; suggest b a ~d (inv 1, moved 1); breaks [b<a load_after, a<b player_order] | refuse; suggest b a ~d (inv 1, moved 1); breaks [b<a load_after, a<b player_order] | cycle error (disabled packs' rules count) |
-| 26 | `large-heuristic` | 18 packs saved m18..m01; m18>m03, m10>m05, m13>m01 (load_after) | refuse; suggest m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 m17 m18 (inv 153, moved 17); breaks [m05<m10 load_after, m10<m05 player_order]; breaks [m03<m18 load_after, m18<m03 player_order]; breaks [m01<m13 load_after, m13<m01 player_order] | refuse; suggest m17 m16 m15 m14 m12 m11 m09 m08 m07 m06 m05 m10 m04 m03 m18 m02 m01 m13 (inv 31, moved 3); breaks [m05<m10 load_after, m10<m05 player_order]; breaks [m03<m18 load_after, m18<m03 player_order]; breaks [m01<m13 load_after, m13<m01 player_order] | m17 m16 m15 m14 m12 m11 m09 m08 m07 m06 m05 m10 m04 m03 m18 m02 m01 m13 (inv 31) |
+| 18 | `new-total-conversion` | saved o; tc (total conversion) newly dropped in | ready: base o; +~tc | ready: base o; +~tc | n/a |
+| 19 | `new-total-conversion-no-root` | no default root; tc newly dropped in | blocked; +~tc; no root | blocked; +~tc; no root | n/a |
+| 20 | `two-total-conversions` | tc1 and tc2 both enabled | blocked; total conversions tc1 tc2 | blocked; total conversions tc1 tc2 | n/a |
+| 21 | `replaced-root-dependency` | tc enabled; o requires base | blocked; root base->tc; missing base for o (inactive) | blocked; root base->tc; missing base for o (inactive) | n/a |
+| 22 | `stale-and-repeated` | saved gone a a b; gone was removed | ready: base a b; stale gone; dup-entry a | ready: base a b; stale gone; dup-entry a | n/a |
+| 23 | `duplicate-id` | two folders declare id a | blocked; duplicate a in mods/a-v1, mods/a-v2 | blocked; duplicate a in mods/a-v1, mods/a-v2 | n/a |
+| 24 | `invalid-manifest` | a valid, mods/broken has no mod.json | ready: base a; invalid mods/broken | ready: base a; invalid mods/broken | n/a |
+| 25 | `invalid-entry-kept` | saved a b c; mods/b's mod.json fails but claims id b | ready: base a c; invalid mods/b (b) | ready: base a c; invalid mods/b (b) | n/a |
+| 26 | `invalid-dependency` | ui requires lib; mods/lib's mod.json fails but claims id lib | blocked; missing lib for ui (invalid); invalid mods/lib (lib) | blocked; missing lib for ui (invalid); invalid mods/lib (lib) | n/a |
+| 27 | `invalid-copy-of-valid` | a valid; a broken copy also claims id a | ready: base a; invalid mods/a-old (a) | ready: base a; invalid mods/a-old (a) | n/a |
+| 28 | `mod-reuses-root-id` | an overlay in mods/ declares the id of the game's sandbox root | blocked; duplicate sandbox in data/sandbox, mods/sandbox | blocked; duplicate sandbox in data/sandbox, mods/sandbox | n/a |
+| 29 | `load-before-root` | o load_before base | blocked; o load_before root base | blocked; o load_before root base | n/a |
+| 30 | `base-in-mods` | a second base-kind pack dropped into mods/ | blocked; +other-base; root kind in mods: other-base | blocked; +other-base; root kind in mods: other-base | n/a |
+| 31 | `disabled-rules-ignored` | a load_after b and d; d load_after a; d disabled; saved a b ~d | refuse; suggest b a ~d (inv 1, moved 1); breaks [b<a load_after, a<b player_order] | refuse; suggest b a ~d (inv 1, moved 1); breaks [b<a load_after, a<b player_order] | cycle error (disabled packs' rules count) |
+| 32 | `large-heuristic` | 18 packs saved m18..m01; m18>m03, m10>m05, m13>m01 (load_after) | refuse; suggest m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 m17 m18 (inv 153, moved 17); breaks [m05<m10 load_after, m10<m05 player_order]; breaks [m03<m18 load_after, m18<m03 player_order]; breaks [m01<m13 load_after, m13<m01 player_order] | refuse; suggest m17 m16 m15 m14 m12 m11 m09 m08 m07 m06 m05 m10 m04 m03 m18 m02 m01 m13 (inv 31, moved 3); breaks [m05<m10 load_after, m10<m05 player_order]; breaks [m03<m18 load_after, m18<m03 player_order]; breaks [m01<m13 load_after, m13<m01 player_order] | m17 m16 m15 m14 m12 m11 m09 m08 m07 m06 m05 m10 m04 m03 m18 m02 m01 m13 (inv 31) |
 <!-- resolver-matrix:end -->
 
 ## Settings

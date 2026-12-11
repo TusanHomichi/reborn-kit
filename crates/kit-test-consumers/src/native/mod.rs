@@ -174,8 +174,9 @@ pub fn mount(
                 candidates.push(Candidate::Valid(ModInfo::of(&pack)));
                 packs.push(pack);
             }
-            DiscoveryEntry::Invalid { label, error } => candidates.push(Candidate::Invalid {
+            DiscoveryEntry::Invalid { label, id, error } => candidates.push(Candidate::Invalid {
                 source: label,
+                id,
                 error,
             }),
             DiscoveryEntry::Ignored { label, reason } => ignored.push((label, reason)),
@@ -184,7 +185,8 @@ pub fn mount(
     let root_info = ModInfo::of(root);
     let plan = resolve(
         &ResolveInput {
-            default_root: Some(&root_info),
+            roots: std::slice::from_ref(&root_info),
+            default_root: Some(&root_info.id),
             candidates: &candidates,
             entries,
         },
