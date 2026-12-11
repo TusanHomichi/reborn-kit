@@ -132,6 +132,13 @@ fn without_base(codec: &'static str) -> KitPackErrorKind {
     KitPackErrorKind::ShorthandWithoutBase { codec }
 }
 
+fn unwrap_nullable(ty: &Ty) -> &Ty {
+    match ty {
+        Ty::Nullable(inner) => inner,
+        other => other,
+    }
+}
+
 /// Walks `patch`, a patch of `ty` at `at` (`node` is the composed value
 /// there, `key` the record key when `ty` is a table row).
 fn walk(
@@ -156,6 +163,18 @@ fn walk(
         }
         return Ok(());
     }
+    if let Pass::Expand(_) = pass
+        && matches!(node, None | Some(Node::Prim(Value::Null)))
+    {
+        if walk(&Pass::Detect, here, ty, None, key, patch, at).is_err() {
+            return Err((
+                at.clone(),
+                KitPackErrorKind::Patch(PatchErrorKind::SparseOnAbsent),
+            ));
+        }
+        return Ok(());
+    }
+    let ty = unwrap_nullable(ty);
     match ty {
         Ty::Struct(st) => {
             for (field, sub) in by_field(here) {
@@ -329,7 +348,7 @@ fn first_key(binding: &Binding, row: &Value) -> Option<&'static str> {
 /// The first shorthand inside `value`, a complete value of `ty` (wire
 /// form), on any record path in `here`.
 fn find_complete(here: &[Here<'_>], ty: &Ty, value: &Value) -> Option<(JsonPointer, &'static str)> {
-    match (ty, value) {
+    match (unwrap_nullable(ty), value) {
         (Ty::Struct(st), Value::Object(obj)) => {
             for binding in records(here) {
                 if let Some(k) = first_key(binding, value) {

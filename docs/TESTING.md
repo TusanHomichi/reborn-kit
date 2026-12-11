@@ -22,11 +22,11 @@
   reload where it applies, blamed on the pack that wrote inside the
   failing row or table and located in its patch.
 - **Shorthand codecs** (`nested_codecs.rs`, `codec_schemas.rs`): codecs
-  at nested sites in eager, lazy and merged-directory documents and in
-  rows added under `$add`, every refusal located at the member the author
-  wrote and blamed on its pack; the codec-aware patch schema equals the
-  engine's without codecs and agrees with the loader on shorthands used,
-  misused and misplaced.
+  at nested sites (including nullable structs, tables and rows) in eager,
+  lazy and merged-directory documents and in rows added under `$add`, every
+  refusal located at the member the author wrote and blamed on its pack; the
+  codec-aware patch schema equals the engine's without codecs and agrees
+  with the loader on shorthands used, misused and misplaced.
 - **Keys and extras** (`text_keys.rs`, `root_extras.rs`): text keys agree
   byte by byte across the atom check, the parser and both schemas, never
   join a composite key, and load, patch, diff, conflict and locate with

@@ -108,9 +108,10 @@ fn strip(ty: &Ty) -> &Ty {
 /// Restores into `new` every field a patch may not write, from its
 /// counterpart in `old` (same field, same union variant, same table key) at
 /// any depth, and checks that required ones are present. Patches never hold
-/// such fields ([`writable_part`]), so a whole replacement keeps them. The
-/// undeclared fields a root document kept ([`crate::ty::Extras`]) are such
-/// fields too.
+/// such fields ([`writable_part`]), so a `$replace` keeps them on structs,
+/// unions of the same variant, and tables (whole-replaced `Ty::List`s have no
+/// item identity and drop old item extras instead). The undeclared fields a
+/// root document kept ([`crate::ty::Extras`]) are such fields too.
 pub(crate) fn carry(
     ty: &Ty,
     old: Option<&Node>,
@@ -210,7 +211,7 @@ fn carry_fields(
 }
 
 /// `n` without the fields a patch holding `caps` may not write, at any
-/// depth: the inverse of [`carry`].
+/// depth (including inside `Ty::List` items).
 pub(crate) fn writable_part(ty: &Ty, n: &Node, caps: &BTreeSet<String>) -> Node {
     let fields = |st: &StructTy, m: &BTreeMap<String, Node>, tag: Option<&String>| {
         let keep = |(k, v): (&String, &Node)| {

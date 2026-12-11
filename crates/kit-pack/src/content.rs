@@ -68,7 +68,8 @@ pub enum Site {
     /// The root struct of a one-file document or family.
     Root(String),
     /// Record edits of a table reached from `doc`'s root along `path`
-    /// (through struct fields and enclosing tables' rows).
+    /// (through struct fields and enclosing tables' rows, including nullable
+    /// values).
     NestedRows {
         /// Document or family name.
         doc: String,
@@ -632,13 +633,20 @@ fn bind(
     Ok(Binding { doc, path, codec })
 }
 
+fn unwrap_nullable(ty: &Ty) -> &Ty {
+    match ty {
+        Ty::Nullable(inner) => inner,
+        other => other,
+    }
+}
+
 /// The row struct of the table `path` leads to from `root`: each step a
-/// field of a struct or the rows of a uniform table, ending at a table of
-/// struct rows.
+/// field of a struct or the rows of a uniform table (unwrapping nullable
+/// fields, tables, and rows), ending at a table of struct rows.
 fn nested_row<'a>(root: &'a Ty, path: &[SiteStep]) -> Option<&'a StructTy> {
     let mut ty = root;
     for step in path {
-        ty = match (step, ty) {
+        ty = match (step, unwrap_nullable(ty)) {
             (SiteStep::Field(f), Ty::Struct(st)) => &st.fields.get(f)?.ty,
             (SiteStep::Row, Ty::Table(t)) => match &t.rows {
                 Rows::Uniform(row) => row,
@@ -647,9 +655,12 @@ fn nested_row<'a>(root: &'a Ty, path: &[SiteStep]) -> Option<&'a StructTy> {
             _ => return None,
         };
     }
-    match ty {
+    match unwrap_nullable(ty) {
         Ty::Table(t) => match &t.rows {
-            Rows::Uniform(Ty::Struct(row)) => Some(row),
+            Rows::Uniform(row) => match unwrap_nullable(row) {
+                Ty::Struct(st) => Some(st),
+                _ => None,
+            },
             _ => None,
         },
         _ => None,

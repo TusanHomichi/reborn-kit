@@ -51,8 +51,8 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   and union switches still refuse them (`UnknownField`), and so does every
   patch schema; only `value_schema` admits them. They ride along with their
   struct on sparse edits and `$replace`, drop on a union variant switch or a
-  replaced `Ty::List`, and a diff that changes one or leaves extras inside a
-  whole replacement fails.
+  replaced `Ty::List`, and a diff that changes one, or whose replaced list or
+  switched variant still holds extras, fails.
 - **Provenance** is opt-in. The ledger records who wrote each path; two
   writes by packs that do not order each other are an unordered conflict,
   refused by the default policy, while `requires`/`load_after`/
@@ -204,8 +204,9 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
 - **Shorthand codecs.** A codec owns a few authoring keys at a site and the
   fields they write. A site is the rows of a named table, the root of a
   one-file document, or the rows of any table reached from a document root
-  through struct fields and the rows of enclosing tables
-  (`Site::NestedRows`); two codecs on the same records may not share a key.
+  through struct fields and the rows of enclosing tables, including nullable
+  fields, tables and rows (`Site::NestedRows`); two codecs on the same
+  records may not share a key.
   The loader expands a shorthand against the record as earlier layers
   composed it, diffs the result into ordinary sparse writes, and merges them
   into the patch, so provenance, conflicts and schemas see plain writes.

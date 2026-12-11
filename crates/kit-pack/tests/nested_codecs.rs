@@ -682,3 +682,267 @@ fn a_later_layer_edits_a_row_an_earlier_layer_added_with_a_shorthand() {
     assert_eq!(error.pack.as_ref().map(|p| p.as_str()), Some("wrong"));
     assert_eq!(error.pointer(), "/trees/1/entries/bye/text");
 }
+
+/// A spec with an optional nullable struct holding a map table, plus
+/// nullable tables and nullable rows, in eager or lazy mode.
+fn nullable_spec(lazy: bool) -> ContentSpec {
+    use kit_pack::key::KeyTy;
+    use kit_pack::num::FloatPolicy;
+    use kit_pack::ty::{
+        DocSpec, Encoding, Extras, FieldDef, Layout, PackSpec, Rows, StructTy, TableSpec, Ty,
+    };
+    use quests::{SayEntry, str_ty};
+    use std::collections::BTreeMap;
+
+    let entry = || {
+        Ty::Struct(StructTy::of(vec![
+            ("speaker", FieldDef::req(str_ty(16))),
+            (
+                "text",
+                FieldDef::req(Ty::List {
+                    item: Box::new(str_ty(40)),
+                    max_items: 4,
+                }),
+            ),
+            ("face", FieldDef::opt(Ty::Int { min: 0, max: 9 })),
+        ]))
+    };
+    let table = |row: Ty| {
+        Ty::Table(Box::new(TableSpec {
+            name: None,
+            key: KeyTy::str(16),
+            encoding: Encoding::MapObject,
+            rows: Rows::Uniform(row),
+            add: true,
+            delete: true,
+            min_rows: 0,
+            max_rows: None,
+        }))
+    };
+    let sys_struct = Ty::Struct(StructTy::of(vec![(
+        "messages",
+        FieldDef::req(table(entry())),
+    )]));
+    let root = Ty::Struct(StructTy::of(vec![
+        ("title", FieldDef::req(str_ty(16))),
+        (
+            "system_messages",
+            FieldDef::opt(Ty::Nullable(Box::new(sys_struct))),
+        ),
+        (
+            "opt_table",
+            FieldDef::opt(Ty::Nullable(Box::new(table(entry())))),
+        ),
+        (
+            "opt_rows",
+            FieldDef::opt(table(Ty::Nullable(Box::new(entry())))),
+        ),
+    ]));
+    let pack = PackSpec {
+        docs: BTreeMap::from([(
+            "dialogue".into(),
+            DocSpec {
+                root,
+                floats: FloatPolicy::Disallow,
+                layout: Layout::File,
+                extras: Extras::Refuse,
+            },
+        )]),
+        budgets: Vec::new(),
+    };
+    let mut builder = ContentSpec::builder(pack)
+        .file("dialogue", "data/dialogue.json")
+        .codec(
+            quests::nested("dialogue", "system_messages/messages"),
+            SayEntry,
+        )
+        .codec(quests::nested("dialogue", "opt_table"), SayEntry)
+        .codec(quests::nested("dialogue", "opt_rows"), SayEntry);
+    if lazy {
+        builder = builder.lazy("dialogue");
+    }
+    builder.build().expect("valid nullable spec")
+}
+
+fn load_nullable(
+    spec: &ContentSpec,
+    base_json: &str,
+    patches: &[(&str, Value, &str)],
+) -> Result<Value, kit_pack::report::Report> {
+    let mut sources = SourceMap::new();
+    let root = open(
+        MemorySource::new("root")
+            .with("mod.json", support::manifest("base", "base", json!({})))
+            .with("data/dialogue.json", base_json),
+        &mut sources,
+    );
+    let mods: Vec<_> = patches
+        .iter()
+        .map(|(id, rel, body)| {
+            open(
+                overlay(id, rel.clone(), &[("patches/data/dialogue.json", body)]),
+                &mut sources,
+            )
+        })
+        .collect();
+    let mut layers: Vec<_> = vec![&root];
+    layers.extend(mods.iter());
+    let mut content = load(spec, &layers, &LoadOptions::default(), &mut sources)?;
+    content.doc("dialogue", &mut sources)?;
+    let Some(DocWire::File(v)) = content.value("dialogue") else {
+        panic!("one file");
+    };
+    Ok(v)
+}
+
+#[test]
+fn nullable_nested_sites_expand_when_present_and_refuse_when_absent_or_null() {
+    for lazy in [false, true] {
+        let spec = nullable_spec(lazy);
+        let present = r#"{
+            "title": "Main",
+            "system_messages": {"messages": {"ok": {"speaker": "sys", "text": ["OK"]}}},
+            "opt_table": {"k": {"speaker": "s", "text": ["T"]}},
+            "opt_rows": {"r1": {"speaker": "r", "text": ["R"]}, "r_null": null}
+        }"#;
+        let out = load_nullable(
+            &spec,
+            present,
+            &[(
+                "edit",
+                json!({}),
+                r#"{
+                    "system_messages": {"messages": {"ok": {"say": "A|B"}, "$add": {"err": {"speaker": "sys", "say": "Err"}}}},
+                    "opt_table": {"k": {"say": "NewT"}},
+                    "opt_rows": {"r1": {"say": "NewR"}}
+                }"#,
+            )],
+        )
+        .expect("expands across nullable sites");
+        assert_eq!(
+            out["system_messages"]["messages"]["ok"]["text"],
+            json!(["A", "B"])
+        );
+        assert_eq!(
+            out["system_messages"]["messages"]["err"]["text"],
+            json!(["Err"])
+        );
+        assert_eq!(out["opt_table"]["k"]["text"], json!(["NewT"]));
+        assert_eq!(out["opt_rows"]["r1"]["text"], json!(["NewR"]));
+
+        // Null or omitted enclosing struct refuses shorthands (sparse and `$add`) as SparseOnAbsent at the nullable field.
+        for base in [
+            r#"{"title": "Main", "system_messages": null}"#,
+            r#"{"title": "Main"}"#,
+        ] {
+            for patch in [
+                r#"{"system_messages": {"messages": {"ok": {"say": "Hi"}}}}"#,
+                r#"{"system_messages": {"messages": {"$add": {"ok": {"speaker": "sys", "say": "Hi"}}}}}"#,
+            ] {
+                let report = load_nullable(&spec, base, &[("m", json!({}), patch)])
+                    .expect_err("absent or null refuses sparse shorthand");
+                let err = only(&report);
+                assert!(
+                    matches!(
+                        &*err.kind,
+                        KitPackErrorKind::Patch(PatchErrorKind::SparseOnAbsent)
+                    ),
+                    "lazy={lazy} base={base} patch={patch}: {err:?}"
+                );
+                assert_eq!(err.pointer(), "/system_messages");
+            }
+            // Setting `title` alone while leaving `system_messages` omitted/null works.
+            let ok = load_nullable(&spec, base, &[("m", json!({}), r#"{"title": "Next"}"#)])
+                .expect("unrelated edit succeeds");
+            assert_eq!(ok["title"], json!("Next"));
+        }
+
+        // Null `opt_table` and null row in `opt_rows` also report SparseOnAbsent at the null target.
+        let r_table = load_nullable(
+            &spec,
+            r#"{"title": "Main", "opt_table": null}"#,
+            &[("m", json!({}), r#"{"opt_table": {"k": {"say": "Hi"}}}"#)],
+        )
+        .expect_err("null table");
+        assert!(matches!(
+            &*only(&r_table).kind,
+            KitPackErrorKind::Patch(PatchErrorKind::SparseOnAbsent)
+        ));
+        assert_eq!(only(&r_table).pointer(), "/opt_table");
+
+        let r_row = load_nullable(
+            &spec,
+            present,
+            &[("m", json!({}), r#"{"opt_rows": {"r_null": {"say": "Hi"}}}"#)],
+        )
+        .expect_err("null row");
+        assert!(matches!(
+            &*only(&r_row).kind,
+            KitPackErrorKind::Patch(PatchErrorKind::SparseOnAbsent)
+        ));
+        assert_eq!(only(&r_row).pointer(), "/opt_rows/r_null");
+
+        // Missing row key in `opt_rows` still reports UnknownKey, and `$replace` carrying shorthand reports ShorthandWithoutBase.
+        let r_missing = load_nullable(
+            &spec,
+            present,
+            &[("m", json!({}), r#"{"opt_rows": {"nope": {"say": "Hi"}}}"#)],
+        )
+        .expect_err("missing row");
+        assert!(matches!(
+            &*only(&r_missing).kind,
+            KitPackErrorKind::Patch(PatchErrorKind::UnknownKey)
+        ));
+        assert_eq!(only(&r_missing).pointer(), "/opt_rows/nope");
+
+        let r_replace = load_nullable(
+            &spec,
+            r#"{"title": "Main", "system_messages": null}"#,
+            &[("m", json!({}), r#"{"system_messages": {"$replace": {"messages": {"ok": {"speaker": "sys", "say": "Hi"}}}}}"#)],
+        )
+        .expect_err("$replace carrying shorthand");
+        assert!(matches!(
+            &*only(&r_replace).kind,
+            KitPackErrorKind::ShorthandWithoutBase { codec: "say" }
+        ));
+        assert_eq!(
+            only(&r_replace).pointer(),
+            "/system_messages/$replace/messages/ok/say"
+        );
+
+        // Two-layer sequence: layer 1 brings `system_messages` into existence; layer 2 expands shorthand on it.
+        let brought = load_nullable(
+            &spec,
+            r#"{"title": "Main", "system_messages": null}"#,
+            &[
+                ("a", json!({}), r#"{"system_messages": {"$replace": {"messages": {"ok": {"speaker": "sys", "text": ["Init"]}}}}}"#),
+                ("b", json!({"load_after": ["a"]}), r#"{"system_messages": {"messages": {"ok": {"say": "Updated"}}}}"#),
+            ],
+        )
+        .expect("layer b expands after layer a sets struct");
+        assert_eq!(
+            brought["system_messages"]["messages"]["ok"]["text"],
+            json!(["Updated"])
+        );
+
+        // Two-layer sequence: layer 1 nulls `system_messages`; layer 2 shorthand fails as SparseOnAbsent.
+        let nulled = load_nullable(
+            &spec,
+            present,
+            &[
+                ("a", json!({}), r#"{"system_messages": null}"#),
+                (
+                    "b",
+                    json!({"load_after": ["a"]}),
+                    r#"{"system_messages": {"messages": {"ok": {"say": "Hi"}}}}"#,
+                ),
+            ],
+        )
+        .expect_err("layer b fails after layer a nulls struct");
+        assert!(matches!(
+            &*only(&nulled).kind,
+            KitPackErrorKind::Patch(PatchErrorKind::SparseOnAbsent)
+        ));
+        assert_eq!(only(&nulled).pointer(), "/system_messages");
+    }
+}
