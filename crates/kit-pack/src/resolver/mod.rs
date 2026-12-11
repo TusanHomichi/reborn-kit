@@ -165,7 +165,8 @@ pub fn resolve(input: &ResolveInput<'_>, strategy: Strategy) -> ResolvedPlan {
             None
         }
     };
-    if root.is_none() && tcs.len() < 2 {
+    // A named root that is missing is already `UnknownRoot`.
+    if root.is_none() && tcs.len() < 2 && input.default_root.is_none() {
         errors.push(PlanError::NoRoot);
     }
 

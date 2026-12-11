@@ -8,20 +8,20 @@ pub mod settings;
 
 use kit_diag::SourceMap;
 use kit_pack::content::ContentSpec;
-use kit_pack::discovery::{DiscoveryEntry, IgnoredReason, OpenPack, discover_mods};
+use kit_pack::discovery::{DiscoveryEntry, IgnoredReason, OpenPack, ScanPath, discover};
 use kit_pack::key::KeyTy;
 use kit_pack::loader::{Content, LoadOptions, load};
 use kit_pack::manifest::GameExt;
 use kit_pack::num::FloatPolicy;
-use kit_pack::report::{KitPackError, Report};
+use kit_pack::report::Report;
 use kit_pack::resolver::{
-    Candidate, ModEntry, ModInfo, PlanStatus, ResolveInput, ResolvedPlan, Strategy, resolve,
+    Candidate, ModInfo, PlanStatus, ResolveInput, ResolvedPlan, Strategy, resolve,
 };
 use kit_pack::source::ContainerFormat;
 use kit_pack::ty::{DocSpec, Encoding, FieldDef, Layout, PackSpec, Rows, StructTy, TableSpec, Ty};
+use kit_settings::ModSettings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
 
 /// The game's `mod.json` block (`"native": { ... }`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -145,30 +145,29 @@ pub struct Mounted {
     pub content: Option<Content>,
     /// Every load error, when the plan was ready and a pack failed.
     pub report: Option<Report>,
-    /// `mods/` entries that are not packs at all.
+    /// Scanned entries that are not packs at all.
     pub ignored: Vec<(String, IgnoredReason)>,
 }
 
-/// Discovers `mods_dir`, resolves the player's `entries` against `root`,
-/// and loads the plan. The game's mount and the offline checker are this
-/// one function, so they cannot disagree.
-///
-/// # Errors
-///
-/// Only when `mods_dir` exists but cannot be listed; every pack's own
-/// failure is reported in the plan or the report.
+/// Discovers every place in `places` (`mods/` and the settings' extra
+/// packs, [`settings::NativeSettings::scan_paths`]), resolves the player's
+/// `mods` (their root override, else `root`, and their entries), and loads
+/// the plan. The game's mount and the
+/// offline checker are this one function, so they cannot disagree. Every
+/// failure, a place that cannot be read included, is a row of the plan or
+/// an error of the report.
 pub fn mount(
     spec: &ContentSpec,
     root: &OpenPack<NativeExt>,
-    mods_dir: &Path,
+    places: &[ScanPath],
     containers: &[&dyn ContainerFormat],
-    entries: &[ModEntry],
+    mods: &ModSettings,
     sources: &mut SourceMap,
-) -> Result<Mounted, KitPackError> {
+) -> Mounted {
     let mut packs = Vec::new();
     let mut candidates = Vec::new();
     let mut ignored = Vec::new();
-    for entry in discover_mods::<NativeExt>(mods_dir, containers, sources)? {
+    for entry in discover::<NativeExt>(places, containers, sources) {
         match entry {
             DiscoveryEntry::Pack(pack) => {
                 candidates.push(Candidate::Valid(ModInfo::of(&pack)));
@@ -186,9 +185,9 @@ pub fn mount(
     let plan = resolve(
         &ResolveInput {
             roots: std::slice::from_ref(&root_info),
-            default_root: Some(&root_info.id),
+            default_root: Some(mods.root.as_ref().unwrap_or(&root_info.id)),
             candidates: &candidates,
-            entries,
+            entries: &mods.entries,
         },
         Strategy::MinimalDisplacement,
     );
@@ -209,10 +208,10 @@ pub fn mount(
             Err(r) => report = Some(r),
         }
     }
-    Ok(Mounted {
+    Mounted {
         plan,
         content,
         report,
         ignored,
-    })
+    }
 }

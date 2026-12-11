@@ -237,7 +237,8 @@ pub enum PlanError {
         /// Its kind.
         kind: PackKind,
     },
-    /// No root is available.
+    /// No root is available and none was named (a named root that is
+    /// missing is [`Self::UnknownRoot`] alone).
     NoRoot,
     /// [`ResolveInput::default_root`] names no pack of `roots`.
     UnknownRoot {

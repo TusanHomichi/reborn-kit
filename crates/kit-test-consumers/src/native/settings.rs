@@ -2,10 +2,12 @@
 //! `load_list` list whose first entry is the root) and the unified v2.
 
 use kit_diag::{DecodeMode, JsonPointer};
+use kit_pack::discovery::ScanPath;
 use kit_pack::manifest::{PackId, PackKind};
 use kit_pack::resolver::ModEntry;
 use kit_settings::{Chain, GameSettings, MigrationContext, MigrationError, ModSettings, Settings};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 /// Display options.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +41,20 @@ pub struct NativeSettings {
     pub graphics: Graphics,
     /// Sound.
     pub audio: Audio,
+    /// Packs kept outside `mods/`, by path (absent in files written before
+    /// it existed, which read as none).
+    pub extra_packs: Vec<PathBuf>,
+}
+
+impl NativeSettings {
+    /// Every place the game looks for packs: `mods_dir`, then each extra
+    /// pack.
+    #[must_use]
+    pub fn scan_paths(&self, mods_dir: &Path) -> Vec<ScanPath> {
+        std::iter::once(ScanPath::Folder(mods_dir.to_path_buf()))
+            .chain(self.extra_packs.iter().cloned().map(ScanPath::Pack))
+            .collect()
+    }
 }
 
 fn default_load_list() -> Vec<String> {
@@ -69,20 +85,53 @@ fn invalid(index: usize, reason: &'static str) -> MigrationError {
     }
 }
 
+/// A v1 `load_list`, migrated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadList {
+    /// The root and the entries.
+    pub mods: ModSettings,
+    /// Listed paths no discovered pack has, kept as places to scan.
+    pub extra_packs: Vec<PathBuf>,
+}
+
 /// Converts a v1 `load_list` into a root and explicit entries: listed
 /// overlays enabled in order, every other discovered overlay disabled (so
-/// the upgrade switches nothing on).
+/// the upgrade switches nothing on). A listed name no discovered pack has
+/// is kept, never guessed at or dropped: an id as the root (first) or an
+/// enabled entry, for the resolver to report (`UnknownRoot`, a stale
+/// entry) or to match once the pack is back; a path as an extra pack to
+/// scan.
 ///
 /// # Errors
 ///
-/// An entry naming no discovered pack, a repeat, or a root out of place.
-pub fn load_list(order: &[String], cx: &MigrationContext) -> Result<ModSettings, MigrationError> {
+/// A blank name, a repeat, or a discovered root out of place.
+pub fn load_list(order: &[String], cx: &MigrationContext) -> Result<LoadList, MigrationError> {
     let mut root = None;
     let mut entries: Vec<ModEntry> = Vec::new();
+    let mut extra_packs: Vec<PathBuf> = Vec::new();
     for (i, raw) in order.iter().enumerate() {
-        let pack = cx
-            .find(raw)
-            .ok_or_else(|| invalid(i, "names no discovered pack"))?;
+        if raw.trim().is_empty() {
+            return Err(invalid(i, "is blank"));
+        }
+        let Some(pack) = cx.find(raw) else {
+            let repeated = match PackId::new(raw) {
+                Ok(id) if i == 0 => root.replace(id).is_some(),
+                Ok(id) if entries.iter().any(|e| e.id == id) => true,
+                Ok(id) => {
+                    entries.push(ModEntry { id, enabled: true });
+                    false
+                }
+                Err(_) if extra_packs.iter().any(|p| p.as_os_str() == raw.as_str()) => true,
+                Err(_) => {
+                    extra_packs.push(PathBuf::from(raw));
+                    false
+                }
+            };
+            if repeated {
+                return Err(invalid(i, "repeats a pack"));
+            }
+            continue;
+        };
         if root.as_ref() == Some(&pack.id) || entries.iter().any(|e| e.id == pack.id) {
             return Err(invalid(i, "repeats a pack"));
         }
@@ -110,19 +159,23 @@ pub fn load_list(order: &[String], cx: &MigrationContext) -> Result<ModSettings,
         id: id.clone(),
         enabled: false,
     }));
-    Ok(ModSettings { root, entries })
+    Ok(LoadList {
+        mods: ModSettings { root, entries },
+        extra_packs,
+    })
 }
 
 fn v1_to_unified(
     v1: V1,
     cx: &MigrationContext,
 ) -> Result<Settings<NativeSettings>, MigrationError> {
-    let mods = load_list(&v1.load_list, cx)?;
+    let list = load_list(&v1.load_list, cx)?;
     Ok(Settings::new(
-        mods,
+        list.mods,
         NativeSettings {
             graphics: v1.graphics,
             audio: v1.audio,
+            extra_packs: list.extra_packs,
         },
     ))
 }

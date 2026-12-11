@@ -272,10 +272,8 @@ fn a_default_root_outside_the_roots_is_an_error_and_other_roots_never_load() {
     let plan = run_with("nowhere");
     assert_eq!(plan.status, PlanStatus::Blocked);
     assert!(
-        plan.errors
-            .iter()
-            .any(|e| matches!(e, PlanError::UnknownRoot { id: x } if *x == id("nowhere"))),
-        "{:?}",
+        matches!(&plan.errors[..], [PlanError::UnknownRoot { id: x }] if *x == id("nowhere")),
+        "named and missing is one error, not also no root: {:?}",
         plan.errors
     );
     // The sandbox is installed but not the active root: a pack requiring
