@@ -74,6 +74,9 @@ impl V<'_> {
                 if matches!(**inner, Ty::Nullable(_)) {
                     return Err(self.fail(SpecProblem::BadFieldName));
                 }
+                if has_unwritable(inner) {
+                    return Err(self.fail(SpecProblem::UnwritableInNullable));
+                }
                 self.check(inner)
             }
             Ty::Struct(st) => self.check_struct(st, None),

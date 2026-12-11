@@ -4,15 +4,12 @@
 mod common;
 
 use common::*;
-use kit_pack::apply::{ApplyCx, History};
 use kit_pack::compose::{
-    DocWire, ModInput, Provenance, apply_doc, compose, decode_doc, diff_doc, doc_patch_to_wire,
-    parse_doc_patch,
+    DocWire, ModInput, Provenance, compose, decode_doc, diff_doc, doc_patch_to_wire,
 };
-use kit_pack::error::SegRef;
 use kit_pack::key::{AtomTy, Key, KeyTy};
 use kit_pack::num::{FloatPolicy, FloatWidth, canon_float};
-use kit_pack::provenance::{ConflictKind, Off};
+use kit_pack::provenance::ConflictKind;
 use kit_pack::ty::PackSpec;
 use kit_pack::wire::{Cx, Mode, decode, encode};
 use proptest::prelude::*;
@@ -21,42 +18,6 @@ use std::collections::BTreeMap;
 
 fn policies() -> impl Strategy<Value = FloatPolicy> {
     prop_oneof![Just(FloatPolicy::Disallow), Just(lenient())]
-}
-
-/// `diff`, then wire, then parse, then apply: returns the patched document.
-fn roundtrip_doc(
-    spec: &PackSpec,
-    name: &str,
-    base: &kit_pack::node::Node,
-    x: &kit_pack::node::Node,
-    with_cap: bool,
-) -> kit_pack::node::Node {
-    let doc = &spec.docs[name];
-    let caps = caps(with_cap);
-    let patch = diff_doc(doc, base, x, &caps).unwrap_or_else(|e| panic!("diff {name}: {e}"));
-    let Some(patch) = patch else {
-        assert_eq!(base, x, "{name}: no patch for different values");
-        return base.clone();
-    };
-    let wire = doc_patch_to_wire(doc, &patch);
-    let parsed = parse_doc_patch(doc, &wire, &caps)
-        .unwrap_or_else(|e| panic!("parse {name}: {e}\n{wire:?}"));
-    assert_eq!(parsed, patch, "{name}: patch AST survives its wire form");
-    let mut out = base.clone();
-    let mut history = History::default();
-    let mut conflicts = Vec::new();
-    let mut cx = ApplyCx {
-        mod_ix: 0,
-        caps: &caps,
-        home: None,
-        history: &mut history,
-        rec: &mut Off,
-        conflicts: &mut conflicts,
-        path: vec![SegRef::Doc(name)],
-    };
-    apply_doc(doc, &mut out, &parsed, &mut cx)
-        .unwrap_or_else(|e| panic!("apply {name}: {e}\n{wire:?}"));
-    out
 }
 
 proptest! {

@@ -4,15 +4,15 @@
 
 use super::shorthand::{self, LayerCx};
 use crate::apply::{ApplyCx, History};
-use crate::compose::{DocWire, apply_doc, decode_doc, parse_doc_patch};
+use crate::compose::{DocPatch, DocWire, apply_doc, decode_added, decode_doc, parse_doc_patch};
 use crate::content::{Binding, Load};
-use crate::error::{PatchError, SegRef};
+use crate::error::{PatchError, PatchErrorKind, SegRef};
 use crate::node::Node;
-use crate::provenance::{Conflict, Recorder};
-use crate::report::{KitPackError, locate};
+use crate::provenance::{Conflict, Op, Recorder};
+use crate::report::{KitPackError, KitPackErrorKind, locate};
 use crate::source::RelPath;
 use crate::ty::{DocSpec, Layout};
-use kit_diag::{FileId, SourceMap};
+use kit_diag::{FileId, JsonPointer, SourceMap};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,6 +29,10 @@ pub(crate) struct PatchFile {
 pub(crate) struct LayerPatch {
     pub(crate) layer: usize,
     pub(crate) files: BTreeMap<String, PatchFile>,
+    /// Whether the file is a whole new document rather than a patch: a
+    /// member of an open family the root does not have, from a pack that
+    /// orders itself after no earlier pack supplying it ([`DocState::classify`]).
+    pub(crate) adds: bool,
 }
 
 /// One base file of the root.
@@ -73,10 +77,41 @@ impl DocState {
                 LayerPatch {
                     layer,
                     files: BTreeMap::new(),
+                    adds: false,
                 },
             );
         }
         &mut self.patches[at]
+    }
+
+    /// Decides which layers add the document: none when the root has it;
+    /// otherwise the first layer, and every later one that orders itself
+    /// after no earlier supplier (`reach[later][earlier]` over overlay
+    /// positions), since it was written without knowing of the others. A
+    /// layer that does order itself after one patches what it added.
+    pub(crate) fn classify(&mut self, reach: &[Vec<bool>]) {
+        let rooted = !self.base.is_empty();
+        let layers: Vec<usize> = self.patches.iter().map(|p| p.layer).collect();
+        for (i, patch) in self.patches.iter_mut().enumerate() {
+            let depends = |earlier: &usize| {
+                reach
+                    .get(patch.layer - 1)
+                    .and_then(|r| r.get(earlier - 1))
+                    .copied()
+                    .unwrap_or(false)
+            };
+            patch.adds = !rooted && !layers[..i].iter().any(depends);
+        }
+    }
+
+    /// What overlay `layer`'s files are to this document.
+    pub(crate) fn role(&self, layer: usize) -> super::FileRole {
+        let adds = self.patches.iter().any(|p| p.layer == layer && p.adds);
+        if adds {
+            super::FileRole::Added
+        } else {
+            super::FileRole::Patch
+        }
     }
 
     /// The file an engine error at `path` points into: the merged-directory
@@ -128,8 +163,9 @@ pub(crate) struct Failed {
     pub(crate) layer: usize,
 }
 
-/// Decodes the base and applies every layer, recording writes as overlay
-/// position `layer - 1`.
+/// Decodes the base (or the first pack's whole file, for a member a pack
+/// added) and applies every layer, recording writes as overlay position
+/// `layer - 1`.
 pub(crate) fn compose<R: Recorder>(
     cx: &ComposeCx<'_>,
     state: &DocState,
@@ -137,29 +173,93 @@ pub(crate) fn compose<R: Recorder>(
     rec: &mut R,
     conflicts: &mut Vec<Conflict>,
 ) -> Result<Node, Failed> {
-    let Some(wire) = state.base_wire(cx.spec.layout) else {
-        return Err(Failed {
-            error: KitPackError::from(crate::report::KitPackErrorKind::UnknownDoc {
-                doc: cx.name.to_owned(),
-            }),
-            layer: 0,
-        });
-    };
-    let mut node = decode_doc(cx.spec, &wire).map_err(|e| {
-        let file = DocState::file_for(&state.base, &e).and_then(|b| b.file);
-        let error = match file {
-            Some(file) => KitPackError::patch(cx.sources, file, &e),
-            None => KitPackError::from(crate::report::KitPackErrorKind::Patch(e.kind)),
+    let failed = |layer: usize| move |error| Failed { error, layer };
+    let mut layers = state.patches.iter();
+    let mut node = if state.base.is_empty() {
+        let Some(first) = layers.next().filter(|l| l.adds) else {
+            return Err(Failed {
+                error: KitPackError::from(KitPackErrorKind::UnknownDoc {
+                    doc: cx.name.to_owned(),
+                }),
+                layer: 0,
+            });
         };
-        Failed { error, layer: 0 }
-    })?;
-    for layer in &state.patches {
-        apply_layer(cx, layer, &mut node, history, rec, conflicts).map_err(|error| Failed {
-            error,
-            layer: layer.layer,
-        })?;
+        add_layer(cx, first, rec).map_err(failed(first.layer))?
+    } else {
+        let Some(wire) = state.base_wire(cx.spec.layout) else {
+            return Err(Failed {
+                error: KitPackError::from(KitPackErrorKind::UnknownDoc {
+                    doc: cx.name.to_owned(),
+                }),
+                layer: 0,
+            });
+        };
+        decode_doc(cx.spec, &wire).map_err(|e| {
+            let file = DocState::file_for(&state.base, &e).and_then(|b| b.file);
+            let error = match file {
+                Some(file) => KitPackError::patch(cx.sources, file, &e),
+                None => KitPackError::from(KitPackErrorKind::Patch(e.kind)),
+            };
+            Failed { error, layer: 0 }
+        })?
+    };
+    for layer in layers {
+        if layer.adds {
+            node = add_layer(cx, layer, rec).map_err(failed(layer.layer))?;
+        } else {
+            apply_layer(cx, layer, &mut node, history, rec, conflicts)
+                .map_err(failed(layer.layer))?;
+        }
     }
     Ok(node)
+}
+
+/// A layer that adds the document: its whole file, recorded as one
+/// addition at the document root, so a second pack adding it without
+/// ordering itself after the first is an unordered conflict.
+fn add_layer<R: Recorder>(
+    cx: &ComposeCx<'_>,
+    layer: &LayerPatch,
+    rec: &mut R,
+) -> Result<Node, KitPackError> {
+    let node = added(
+        cx.spec,
+        &cx.bindings,
+        layer,
+        &cx.caps[layer.layer],
+        cx.sources,
+    )?;
+    if R::ENABLED {
+        let mod_ix = u32::try_from(layer.layer - 1).unwrap_or(u32::MAX);
+        rec.write(mod_ix, &[SegRef::Doc(cx.name)], Op::Add, Some(&node));
+    }
+    Ok(node)
+}
+
+/// A mod-added family member: the layer's one file decoded whole as a
+/// value the mod writes ([`decode_added`]), with no record for a
+/// shorthand to expand against.
+pub(crate) fn added(
+    spec: &DocSpec,
+    bindings: &[&Binding],
+    layer: &LayerPatch,
+    caps: &BTreeSet<String>,
+    sources: &SourceMap,
+) -> Result<Node, KitPackError> {
+    let Some(file) = layer.files.values().next() else {
+        return Err(KitPackErrorKind::Patch(PatchErrorKind::SparseOnAbsent).into());
+    };
+    for binding in bindings.iter().filter(|b| b.fields.is_none()) {
+        let keys = binding.codec.keys();
+        if let Some(key) = keys.iter().find(|k| file.value.get(**k).is_some()) {
+            let kind = KitPackErrorKind::ShorthandWithoutBase {
+                codec: binding.codec.name(),
+            };
+            let at = locate(sources, file.file, JsonPointer::root().child(*key));
+            return Err(KitPackError::new(kind, Some(at)));
+        }
+    }
+    decode_added(spec, &file.value, caps).map_err(|e| KitPackError::patch(sources, file.file, &e))
 }
 
 fn apply_layer<R: Recorder>(
@@ -196,7 +296,7 @@ fn apply_layer<R: Recorder>(
         let file = DocState::file_for(&layer.files, &e).map(|f| f.file);
         match file {
             Some(file) => KitPackError::patch(cx.sources, file, &e),
-            None => KitPackError::from(crate::report::KitPackErrorKind::Patch(e.kind)),
+            None => KitPackError::from(KitPackErrorKind::Patch(e.kind)),
         }
     };
     let parsed = parse_doc_patch(cx.spec, &wire, caps).map_err(located)?;
@@ -222,13 +322,14 @@ pub(crate) fn wire_of(layout: Layout, mut values: BTreeMap<String, Value>) -> Do
 
 /// Shape-checks one layer's patch without a base: everything but codec
 /// keys at their bound sites, which need the record they expand against.
+/// Returns the patch as parsed without them.
 pub(crate) fn shape_check(
     spec: &DocSpec,
     bindings: &[&Binding],
     layer: &LayerPatch,
     caps: &BTreeSet<String>,
     sources: &SourceMap,
-) -> Result<(), KitPackError> {
+) -> Result<DocPatch, KitPackError> {
     let values = layer
         .files
         .iter()
@@ -240,15 +341,13 @@ pub(crate) fn shape_check(
             (m.clone(), v)
         })
         .collect();
-    parse_doc_patch(spec, &wire_of(spec.layout, values), caps)
-        .map(|_| ())
-        .map_err(|e| {
-            let file = DocState::file_for(&layer.files, &e).map(|f| f.file);
-            match file {
-                Some(file) => KitPackError::patch(sources, file, &e),
-                None => KitPackError::from(crate::report::KitPackErrorKind::Patch(e.kind)),
-            }
-        })
+    parse_doc_patch(spec, &wire_of(spec.layout, values), caps).map_err(|e| {
+        let file = DocState::file_for(&layer.files, &e).map(|f| f.file);
+        match file {
+            Some(file) => KitPackError::patch(sources, file, &e),
+            None => KitPackError::from(KitPackErrorKind::Patch(e.kind)),
+        }
+    })
 }
 
 /// Removes `binding`'s keys where its codec reads them: the root object,

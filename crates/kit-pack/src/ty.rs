@@ -395,6 +395,7 @@ pub struct SpecError {
 
 /// What is wrong with a spec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SpecProblem {
     /// Integer bounds outside `±SAFE_INT` or inverted.
     BadIntBounds,
@@ -422,6 +423,9 @@ pub enum SpecProblem {
     /// A read-only or capability field inside list items: lists are
     /// written whole, so such a field could never be kept.
     UnwritableInList,
+    /// A read-only or capability field inside a nullable value: a mod could
+    /// null it, and writing it back would need the field it may not write.
+    UnwritableInNullable,
     /// A declared default that does not decode as its field's type.
     BadDefault,
 }

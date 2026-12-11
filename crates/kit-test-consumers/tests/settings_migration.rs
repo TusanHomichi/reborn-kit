@@ -304,3 +304,36 @@ fn a_native_file_without_any_version_is_v1() {
     ));
     assert_eq!(loaded.settings.mods.root, Some(id("sandbox")));
 }
+
+#[test]
+fn a_cartridge_file_without_a_version_is_v2_and_keeps_its_v2_options() {
+    let unversioned = r#"{
+  "graphics": { "ui_percent": 150 },
+  "audio": { "quiet_in_background": true },
+  "mods": { "disabled": ["loud-bells"] }
+}"#;
+    let (_dir, path) = write(unversioned);
+    let loaded = load::<CartridgeSettings>(&path, &cartridge_context());
+    assert!(
+        matches!(
+            loaded.notices[..],
+            [Notice::Migrated { from: 2, to: 3, .. }]
+        ),
+        "{:?}",
+        loaded.notices
+    );
+    assert!(matches!(loaded.persistence, Persistence::Writable(_)));
+    let game = &loaded.settings.game;
+    assert_eq!(game.graphics.ui_percent, 150);
+    assert_eq!(game.graphics.scale, 3, "v2 default");
+    assert!(game.audio.quiet_in_background);
+    assert!(
+        loaded
+            .settings
+            .mods
+            .entries
+            .iter()
+            .any(|e| e.id == id("loud-bells") && !e.enabled)
+    );
+    assert_eq!(fs::read_to_string(&path).expect("read"), unversioned);
+}

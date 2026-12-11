@@ -1,5 +1,7 @@
 //! Cartridge settings: v1 (fewer options), v2 (more options, the old
-//! enabled/disabled/load-order mod lists) and the unified v3.
+//! enabled/disabled/load-order mod lists) and the unified v3. The v2 writer
+//! filled every field from defaults, so a v2 file may carry no version at
+//! all; a file without one is read as v2.
 
 use kit_diag::{DecodeMode, JsonPointer};
 use kit_pack::manifest::{PackId, PackKind};
@@ -134,7 +136,8 @@ pub struct V1 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct V2 {
-    /// Always 2.
+    /// 2, or absent.
+    #[serde(default)]
     pub format_version: u32,
     /// Display.
     #[serde(default)]
@@ -252,6 +255,8 @@ fn v2_to_unified(
 }
 
 impl GameSettings for CartridgeSettings {
+    const MISSING_VERSION: Option<u32> = Some(2);
+
     fn migrations() -> Chain<Settings<Self>> {
         Chain::<V1>::start(1, DecodeMode::Strict)
             .then::<V2>(DecodeMode::Strict, v1_to_v2)

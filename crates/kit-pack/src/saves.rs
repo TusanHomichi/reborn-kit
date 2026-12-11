@@ -74,6 +74,11 @@ pub enum SaveCause {
         /// Document file it patches.
         target: RelPath,
     },
+    /// A new member of an open family.
+    Added {
+        /// Document file it adds.
+        target: RelPath,
+    },
     /// A file in a game extra directory (scripts, for example).
     Extra {
         /// File path.
@@ -127,6 +132,9 @@ pub fn save_plan(content: &Content, policy: &PresentationPolicy) -> SavePlan {
             for file in &pack.files {
                 match file.role {
                     FileRole::Patch | FileRole::Doc => causes.push(SaveCause::Patch {
+                        target: file.target.clone(),
+                    }),
+                    FileRole::Added => causes.push(SaveCause::Added {
                         target: file.target.clone(),
                     }),
                     FileRole::Extra => causes.push(SaveCause::Extra {

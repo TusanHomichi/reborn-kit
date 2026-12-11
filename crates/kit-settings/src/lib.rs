@@ -19,7 +19,7 @@ mod load;
 pub mod migrate;
 mod store;
 
-pub use file::{SaveError, SettingsFile};
+pub use file::{SaveError, SaveWarning, SettingsFile};
 pub use load::{Damage, Loaded, LockReason, Notice, Persistence, load};
 pub use migrate::{Chain, KnownPack, MigrationContext, MigrationError, RunError};
 pub use store::{Locked, SaveOutcome, SettingsStore, Store, Writable, emit_load_notice};

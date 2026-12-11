@@ -7,6 +7,7 @@
 //! - [`wire`], [`patch`], [`apply`], [`diff`], [`compose`]: decode, parse,
 //!   apply and diff, with the law `apply(base, diff(base, x)) == x`;
 //! - [`provenance`]: who wrote what, and how overlapping writes relate;
+//!   [`footprint`] finds the writes a patch makes before its base is read;
 //! - [`constraints`]: post-merge references and budgets;
 //! - [`schema`]: Draft 2020-12 schemas for documents and patches.
 //!
@@ -32,6 +33,7 @@ pub mod content;
 pub mod diff;
 pub mod discovery;
 pub mod error;
+pub mod footprint;
 pub mod fuzz;
 pub mod key;
 pub mod loader;

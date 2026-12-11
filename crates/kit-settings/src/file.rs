@@ -5,7 +5,9 @@
 //!   an existing file's permissions carry over to the new one.
 //! - Each save writes a unique sibling temporary file (`create_new`, so a
 //!   stale `.tmp` of any kind is never reused or clobbered), syncs it,
-//!   renames it over the target and syncs the parent directory.
+//!   renames it over the target and syncs the parent directory. Once the
+//!   rename has happened the save succeeded: a failed directory sync is a
+//!   [`SaveWarning`], not a [`SaveError`].
 //! - Backups never overwrite an earlier backup or a dangling symlink at a
 //!   candidate name.
 
@@ -57,6 +59,36 @@ impl std::fmt::Display for SaveError {
 
 impl std::error::Error for SaveError {}
 
+/// A save that replaced the file but could not confirm it is durable.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SaveWarning {
+    /// The new file is in place, but syncing its directory failed, so a
+    /// power loss before the system flushes it could bring back the
+    /// previous file.
+    DirectoryNotSynced {
+        /// The directory.
+        dir: PathBuf,
+        /// The sync error.
+        error: io::Error,
+    },
+}
+
+impl std::fmt::Display for SaveWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DirectoryNotSynced { dir, error } => write!(
+                f,
+                "settings were saved, but {} could not be synced: {error}",
+                dir.display()
+            ),
+        }
+    }
+}
+
+/// How a directory is synced after the rename; tests inject failures.
+pub(crate) type SyncOp = fn(&Path) -> io::Result<()>;
+
 /// Write access to the settings file. Only a load that found the file
 /// writable creates one.
 #[derive(Debug)]
@@ -64,6 +96,7 @@ pub struct SettingsFile {
     path: PathBuf,
     /// Version of a migrated legacy file to keep before the first save.
     keep_original: Option<u32>,
+    pub(crate) sync: SyncOp,
 }
 
 impl SettingsFile {
@@ -71,6 +104,7 @@ impl SettingsFile {
         Self {
             path: path.to_path_buf(),
             keep_original,
+            sync: sync_dir,
         }
     }
 
@@ -81,12 +115,16 @@ impl SettingsFile {
     }
 
     /// Writes `settings` atomically. The first save after a migration first
-    /// keeps the legacy file as `settings.json.v<N>.bak`.
+    /// keeps the legacy file as `settings.json.v<N>.bak`. Returns a warning
+    /// when the file was replaced but its directory could not be synced.
     ///
     /// # Errors
     ///
     /// See [`SaveError`]; the previous file is left intact.
-    pub fn save<G: GameSettings>(&mut self, settings: &Settings<G>) -> Result<(), SaveError> {
+    pub fn save<G: GameSettings>(
+        &mut self,
+        settings: &Settings<G>,
+    ) -> Result<Option<SaveWarning>, SaveError> {
         let value = settings.at_current();
         let mut json = serde_json::to_string_pretty(&value).map_err(SaveError::Encode)?;
         json.push('\n');
@@ -101,13 +139,14 @@ impl SettingsFile {
                 .map_err(|(path, error)| SaveError::Backup { path, error })?;
             self.keep_original = None;
         }
-        write_atomic(&target, json.as_bytes()).map_err(write)
+        write_atomic(&target, json.as_bytes(), self.sync).map_err(write)
     }
 }
 
 /// Follows symlinks (relative ones against their own directory) to the
-/// file a save must replace, so the link itself survives.
-fn resolve_target(path: &Path) -> io::Result<PathBuf> {
+/// file a save must replace or a damaged load must move aside, so the link
+/// itself survives.
+pub(crate) fn resolve_target(path: &Path) -> io::Result<PathBuf> {
     let mut current = path.to_path_buf();
     for _ in 0..32 {
         match fs::symlink_metadata(&current) {
@@ -160,7 +199,9 @@ fn create_unique_temp(target: &Path) -> io::Result<(PathBuf, File)> {
     ))
 }
 
-fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Replaces `target` with `bytes`. An error means `target` is untouched; a
+/// warning means it was replaced but `sync` failed on its directory.
+fn write_atomic(target: &Path, bytes: &[u8], sync: SyncOp) -> io::Result<Option<SaveWarning>> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -184,21 +225,26 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     let (temp, mut file) = create_unique_temp(target)?;
-    let result = (|| {
+    let written = (|| {
         if let Some(perms) = perms {
             file.set_permissions(perms)?;
         }
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, target)?;
-        sync_dir(parent)
+        fs::rename(&temp, target)
     })();
-    if result.is_err() && temp.exists() {
+    if let Err(e) = written {
         // The original is untouched; drop only our partial copy.
         let _ = fs::remove_file(&temp);
+        return Err(e);
     }
-    result
+    Ok(sync(parent)
+        .err()
+        .map(|error| SaveWarning::DirectoryNotSynced {
+            dir: parent.to_path_buf(),
+            error,
+        }))
 }
 
 #[cfg(unix)]
@@ -331,5 +377,29 @@ mod tests {
         let kept = move_to_backup_with(&path, &first_taken).expect("moves");
         assert_eq!(kept, dir.path().join("settings.json.damaged-2"));
         assert!(!dir.path().join("settings.json.damaged").exists());
+    }
+
+    #[test]
+    fn a_failed_directory_sync_after_the_rename_is_a_warning_not_a_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("settings.json");
+        fs::write(&target, b"old").expect("write");
+        let failing: SyncOp = |_| Err(io::Error::from(io::ErrorKind::Unsupported));
+        let warning = write_atomic(&target, b"new", failing).expect("replaced");
+        assert!(matches!(
+            warning,
+            Some(SaveWarning::DirectoryNotSynced { ref dir, .. }) if dir == target.parent().expect("parent")
+        ));
+        assert_eq!(fs::read(&target).expect("read"), b"new");
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .expect("list")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(left, ["settings.json"]);
+        assert!(
+            write_atomic(&target, b"newer", |_| Ok(()))
+                .expect("replaced")
+                .is_none()
+        );
     }
 }

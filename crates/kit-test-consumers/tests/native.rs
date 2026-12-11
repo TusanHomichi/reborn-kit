@@ -301,6 +301,45 @@ fn defect_4_one_loader_for_mounting_and_checking() {
     );
 }
 
+#[test]
+fn a_mod_adds_a_map_and_a_later_mod_extends_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mods = dir.path();
+    mod_dir(
+        mods,
+        "cellar",
+        &[(
+            "patches/maps/cellar.json",
+            r#"{"name": "cellar", "tiles": [[1, 1], [1, 0]]}"#,
+        )],
+    );
+    let door = manifest(
+        "cellar-door",
+        "overlay",
+        &json!({"requires": {"cellar": "*"}}),
+    );
+    write_dir(
+        &mods.join("cellar-door"),
+        &[
+            ("mod.json", &door),
+            (
+                "patches/maps/cellar.json",
+                br#"{"tiles": {"cells": [[1, 1, 7]]}}"#,
+            ),
+        ],
+    );
+    let (mounted, mut sources) = mount_in(mods, &[]);
+    assert_eq!(mounted.plan.status, PlanStatus::Ready);
+    let mut content = mounted.content.expect("loads");
+    content
+        .doc("maps/cellar.json", &mut sources)
+        .expect("composes");
+    assert_eq!(
+        file_value(content.value("maps/cellar.json"))["tiles"],
+        json!([[1, 1], [1, 7]])
+    );
+}
+
 /// Defect 5: the same id in two files was last-one-wins.
 #[test]
 fn defect_5_the_same_id_under_different_file_names_is_a_duplicate() {

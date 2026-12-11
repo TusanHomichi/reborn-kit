@@ -8,7 +8,7 @@ the map and the reasons.
 
 | Crate | Owns | Depends on |
 |---|---|---|
-| `kit-diag` | Spanned JSON (duplicate members rejected), JSON Pointers, located diagnostics, closest-match hints, strict and lenient decoding | serde, serde_json |
+| `kit-diag` | Spanned JSON (duplicate members rejected, one leading byte-order mark dropped), JSON Pointers, located diagnostics, closest-match hints, strict and lenient decoding | serde, serde_json |
 | `kit-pack` | The patch engine, pack manifests, sources and discovery, the content spec, the loader, shorthand codecs, the resolver, save isolation, the shareability guard | `kit-diag`, semver |
 | `kit-settings` | One versioned `settings.json`, typed migrations, fail-closed persistence | `kit-diag`, `kit-pack` (ids and mod entries) |
 | `kit-test-consumers` | Three differently shaped games written against public API only (never shipped) | all three |
@@ -46,11 +46,18 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   `load_before` (transitively) make a later write an intentional override.
   Its cost does not grow with base size (`tests/alloc_overhead.rs`).
 - **Schema equivalence (E8).** `patch_schema`/`value_schema` emit Draft
-  2020-12 schemas that accept exactly what the runtime accepts, except a
-  short, tested list of gaps JSON Schema cannot express (integral floats
-  under integer-strict policy, duplicate members collapsed by JSON
-  parsers); `tests/schema_equiv.rs` fuzzes both sides and asserts that
-  every disagreement is a listed gap.
+  2020-12 schemas that accept exactly what the runtime accepts, except the
+  ten `ErrorClass::ShapeGap` kinds JSON Schema cannot express: an integral
+  float under integer-strict policy (`IntegralFloat`); a repeated member,
+  which JSON parsers collapse (`DuplicateMember`); the same key twice in
+  one table (`DuplicateKey`) or in two files of a merged directory
+  (`DuplicateKeyAcrossFiles`); dense keys that are not `0..n`
+  (`DenseKeyMismatch`); one set element both added and removed
+  (`AddRemoveOverlap`); one grid cell written twice (`DuplicateCell`); and
+  one key edited and deleted, edited and added, or added and deleted in the
+  same patch (`EditAndDelete`, `EditAndAdd`, `AddAndDelete`).
+  `tests/schema_equiv.rs` fuzzes both sides, asserts that every
+  disagreement is one of these, and provokes each one directly.
 
 ## Packs
 
@@ -58,7 +65,8 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   checked), `id`, `name`, `version` (semver), `kind`
   (`base`/`sandbox`/`total_conversion`/`overlay`), relations
   (`requires` with version ranges, `load_after`, `load_before`,
-  `conflicts`), `capabilities`, and one namespaced block
+  `conflicts`; a root kind may only declare `conflicts`, since nothing
+  loads before it), `capabilities`, and one namespaced block
   `"game": {"<namespace>": {...}}` decoded into the game's `GameExt`.
   Unknown fields are refused anywhere, with a closest-match hint. A legacy
   `pack.json` is named as such, never guessed at.
@@ -70,18 +78,47 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   directory (one table split across files; the same key in two files, of
   the base or of one pack's patch, is an error, so no pack moves a row to
   another file), or a family (`EachFile`: one document per file, such as one per
-  map). Documents load eagerly or lazily. Root files a document does not own
-  are assets; overlays put patches under `patches/`, replacement files under
-  `assets/`, and game files under declared extra directories, and anything
-  else is refused.
+  map). Documents load eagerly or lazily. Paths are relative to the pack: a
+  root's file a document does not own is an asset at its own path, and an
+  overlay's `assets/<path>` replaces (or adds) the asset at `<path>`;
+  overlays put patches under `patches/<path>` and game files under declared
+  extra directories, and anything else is refused.
+- **Open families.** A family is closed by default: a patch for a member
+  the root does not ship is `UnknownPatchTarget`. `open_family` lets
+  overlays add members. A file under `patches/<dir>/` with no root member is
+  a new member when its pack builds on no earlier supplier of it (its role
+  is `FileRole::Added`, its save cause `SaveCause::Added`), and a patch to
+  the earlier one otherwise. A new member is decoded whole, as a value the
+  pack writes: every required field, only fields the pack may write
+  (read-only ones take their declared defaults), and no shorthand. It then
+  composes, conflicts and is checked like any document: with provenance
+  on, two unordered packs adding the same member conflict unless they add
+  identical values, and a pack that requires the adder patches its member.
+  `ensure_shareable` has no root member to compare an added one with, so
+  it does not audit it.
 - **Loader.** `load` lists and classifies every file once, parses every
   patch once and shape-checks it, composes eager documents, and leaves lazy
   documents unread until `Content::doc`. Post-merge constraints (typed
   references, byte budgets) run once every eager document composed, so one
   failure cannot cascade into false dangling references, and an unrelated
-  error cannot hide a real one. `check` is the same mount plus every lazy
+  error cannot hide a real one. Eager documents are final after mount, so
+  references out of a lazy document or family member are checked against
+  them when it composes (first `doc`, and `check`); a family loaded eagerly
+  is checked at `load`. References into a lazy document are refused by the
+  spec (`LazyNamedTable`). `check` is the same mount plus every lazy
   document, reporting each document's errors once. `Content::reload`
-  recomposes one document transactionally after a file changes.
+  recomposes one document transactionally after a file changes, and picks
+  up a patch file that appeared after mount: a pending lazy document's new
+  patch is shape- and conflict-checked and listed, without composing it.
+- **What fails at `load`, and what later.** `load` refuses everything it
+  can find without reading a lazy document's base: shape errors in every
+  patch and new member, and writes from packs that do not order each other
+  to the same lazy path (the unordered-conflict policy). Errors that need
+  the base (`SparseOnAbsent`, an edit of a key the base lacks, a conflict
+  only a shorthand's expansion creates, a dangling reference) surface on
+  the first `doc` of that document, or in `check`. A mod manager should run
+  `check` (or keep a composition it cached) whenever the mod set changes,
+  so a player never meets them in game.
 - **Locations.** Every error carries the pack, the file, a JSON Pointer and
   the span of the value token, found structurally (never by searching the
   text). Post-merge findings are spelled in the file an author fixes: by
@@ -161,13 +198,16 @@ comparison baseline. The matrix below is rendered from
 - **Fail closed.** `load` never writes. The decision table (missing,
   damaged, legacy, current, newer-readable, newer-unreadable, unreadable)
   is documented on `kit_settings::load`. Damaged files are moved aside
-  before defaults are used; files from a newer version are never
-  overwritten, whether or not they parse.
+  before defaults are used (behind a symlink, the file it points to moves
+  and the link stays); files from a newer version are never overwritten,
+  whether or not they parse. One leading byte-order mark is ignored.
 - **Typestate.** A `SettingsStore<G, Locked>` has no `save`; the compile
   failure is a doctest. `SaveOutcome` is typed (`Clean`, `Saved`,
-  `Locked`, `Failed`), and saves are atomic: a unique temp file, `fsync`,
-  rename, parent sync, kept permissions, symlinks followed, the first
-  migration's original kept as `settings.json.v<N>.bak`.
+  `SavedWithWarning`, `Locked`, `Failed`), and saves are atomic: a unique
+  temp file, `fsync`, rename, parent sync, kept permissions, symlinks
+  followed, the first migration's original kept as
+  `settings.json.v<N>.bak`. Once the rename happened the save stands: a
+  failed parent sync is a `SaveWarning`, the changes count as saved.
 
 ## Decisions taken while merging the spikes
 
@@ -178,7 +218,14 @@ comparison baseline. The matrix below is rendered from
   language, so every guarantee of the engine covers them.
 - Lazy documents keep their patches parsed and shape-checked at mount: a
   broken patch to a map is reported when the game starts, not when the
-  player walks into the map.
+  player walks into the map. Their unordered conflicts are found at mount
+  too, by replaying only the writes composition certainly makes into a
+  branch of the ledger (`kit_pack::footprint`): values are recorded by
+  their writable part, and a delete counts only where earlier layers decide
+  the key exists. The check is sound but not complete: whatever it refuses,
+  composition would refuse too (a property test holds it to that), and the
+  rest is left to composition. Shorthand writes depend on the base, so they
+  are left out at mount and caught when the document composes.
 - Allocation is measured with a counting allocator from a dependency
   (`allocation-counter`), because the workspace forbids `unsafe`.
 - Unknown members, unknown directives and errors inside `$add` rows are
@@ -186,15 +233,16 @@ comparison baseline. The matrix below is rendered from
 
 ## Left for adopting games (Wave 2b)
 
-- **Families are closed.** An overlay cannot add a new member to a family
-  (a new map file); add it through an extra directory or extend the spec.
-- **Reload covers existing files.** A base file that appears after mount is
-  not picked up by `Content::reload`; remount instead.
+- **Families are closed unless opened.** Open a family with `open_family`
+  where mods may add members (see [Packs](#packs)); keep it closed where a
+  member's name is a contract with code.
+- **Reload covers patches.** A root file that appears after mount is not
+  picked up by `Content::reload`; remount instead.
 - **Codecs see earlier layers only.** A shorthand expands against the
   record as packs before it composed it, which is what an author sees, but
   a later pack's change to the same record is not visible to the codec.
-- **Constraints cover eager documents.** References into or out of lazy
-  documents are not checked after merge; keep referenced tables eager.
+- **Referenced tables stay eager.** A table other documents reference
+  cannot live in a lazy document (`LazyNamedTable`).
 - **Cold-path re-tokenizing.** Locating an engine error re-tokenizes the
   file's retained text (not counted as a load parse); fine for errors,
   not for hot paths.

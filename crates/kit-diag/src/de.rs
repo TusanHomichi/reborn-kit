@@ -239,6 +239,9 @@ struct NodeDe<'de, 'c> {
     node: &'de JsonNode,
     ptr: JsonPointer,
     key_origin: Option<Origin>,
+    /// Fields of the struct this value is a member of, for an unknown-field
+    /// error (empty for a map entry, an item or the root).
+    siblings: &'static [&'static str],
     cx: &'c Ctx,
 }
 
@@ -248,6 +251,7 @@ impl<'de, 'c> NodeDe<'de, 'c> {
             node,
             ptr: JsonPointer::root(),
             key_origin: None,
+            siblings: &[],
             cx,
         }
     }
@@ -257,6 +261,7 @@ impl<'de, 'c> NodeDe<'de, 'c> {
             node,
             ptr: self.ptr.child(token),
             key_origin,
+            siblings: &[],
             cx: self.cx,
         }
     }
@@ -301,6 +306,7 @@ impl<'de> de::Deserializer<'de> for NodeDe<'de, '_> {
                 parent: &self,
                 members: members.iter().collect::<Vec<_>>().into_iter(),
                 current: None,
+                fields: &[],
             }),
         };
         result.map_err(|e| self.fail(e))
@@ -315,26 +321,31 @@ impl<'de> de::Deserializer<'de> for NodeDe<'de, '_> {
         let JsonKind::Object(members) = &self.node.kind else {
             return de::Deserializer::deserialize_any(self, visitor);
         };
-        if self.cx.mode == DecodeMode::Strict {
-            return de::Deserializer::deserialize_any(self, visitor);
-        }
-        // Lenient: skip (and report) undeclared keys before the type sees
-        // them, so even `deny_unknown_fields` types read newer files.
-        let mut kept = Vec::with_capacity(members.len());
-        for m in members {
-            if fields.contains(&m.key.as_str()) {
-                kept.push(m);
-            } else {
-                self.cx
-                    .skipped
-                    .borrow_mut()
-                    .push(self.ptr.child(m.key.clone()));
+        let kept = if self.cx.mode == DecodeMode::Strict {
+            // Every key reaches the type; one it ignores fails in
+            // `deserialize_ignored_any`, naming `fields`.
+            members.iter().collect()
+        } else {
+            // Lenient: skip (and report) undeclared keys before the type
+            // sees them, so even `deny_unknown_fields` types read newer files.
+            let mut kept = Vec::with_capacity(members.len());
+            for m in members {
+                if fields.contains(&m.key.as_str()) {
+                    kept.push(m);
+                } else {
+                    self.cx
+                        .skipped
+                        .borrow_mut()
+                        .push(self.ptr.child(m.key.clone()));
+                }
             }
-        }
+            kept
+        };
         let result = visitor.visit_map(MapDe {
             parent: &self,
             members: kept.into_iter(),
             current: None,
+            fields,
         });
         result.map_err(|e| self.fail(e))
     }
@@ -383,7 +394,7 @@ impl<'de> de::Deserializer<'de> for NodeDe<'de, '_> {
                 let origin = self.key_origin.unwrap_or(self.node.origin);
                 Err(DecodeError::new(DecodeErrorKind::UnknownField {
                     field,
-                    expected: &[],
+                    expected: self.siblings,
                 })
                 .locate(&self.ptr, origin))
             }
@@ -446,6 +457,8 @@ struct MapDe<'p, 'de, 'c> {
     parent: &'p NodeDe<'de, 'c>,
     members: std::vec::IntoIter<&'de Member>,
     current: Option<&'de Member>,
+    /// The struct's fields (empty for a map).
+    fields: &'static [&'static str],
 }
 
 impl<'de> MapAccess<'de> for MapDe<'_, 'de, '_> {
@@ -472,9 +485,10 @@ impl<'de> MapAccess<'de> for MapDe<'_, 'de, '_> {
         let Some(member) = self.current.take() else {
             return Err(de::Error::custom("map value requested before its key"));
         };
-        let child = self
-            .parent
-            .child(&member.value, member.key.clone(), Some(member.key_origin));
+        let mut child =
+            self.parent
+                .child(&member.value, member.key.clone(), Some(member.key_origin));
+        child.siblings = self.fields;
         let ptr = child.ptr.clone();
         seed.deserialize(child)
             .map_err(|e| e.locate(&ptr, member.value.origin))
@@ -537,10 +551,10 @@ impl<'de> VariantAccess<'de> for NodeDe<'de, '_> {
 
     fn struct_variant<V: Visitor<'de>>(
         self,
-        _fields: &'static [&'static str],
+        fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, DecodeError> {
-        de::Deserializer::deserialize_any(self, visitor)
+        de::Deserializer::deserialize_struct(self, "", fields, visitor)
     }
 }
 

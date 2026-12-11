@@ -155,3 +155,47 @@ fn a_changed_patch_recomposes_only_its_document() {
     assert_eq!(count(&sources, &root_label, "data/items.json"), 2);
     assert_eq!(count(&sources, &root_label, "data/dialogue/town.json"), 1);
 }
+
+#[test]
+fn an_eager_reload_rechecks_references_from_composed_lazy_maps() {
+    let root_dir = tempfile::tempdir().expect("tempdir");
+    let root_files = root_source().with(
+        "maps/cave.json",
+        r#"{"name": "cave", "palette": 7, "chest": 2, "tiles": [[3]]}"#,
+    );
+    write_tree(root_dir.path(), &root_files);
+    let mut sources = SourceMap::new();
+    let root = open_pack::<TestExt>(
+        Arc::new(DirectorySource::new(root_dir.path())),
+        &mut sources,
+    )
+    .expect("root");
+    let mut content = load(
+        &content_spec(),
+        &[&root],
+        &LoadOptions::default(),
+        &mut sources,
+    )
+    .expect("loads");
+    content
+        .doc("maps/cave.json", &mut sources)
+        .expect("the chest exists");
+    fs::write(
+        root_dir.path().join("data/items.json"),
+        r#"[{"id": 1, "name": "Herb", "price": 10, "sprite": 3}, {"id": 3, "name": "Kit", "price": 20, "upgrade": 1}]"#,
+    )
+    .expect("edit");
+    let path = RelPath::parse("data/items.json").expect("path");
+    let report = content
+        .reload(&root.manifest.id, &path, &mut sources)
+        .expect_err("the cave's chest would dangle");
+    assert!(
+        report.errors.iter().any(|e| matches!(
+            &*e.kind,
+            KitPackErrorKind::Constraint(kit_pack::constraints::Violation::DanglingRef { at, .. })
+                if format!("{at:?}").contains("maps/cave.json")
+        )),
+        "{report:?}"
+    );
+    assert_eq!(items(&content).as_array().map(Vec::len), Some(3), "kept");
+}

@@ -46,7 +46,7 @@
 //! [`Store::save_if_dirty`] then reports [`SaveOutcome::Locked`] instead of
 //! writing.
 
-use crate::file::{SaveError, SettingsFile};
+use crate::file::{SaveError, SaveWarning, SettingsFile};
 use crate::load::{LockReason, Notice, Persistence, load};
 use crate::migrate::MigrationContext;
 use crate::{GameSettings, Settings};
@@ -63,11 +63,15 @@ pub struct Locked(Arc<LockReason>);
 
 /// What a save attempt did.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum SaveOutcome {
     /// Nothing had changed.
     Clean,
     /// The file was written.
     Saved,
+    /// The file was written, but could not be confirmed durable (see
+    /// [`SaveWarning`]); the changes count as saved.
+    SavedWithWarning(Arc<SaveWarning>),
     /// Saving is locked this session; changes stay in memory.
     Locked(Arc<LockReason>),
     /// The write failed; the previous file is intact and changes stay
@@ -147,10 +151,12 @@ impl<G: GameSettings> SettingsStore<G, Writable> {
     /// Writes the settings now.
     pub fn save(&mut self) -> SaveOutcome {
         match self.state.0.save(&self.settings) {
-            Ok(()) => {
+            Ok(warning) => {
                 self.dirty = false;
                 self.last_save_error = None;
-                SaveOutcome::Saved
+                warning.map_or(SaveOutcome::Saved, |w| {
+                    SaveOutcome::SavedWithWarning(Arc::new(w))
+                })
             }
             Err(e) => {
                 let e = Arc::new(e);
@@ -301,5 +307,53 @@ pub fn emit_load_notice<G: GameSettings>(store: &Store<G>, sink: &mut dyn FnMut(
             true
         }
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Chain;
+    use kit_diag::DecodeMode;
+
+    #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+    struct Tiny {
+        #[serde(default)]
+        level: u8,
+    }
+
+    impl GameSettings for Tiny {
+        fn migrations() -> Chain<Settings<Self>> {
+            Chain::start(1, DecodeMode::Strict)
+        }
+    }
+
+    #[test]
+    fn a_save_whose_directory_sync_fails_still_counts_as_saved() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let path = d.path().join("settings.json");
+        let Store::Writable(mut store) = Store::<Tiny>::open(&path, &MigrationContext::default())
+        else {
+            panic!("a missing file is writable");
+        };
+        store.state.0.sync = |_| Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+        store.edit(|s| s.game.level = 3);
+        let outcome = store.save_if_dirty();
+        assert!(
+            matches!(
+                &outcome,
+                SaveOutcome::SavedWithWarning(w)
+                    if matches!(**w, SaveWarning::DirectoryNotSynced { .. })
+            ),
+            "{outcome:?}"
+        );
+        assert!(!store.is_dirty());
+        assert!(store.last_save_error().is_none());
+        assert!(
+            std::fs::read_to_string(&path)
+                .expect("read")
+                .contains("\"level\": 3")
+        );
+        assert!(matches!(store.save_if_dirty(), SaveOutcome::Clean));
     }
 }

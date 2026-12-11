@@ -5,14 +5,17 @@
 //! invented.
 #![allow(dead_code)]
 
+use kit_pack::apply::{ApplyCx, History};
 use kit_pack::compose::{
-    ComposeError, Composed, DocWire, ModInput, Pack, Provenance, compose, decode_doc, decode_pack,
-    encode_doc,
+    ComposeError, Composed, DocWire, ModInput, Pack, Provenance, apply_doc, compose, decode_doc,
+    decode_pack, diff_doc, doc_patch_to_wire, encode_doc, parse_doc_patch,
 };
 use kit_pack::error::PatchErrorKind;
+use kit_pack::error::SegRef;
 use kit_pack::key::{AtomTy, KeyTy};
 use kit_pack::node::Node;
 use kit_pack::num::{FloatPolicy, FloatWidth};
+use kit_pack::provenance::Off;
 use kit_pack::testkit::generate::{Gen, Rng};
 use kit_pack::ty::{
     Budget, DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, SlotClass, StructTy,
@@ -605,4 +608,34 @@ pub fn mutate_json(v: &mut Value, rng: &mut Rng, depth: u32) {
         }
         (v, _) => *v = probe(rng),
     }
+}
+
+/// `diff`, then wire, then parse, then apply: returns the patched document.
+pub fn roundtrip_doc(spec: &PackSpec, name: &str, base: &Node, x: &Node, with_cap: bool) -> Node {
+    let doc = &spec.docs[name];
+    let caps = caps(with_cap);
+    let patch = diff_doc(doc, base, x, &caps).unwrap_or_else(|e| panic!("diff {name}: {e}"));
+    let Some(patch) = patch else {
+        assert_eq!(base, x, "{name}: no patch for different values");
+        return base.clone();
+    };
+    let wire = doc_patch_to_wire(doc, &patch);
+    let parsed = parse_doc_patch(doc, &wire, &caps)
+        .unwrap_or_else(|e| panic!("parse {name}: {e}\n{wire:?}"));
+    assert_eq!(parsed, patch, "{name}: patch AST survives its wire form");
+    let mut out = base.clone();
+    let mut history = History::default();
+    let mut conflicts = Vec::new();
+    let mut cx = ApplyCx {
+        mod_ix: 0,
+        caps: &caps,
+        home: None,
+        history: &mut history,
+        rec: &mut Off,
+        conflicts: &mut conflicts,
+        path: vec![SegRef::Doc(name)],
+    };
+    apply_doc(doc, &mut out, &parsed, &mut cx)
+        .unwrap_or_else(|e| panic!("apply {name}: {e}\n{wire:?}"));
+    out
 }

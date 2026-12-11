@@ -238,3 +238,28 @@ fn lists_cannot_hold_unwritable_fields() {
         SpecProblem::UnwritableInList
     );
 }
+
+#[test]
+fn nullable_values_cannot_hold_unwritable_fields() {
+    let inner = strukt(vec![
+        ("x", FieldDef::opt(int(0, 9))),
+        ("locked", FieldDef::opt(int(0, 9)).read_only()),
+    ]);
+    let doc = |field: Ty| DocSpec {
+        root: strukt(vec![("n", FieldDef::opt(field))]),
+        floats: lenient(),
+        layout: Layout::File,
+    };
+    let spec = |field: Ty| PackSpec {
+        docs: BTreeMap::from([("d".to_owned(), doc(field))]),
+        budgets: Vec::new(),
+    };
+    let nested = strukt(vec![("deep", FieldDef::opt(inner.clone()))]);
+    for refused in [inner, nested] {
+        let err = validate_spec(&spec(Ty::Nullable(Box::new(refused)))).unwrap_err();
+        assert_eq!(err.problem, SpecProblem::UnwritableInNullable, "{err:?}");
+    }
+    let writable = strukt(vec![("x", FieldDef::opt(int(0, 9)))]);
+    validate_spec(&spec(Ty::Nullable(Box::new(writable)))).expect("all writable");
+    validate_spec(&spec(Ty::Nullable(Box::new(int(0, 9))))).expect("a primitive");
+}

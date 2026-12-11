@@ -83,6 +83,21 @@ fn relations_that_contradict_themselves_are_refused_where_they_are_written() {
             "/load_before",
         ),
         (
+            both(("kind", json!("base")), ("requires", json!({"lib": "^1"}))),
+            RelationKind::Requires,
+            RelationProblem::RootCannotRequire,
+            "/requires",
+        ),
+        (
+            both(
+                ("kind", json!("total_conversion")),
+                ("requires", json!({"lib": "^1"})),
+            ),
+            RelationKind::Requires,
+            RelationProblem::RootCannotRequire,
+            "/requires",
+        ),
+        (
             both(
                 ("load_after", json!(["lib"])),
                 ("load_before", json!(["lib"])),
@@ -118,6 +133,8 @@ fn relations_that_contradict_themselves_are_refused_where_they_are_written() {
         ("requires", json!({"lib": "^1"})),
     );
     assert!(decode(&ok).is_ok());
+    let root_conflict = both(("kind", json!("base")), ("conflicts", json!({"lib": "*"})));
+    assert!(decode(&root_conflict).is_ok(), "a root may still conflict");
 }
 
 #[test]

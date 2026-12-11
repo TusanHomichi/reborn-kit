@@ -14,7 +14,7 @@
 //! | not UTF-8, not JSON, no version, wrong layout | defaults | writable, file kept as `.damaged` | `Damaged` |
 //! | damaged, and the move aside failed | defaults | locked | `Locked` |
 
-use crate::file::{SettingsFile, move_to_backup};
+use crate::file::{SettingsFile, move_to_backup, resolve_target};
 use crate::migrate::{MigrationContext, MigrationError, RunError};
 use crate::{GameSettings, Settings, VERSION_KEY};
 use kit_diag::{DecodeError, FileId, JsonKind, JsonNode, JsonPointer, SyntaxError, decode_lenient};
@@ -236,8 +236,7 @@ pub fn load<G: GameSettings>(path: &Path, cx: &MigrationContext) -> Loaded<G> {
     };
     // Editors on some platforms write a byte-order mark; invalid UTF-8 is
     // damage, not a reason to lock.
-    let slice = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    let Ok(text) = std::str::from_utf8(slice) else {
+    let Ok(text) = std::str::from_utf8(kit_diag::strip_bom(&bytes)) else {
         return damaged(path, Damage::NotUtf8);
     };
     let root = match kit_diag::parse(FileId::SYNTHETIC, text) {
@@ -270,13 +269,6 @@ pub fn load<G: GameSettings>(path: &Path, cx: &MigrationContext) -> Loaded<G> {
             ),
         };
     }
-    if version < chain.first() {
-        let reason = LockReason::TooOld {
-            found: version,
-            oldest: chain.first(),
-        };
-        return locked(reason, None, Vec::new());
-    }
     match chain.run(version, &root, cx) {
         Ok((settings, dropped)) => {
             let migrated = version < current;
@@ -297,6 +289,17 @@ pub fn load<G: GameSettings>(path: &Path, cx: &MigrationContext) -> Loaded<G> {
         }
         Err(RunError::Decode(e)) => damaged(path, Damage::Layout(e)),
         Err(RunError::Migration(e)) => damaged(path, Damage::Migration(e)),
+        Err(RunError::TooOld { found, oldest }) => {
+            locked(LockReason::TooOld { found, oldest }, None, Vec::new())
+        }
+        Err(RunError::TooNew { found, newest }) => locked(
+            LockReason::Newer {
+                found,
+                supported: newest,
+            },
+            None,
+            Vec::new(),
+        ),
     }
 }
 
@@ -315,8 +318,10 @@ fn locked<G: GameSettings>(
     }
 }
 
+/// Moves the damaged file aside: the file a symlink at `path` points to,
+/// not the link, so the next save writes through the link again.
 fn damaged<G: GameSettings>(path: &Path, damage: Damage) -> Loaded<G> {
-    match move_to_backup(path) {
+    match resolve_target(path).and_then(|target| move_to_backup(&target)) {
         Ok(kept_as) => Loaded {
             settings: Settings::default(),
             from_file: false,

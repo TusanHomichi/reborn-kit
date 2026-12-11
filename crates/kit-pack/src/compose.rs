@@ -60,6 +60,19 @@ pub fn decode_doc(doc: &DocSpec, wire: &DocWire) -> Result<Node> {
     }
 }
 
+/// Decodes a whole document a mod adds (a new member of an open family)
+/// as a complete value written by a patch: fields the mod may not write
+/// are refused, and those it cannot write start at their default.
+pub(crate) fn decode_added(doc: &DocSpec, v: &Value, caps: &BTreeSet<String>) -> Result<Node> {
+    let cx = Cx {
+        floats: doc.floats,
+        mode: Mode::Patch(caps),
+    };
+    let mut node = decode(&doc.root, v, &cx)?;
+    crate::apply::carry(&doc.root, None, &mut node, caps)?;
+    Ok(node)
+}
+
 /// Encodes one document.
 #[must_use]
 pub fn encode_doc(doc: &DocSpec, node: &Node) -> DocWire {
