@@ -269,7 +269,7 @@ pub fn resolve(input: &ResolveInput<'_>, strategy: Strategy) -> ResolvedPlan {
         broken: &broken,
         shadowing: &shadowing,
     };
-    plan.rows = rows(&plan, default_root, &draft, &found);
+    plan.rows = rows(&plan, default_root, &found);
     plan
 }
 
@@ -502,7 +502,6 @@ fn lexicographic_entries(
 fn rows(
     plan: &ResolvedPlan,
     default_root: Option<&ModInfo>,
-    draft: &[Draft],
     found: &Found<'_, '_>,
 ) -> Vec<PlanRow> {
     let Found {
@@ -527,16 +526,10 @@ fn rows(
             state,
         });
     }
-    let entries: Vec<(PackId, bool)> = if plan.status == PlanStatus::Ready {
-        plan.entries
-            .iter()
-            .map(|e| (e.id.clone(), e.enabled))
-            .collect()
-    } else {
-        draft.iter().map(|d| (d.id.clone(), d.enabled)).collect()
-    };
     let mut listed = BTreeSet::new();
-    for (id, enabled) in entries {
+    // A plan's entries are the draft until an order is found.
+    for entry in &plan.entries {
+        let (id, enabled) = (entry.id.clone(), entry.enabled);
         let first = by_id.get(&id).and_then(|l| l.first());
         if first.is_none()
             && let Some(&ix) = broken.get(&id)
