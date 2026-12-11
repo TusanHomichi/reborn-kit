@@ -98,26 +98,20 @@ impl<R: Recorder> ApplyCx<'_, '_, R> {
     }
 }
 
-fn strip(ty: &Ty) -> &Ty {
-    match ty {
-        Ty::Nullable(inner) => inner,
-        other => other,
-    }
-}
-
 /// Restores into `new` every field a patch may not write, from its
 /// counterpart in `old` (same field, same union variant, same table key) at
 /// any depth, and checks that required ones are present. Patches never hold
-/// such fields ([`writable_part`]), so a whole replacement keeps them. The
-/// undeclared fields a root document kept ([`crate::ty::Extras`]) are such
-/// fields too.
+/// such fields ([`writable_part`]), so a `$replace` keeps them on structs,
+/// unions of the same variant, and tables (whole-replaced `Ty::List`s have no
+/// item identity and drop old item extras instead). The undeclared fields a
+/// root document kept ([`crate::ty::Extras`]) are such fields too.
 pub(crate) fn carry(
     ty: &Ty,
     old: Option<&Node>,
     new: &mut Node,
     caps: &BTreeSet<String>,
 ) -> Result<()> {
-    match (strip(ty), new) {
+    match (ty.unwrap_nullable(), new) {
         (Ty::Struct(st), Node::Struct(fields)) => {
             carry_fields(st, None, struct_of(old), fields, caps)
         }
@@ -210,7 +204,7 @@ fn carry_fields(
 }
 
 /// `n` without the fields a patch holding `caps` may not write, at any
-/// depth: the inverse of [`carry`].
+/// depth (including inside `Ty::List` items).
 pub(crate) fn writable_part(ty: &Ty, n: &Node, caps: &BTreeSet<String>) -> Node {
     let fields = |st: &StructTy, m: &BTreeMap<String, Node>, tag: Option<&String>| {
         let keep = |(k, v): (&String, &Node)| {
@@ -223,7 +217,7 @@ pub(crate) fn writable_part(ty: &Ty, n: &Node, caps: &BTreeSet<String>) -> Node 
         };
         Node::Struct(m.iter().filter_map(keep).collect())
     };
-    match (strip(ty), n) {
+    match (ty.unwrap_nullable(), n) {
         (Ty::Struct(st), Node::Struct(m)) => fields(st, m, None),
         (Ty::Union(u), Node::Struct(m)) => match variant_of(u, m) {
             Some(variant) => fields(variant, m, Some(&u.kind_field)),
@@ -256,7 +250,7 @@ fn replaced<R: Recorder>(
     here: &mut Vec<Seg>,
     cx: &mut ApplyCx<'_, '_, R>,
 ) -> Result<()> {
-    match (strip(ty), old, new) {
+    match (ty.unwrap_nullable(), old, new) {
         (Ty::Struct(st), Node::Struct(o), Node::Struct(n)) => replaced_fields(st, o, n, here, cx),
         (Ty::Union(u), Node::Struct(o), Node::Struct(n))
             if o.get(&u.kind_field) == n.get(&u.kind_field) =>
@@ -343,10 +337,10 @@ pub fn apply<'p, R: Recorder>(
             Ok(())
         }
         Patch::Unset => Err(PatchErrorKind::BadDirectiveValue("$unset").into()),
-        Patch::Fields(m) => apply_fields(strip(ty), node, m, cx),
+        Patch::Fields(m) => apply_fields(ty.unwrap_nullable(), node, m, cx),
         Patch::SetOps { add, remove } => apply_set(node, add, remove, cx),
         Patch::Cells(cells) => apply_cells(node, cells, cx),
-        Patch::Table(tp) => match strip(ty) {
+        Patch::Table(tp) => match ty.unwrap_nullable() {
             Ty::Table(t) => apply_table(t, node, tp, cx),
             _ => Err(PatchErrorKind::SparseOnAbsent.into()),
         },

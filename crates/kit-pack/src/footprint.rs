@@ -88,13 +88,6 @@ struct Walk<'p, 'l> {
     errors: Vec<PatchError>,
 }
 
-fn strip(ty: &Ty) -> &Ty {
-    match ty {
-        Ty::Nullable(inner) => inner,
-        other => other,
-    }
-}
-
 impl<'p> Walk<'p, '_> {
     fn write(&mut self, op: Op, value: Option<&Node>) {
         self.ledger.write(self.mod_ix, &self.path, op, value);
@@ -131,7 +124,7 @@ impl<'p> Walk<'p, '_> {
             Patch::Unset => self.write(Op::Unset, None),
             Patch::Fields(fields) => {
                 for (name, sub) in fields {
-                    let field = match strip(ty) {
+                    let field = match ty.unwrap_nullable() {
                         Ty::Struct(st) => st.fields.get(name),
                         Ty::Union(u) => u.field(name),
                         _ => None,
@@ -165,7 +158,7 @@ impl<'p> Walk<'p, '_> {
                 }
             }
             Patch::Table(tp) => {
-                if let Ty::Table(t) = strip(ty) {
+                if let Ty::Table(t) = ty.unwrap_nullable() {
                     self.table(t, tp);
                 }
             }

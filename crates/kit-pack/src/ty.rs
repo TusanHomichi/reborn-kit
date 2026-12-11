@@ -73,6 +73,16 @@ pub enum Ty {
     Any,
 }
 
+impl Ty {
+    /// The inner type if nullable, else `self`.
+    pub(crate) fn unwrap_nullable(&self) -> &Self {
+        match self {
+            Self::Nullable(inner) => inner,
+            other => other,
+        }
+    }
+}
+
 /// Who may write a field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {

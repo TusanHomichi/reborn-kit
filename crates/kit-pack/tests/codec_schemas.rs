@@ -194,3 +194,99 @@ fn root_and_table_sites_of_the_loader_tests_get_their_keys() {
     assert!(!dialogue.is_valid(&json!({"hello": {"say": "a", "text": []}})));
     assert!(!dialogue.is_valid(&json!({"$add": {"new": {"speaker": "x", "say": "a"}}})));
 }
+
+#[test]
+fn nullable_nested_site_patch_schema_agrees_with_loader() {
+    use kit_pack::key::KeyTy;
+    use kit_pack::num::FloatPolicy;
+    use kit_pack::ty::{
+        DocSpec, Encoding, Extras, FieldDef, Layout, PackSpec, Rows, StructTy, TableSpec, Ty,
+    };
+    use quests::{SayEntry, str_ty};
+    use std::collections::BTreeMap;
+
+    let entry = Ty::Struct(StructTy::of(vec![
+        ("speaker", FieldDef::req(str_ty(16))),
+        (
+            "text",
+            FieldDef::req(Ty::List {
+                item: Box::new(str_ty(40)),
+                max_items: 4,
+            }),
+        ),
+        ("face", FieldDef::opt(Ty::Int { min: 0, max: 9 })),
+    ]));
+    let table = Ty::Table(Box::new(TableSpec {
+        name: None,
+        key: KeyTy::str(16),
+        encoding: Encoding::MapObject,
+        rows: Rows::Uniform(entry),
+        add: true,
+        delete: true,
+        min_rows: 0,
+        max_rows: None,
+    }));
+    let sys_struct = Ty::Struct(StructTy::of(vec![("messages", FieldDef::req(table))]));
+    let doc = DocSpec {
+        root: Ty::Struct(StructTy::of(vec![
+            ("title", FieldDef::req(str_ty(16))),
+            (
+                "system_messages",
+                FieldDef::opt(Ty::Nullable(Box::new(sys_struct))),
+            ),
+        ])),
+        floats: FloatPolicy::Disallow,
+        layout: Layout::File,
+        extras: Extras::Refuse,
+    };
+    let spec = ContentSpec::builder(PackSpec {
+        docs: BTreeMap::from([("dialogue".into(), doc)]),
+        budgets: Vec::new(),
+    })
+    .file("dialogue", "data/dialogue.json")
+    .codec(
+        quests::nested("dialogue", "system_messages/messages"),
+        SayEntry,
+    )
+    .build()
+    .expect("spec");
+
+    let root = MemorySource::new("root")
+        .with("mod.json", support::manifest("base", "base", json!({})))
+        .with(
+            "data/dialogue.json",
+            r#"{"title": "Main", "system_messages": {"messages": {"ok": {"speaker": "sys", "text": ["Hi"]}}}}"#,
+        );
+    let raw_schema = spec
+        .patch_schema("dialogue", &BTreeSet::new())
+        .expect("dialogue schema");
+    jsonschema::meta::validate(&raw_schema).expect("draft 2020-12 meta-schema");
+    let schema = validator(&spec, "dialogue");
+    for (body, ok) in [
+        (json!({"system_messages": null}), true),
+        (json!({"system_messages": {"$unset": true}}), true),
+        (
+            json!({"system_messages": {"messages": {"ok": {"say": "A|B"}}}}),
+            true,
+        ),
+        (
+            json!({"system_messages": {"messages": {"$add": {"new": {"speaker": "sys", "say": "New"}}}}}),
+            true,
+        ),
+        (
+            json!({"system_messages": {"messages": {"ok": {"say": "A", "text": ["A"]}}}}),
+            false,
+        ),
+        (
+            json!({"system_messages": {"$replace": {"messages": {"ok": {"speaker": "sys", "say": "Hi"}}}}}),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            runtime_ok(&spec, root.clone(), "patches/data/dialogue.json", &body),
+            ok,
+            "loader on {body}"
+        );
+        assert_eq!(schema.is_valid(&body), ok, "schema on {body}");
+    }
+}

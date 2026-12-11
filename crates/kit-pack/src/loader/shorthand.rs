@@ -61,8 +61,10 @@ enum Pass<'a> {
     /// Remove it, for a shape check that has no base: codec keys leave
     /// record edits, and `$add` rows that use a shorthand leave the patch.
     Strip,
-    /// Fail on the first one (inside an edit of a record the base lacks).
-    Detect,
+    /// Detect whether the patch touches a record edit or bound `$add`
+    /// shorthand below an absent or missing node; complete-value
+    /// shorthands (`$replace`, enclosing `$add`) still fail at once.
+    Detect(bool),
 }
 
 type Located = (JsonPointer, KitPackErrorKind);
@@ -76,13 +78,7 @@ pub(crate) fn expand(
     node: &Node,
     files: &mut BTreeMap<String, Value>,
 ) -> Result<(), Failure> {
-    walk_files(
-        &Pass::Expand(cx),
-        &cx.spec.root,
-        bindings,
-        Some(node),
-        files,
-    )
+    walk_files(Pass::Expand(cx), &cx.spec.root, bindings, Some(node), files)
 }
 
 /// Removes every binding's shorthand from `files` for a shape check
@@ -93,7 +89,7 @@ pub(crate) fn strip(
     bindings: &[&Binding],
     files: &mut BTreeMap<String, Value>,
 ) -> Result<(), Failure> {
-    walk_files(&Pass::Strip, &spec.root, bindings, None, files)
+    walk_files(Pass::Strip, &spec.root, bindings, None, files)
 }
 
 /// The first shorthand inside `value`, a complete document of root type
@@ -108,7 +104,7 @@ pub(crate) fn in_complete(
 }
 
 fn walk_files(
-    pass: &Pass<'_>,
+    mut pass: Pass<'_>,
     root: &Ty,
     bindings: &[&Binding],
     node: Option<&Node>,
@@ -117,13 +113,20 @@ fn walk_files(
     let sites = Sites::new(bindings.iter().copied());
     let here = sites.root();
     for (member, value) in files.iter_mut() {
-        walk(pass, &here, root, node, None, value, &JsonPointer::root()).map_err(
-            |(pointer, kind)| Failure {
-                member: member.clone(),
-                pointer,
-                kind: Box::new(kind),
-            },
-        )?;
+        walk(
+            &mut pass,
+            &here,
+            root,
+            node,
+            None,
+            value,
+            &JsonPointer::root(),
+        )
+        .map_err(|(pointer, kind)| Failure {
+            member: member.clone(),
+            pointer,
+            kind: Box::new(kind),
+        })?;
     }
     Ok(())
 }
@@ -135,7 +138,7 @@ fn without_base(codec: &'static str) -> KitPackErrorKind {
 /// Walks `patch`, a patch of `ty` at `at` (`node` is the composed value
 /// there, `key` the record key when `ty` is a table row).
 fn walk(
-    pass: &Pass<'_>,
+    pass: &mut Pass<'_>,
     here: &[Here<'_>],
     ty: &Ty,
     node: Option<&Node>,
@@ -156,6 +159,20 @@ fn walk(
         }
         return Ok(());
     }
+    if let Pass::Expand(_) = pass
+        && matches!(node, None | Some(Node::Prim(Value::Null)))
+    {
+        let mut detect = Pass::Detect(false);
+        walk(&mut detect, here, ty, None, key, patch, at)?;
+        if matches!(detect, Pass::Detect(true)) {
+            return Err((
+                at.clone(),
+                KitPackErrorKind::Patch(PatchErrorKind::SparseOnAbsent),
+            ));
+        }
+        return Ok(());
+    }
+    let ty = ty.unwrap_nullable();
     match ty {
         Ty::Struct(st) => {
             for (field, sub) in by_field(here) {
@@ -170,7 +187,7 @@ fn walk(
             }
             for binding in records(here) {
                 let codec = binding.codec.as_ref();
-                match (pass, node) {
+                match (&mut *pass, node) {
                     (Pass::Expand(cx), Some(current)) => {
                         expand_record(cx, binding, key, ty, current, obj)
                             .map_err(|(field, kind)| (at.child(field), kind))?;
@@ -178,7 +195,12 @@ fn walk(
                     (Pass::Strip, _) => {
                         take(obj, codec.keys());
                     }
-                    (Pass::Expand(_) | Pass::Detect, _) => {
+                    (Pass::Detect(found), _) => {
+                        if codec.keys().iter().any(|k| obj.contains_key(*k)) {
+                            *found = true;
+                        }
+                    }
+                    (Pass::Expand(_), None) => {
                         if let Some(k) = codec.keys().iter().find(|k| obj.contains_key(**k)) {
                             return Err((at.child(*k), without_base(codec.name())));
                         }
@@ -193,7 +215,7 @@ fn walk(
 }
 
 fn walk_table(
-    pass: &Pass<'_>,
+    pass: &mut Pass<'_>,
     here: &[Here<'_>],
     t: &TableSpec,
     node: Option<&Node>,
@@ -227,21 +249,22 @@ fn walk_table(
         };
         let row_at = at.child(name.clone());
         let row = rows.and_then(|r| r.rows.get(&key));
-        if let (Pass::Expand(_), None) = (pass, row) {
-            // No record to expand against: a shorthand anywhere inside is
-            // an edit of a key the base lacks; anything else is left for
-            // the engine's apply to report.
-            if walk(
-                &Pass::Detect,
+        if let (Pass::Expand(_), None) = (&*pass, row) {
+            // No record to expand against: a record-edit or bound-`$add`
+            // shorthand inside is an edit of a key the base lacks;
+            // complete-value shorthands still fail as `ShorthandWithoutBase`,
+            // and anything else is left for the engine's apply to report.
+            let mut detect = Pass::Detect(false);
+            walk(
+                &mut detect,
                 &sub,
                 row_ty,
                 None,
                 Some(&key),
                 row_patch,
                 &row_at,
-            )
-            .is_err()
-            {
+            )?;
+            if matches!(detect, Pass::Detect(true)) {
                 let kind = KitPackErrorKind::Patch(PatchErrorKind::UnknownKey);
                 return Err((row_at, kind));
             }
@@ -257,7 +280,7 @@ fn walk_table(
 /// table are complete values all the way down. Returns whether stripping
 /// left the `$add` empty.
 fn walk_adds(
-    pass: &Pass<'_>,
+    pass: &mut Pass<'_>,
     sub: &[Here<'_>],
     t: &TableSpec,
     row_ty: &Ty,
@@ -286,10 +309,10 @@ fn walk_adds(
             return Err((row_at.join(&pointer), without_base(codec)));
         }
         let used: Vec<&Binding> = records.iter().copied().filter(|b| uses(b, row)).collect();
-        let Some(first) = used.first() else {
+        if used.is_empty() {
             continue;
-        };
-        match pass {
+        }
+        match &mut *pass {
             Pass::Expand(cx) => {
                 // Keys the engine would reject are left for its parse.
                 if let Ok(key) = t.key.parse_name(name) {
@@ -298,10 +321,7 @@ fn walk_adds(
                 }
             }
             Pass::Strip => dropped.push(name.clone()),
-            Pass::Detect => {
-                let k = first_key(first, row).unwrap_or_default();
-                return Err((row_at.child(k), without_base(first.codec.name())));
-            }
+            Pass::Detect(found) => *found = true,
         }
     }
     let emptied = !dropped.is_empty() && dropped.len() == rows.len();
@@ -329,7 +349,7 @@ fn first_key(binding: &Binding, row: &Value) -> Option<&'static str> {
 /// The first shorthand inside `value`, a complete value of `ty` (wire
 /// form), on any record path in `here`.
 fn find_complete(here: &[Here<'_>], ty: &Ty, value: &Value) -> Option<(JsonPointer, &'static str)> {
-    match (ty, value) {
+    match (ty.unwrap_nullable(), value) {
         (Ty::Struct(st), Value::Object(obj)) => {
             for binding in records(here) {
                 if let Some(k) = first_key(binding, value) {

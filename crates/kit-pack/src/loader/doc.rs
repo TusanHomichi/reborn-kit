@@ -305,6 +305,13 @@ fn apply_layer<R: Recorder>(
     conflicts: &mut Vec<Conflict>,
 ) -> Result<(), KitPackError> {
     let caps = &cx.caps[layer.layer];
+    if !cx.bindings.is_empty() {
+        // Run the same base-independent shape check lazy mount runs before
+        // expanding any shorthand, so complete-value shorthands (`$replace`,
+        // enclosing `$add`) and plain static shape errors fail before
+        // base-dependent errors regardless of sibling key order or load mode.
+        shape_check(cx.spec, &cx.bindings, layer, caps, cx.sources)?;
+    }
     let mut values: BTreeMap<String, Value> = layer
         .files
         .iter()
