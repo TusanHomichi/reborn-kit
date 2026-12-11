@@ -9,7 +9,7 @@ mod support;
 use kit_diag::SourceMap;
 use kit_pack::compose::DocWire;
 use kit_pack::content::{ContentSpec, ContentSpecError, Site, SiteStep};
-use kit_pack::error::{PatchErrorKind, Seg};
+use kit_pack::error::{Expected, PatchErrorKind, Seg};
 use kit_pack::key::{Key, KeyTy};
 use kit_pack::loader::{Content, LoadOptions, check, load};
 use kit_pack::num::FloatPolicy;
@@ -808,6 +808,28 @@ fn load_nullable(
     Ok(v)
 }
 
+fn check_nullable(spec: &ContentSpec, base_json: &str, patches: &[(&str, Value, &str)]) -> Report {
+    let mut sources = SourceMap::new();
+    let root = open(
+        MemorySource::new("root")
+            .with("mod.json", support::manifest("base", "base", json!({})))
+            .with("data/dialogue.json", base_json),
+        &mut sources,
+    );
+    let mods: Vec<_> = patches
+        .iter()
+        .map(|(id, rel, body)| {
+            open(
+                overlay(id, rel.clone(), &[("patches/data/dialogue.json", body)]),
+                &mut sources,
+            )
+        })
+        .collect();
+    let mut layers: Vec<_> = vec![&root];
+    layers.extend(mods.iter());
+    check(spec, &layers, &LoadOptions::default(), &mut sources)
+}
+
 #[test]
 fn nullable_nested_sites_expand_when_present_and_refuse_when_absent_or_null() {
     for lazy in [false, true] {
@@ -1045,6 +1067,89 @@ fn absent_or_null_complete_value_shorthands_agree_between_eager_and_lazy() {
                 "lazy={lazy} patch={patch}: {err:?}"
             );
             assert_eq!(err.pointer(), "/plain_opt");
+        }
+    }
+}
+
+#[test]
+fn sibling_order_and_shape_errors_agree_between_eager_and_lazy() {
+    for lazy in [false, true] {
+        let spec = nullable_spec(lazy);
+        let base = r#"{
+            "title": "Main",
+            "opt_rows": {"r1": {"speaker": "r", "text": ["R"]}, "r_null": null}
+        }"#;
+
+        for (patch, pointer) in [
+            (
+                r#"{"opt_rows": {"nope": {"say": "Hi"}, "zz": {"$replace": {"speaker": "r", "say": "Hi"}}}}"#,
+                "/opt_rows/zz/$replace/say",
+            ),
+            (
+                r#"{"opt_rows": {"aa": {"$replace": {"speaker": "r", "say": "Hi"}}, "nope": {"say": "Hi"}}}"#,
+                "/opt_rows/aa/$replace/say",
+            ),
+            (
+                r#"{"opt_rows": {"r_null": {"say": "Hi"}, "zz": {"$replace": {"speaker": "r", "say": "Hi"}}}}"#,
+                "/opt_rows/zz/$replace/say",
+            ),
+            (
+                r#"{"plain_opt": {"messages": {"ok": {"say": "Hi"}}}, "system_messages": {"messages": {"$replace": {"ok": {"speaker": "sys", "say": "Hi"}}}}}"#,
+                "/system_messages/messages/$replace/ok/say",
+            ),
+        ] {
+            for (mode, report) in [
+                (
+                    "load",
+                    load_nullable(&spec, base, &[("m", json!({}), patch)])
+                        .expect_err("load must fail"),
+                ),
+                (
+                    "check",
+                    check_nullable(&spec, base, &[("m", json!({}), patch)]),
+                ),
+            ] {
+                let err = only(&report);
+                assert!(
+                    matches!(
+                        &*err.kind,
+                        KitPackErrorKind::ShorthandWithoutBase { codec: "say" }
+                    ),
+                    "lazy={lazy} mode={mode} patch={patch}: {err:?}"
+                );
+                assert_eq!(
+                    err.pointer(),
+                    pointer,
+                    "lazy={lazy} mode={mode} patch={patch}"
+                );
+            }
+        }
+
+        let bad_shape = r#"{"opt_rows": {"nope": {"say": "Hi"}, "zz": {"speaker": 5}}}"#;
+        for (mode, report) in [
+            (
+                "load",
+                load_nullable(&spec, base, &[("m", json!({}), bad_shape)])
+                    .expect_err("load must fail"),
+            ),
+            (
+                "check",
+                check_nullable(&spec, base, &[("m", json!({}), bad_shape)]),
+            ),
+        ] {
+            let err = only(&report);
+            assert!(
+                matches!(
+                    &*err.kind,
+                    KitPackErrorKind::Patch(PatchErrorKind::WrongType(Expected::String))
+                ),
+                "lazy={lazy} mode={mode}: {err:?}"
+            );
+            assert_eq!(
+                err.pointer(),
+                "/opt_rows/zz/speaker",
+                "lazy={lazy} mode={mode}"
+            );
         }
     }
 }
