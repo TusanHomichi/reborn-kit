@@ -30,6 +30,9 @@ fn unicode_escapes_decode_in_either_case_and_pair_surrogates() {
     assert_eq!(string(r#""\u0041\u00e9\u00E9""#), "A\u{e9}\u{e9}");
     assert_eq!(string(r#""\ud83d\ude00""#), "\u{1F600}");
     assert_eq!(string(r#""\uFFFF""#), "\u{FFFF}");
+    // The last high and the last low surrogate still pair.
+    assert_eq!(string(r#""\udbff\udfff""#), "\u{10FFFF}");
+    assert_eq!(string(r#""\ud800\udc00""#), "\u{10000}");
 }
 
 #[test]
@@ -44,6 +47,9 @@ fn bad_unicode_escapes_are_located_at_the_bad_digit() {
     assert_eq!(syntax(r#""\ud83dx""#), (Bad, 7));
     assert_eq!(syntax(r#""\ud83d\u0041""#), (Bad, 13));
     assert_eq!(syntax(r#""\ud83d\uzzzz""#), (Bad, 9));
+    // Both the backslash and the `u` must follow.
+    assert_eq!(syntax(r#""\ud83d\n""#), (Bad, 7));
+    assert_eq!(syntax(r#""\ud83dxudc00""#), (Bad, 7));
     // A low surrogate alone is not a character.
     assert_eq!(syntax(r#""\udc00""#), (Bad, 7));
 }
