@@ -8,7 +8,7 @@ pub mod settings;
 use codecs::{DialogueCodec, PaletteCodec};
 use kit_pack::content::{ContentSpec, Site};
 use kit_pack::key::KeyTy;
-use kit_pack::manifest::GameExt;
+use kit_pack::manifest::{GameExt, PackKind};
 use kit_pack::num::FloatPolicy;
 use kit_pack::saves::{AssetPattern, PresentationPolicy};
 use kit_pack::ty::{
@@ -30,8 +30,9 @@ pub struct CartridgeExt {
 impl GameExt for CartridgeExt {
     const NAMESPACE: &'static str = "cartridge";
 
-    fn affects_saves(&self) -> bool {
-        self.start_map.is_some()
+    /// The base pack's start map is the vanilla game's own start.
+    fn affects_saves(&self, kind: PackKind) -> bool {
+        self.start_map.is_some() && kind != PackKind::Base
     }
 }
 

@@ -76,6 +76,10 @@ pub struct DocEntry {
     pub load: Load,
     /// Whether every root pack must supply it.
     pub required: bool,
+    /// Whether patching it (or adding a member to it) changes only what the
+    /// player sees, never game state: such a patch keeps vanilla saves
+    /// ([`crate::saves::save_plan`]).
+    pub presentation: bool,
 }
 
 /// A codec bound to a site, resolved against the spec.
@@ -128,6 +132,8 @@ pub enum ContentSpecError {
     CodecWritesUnknown(&'static str),
     /// Only a family ([`Placement::EachFile`]) can be opened to new members.
     NotAFamily(String),
+    /// A builder call names no placed document.
+    UnknownDoc(String),
 }
 
 impl fmt::Display for ContentSpecError {
@@ -165,6 +171,7 @@ pub struct ContentSpecBuilder {
     sites: Vec<(Site, Arc<dyn ShorthandCodec>)>,
     extra_dirs: Vec<Result<RelPath, String>>,
     open: Vec<String>,
+    presentation: Vec<String>,
 }
 
 impl ContentSpec {
@@ -177,6 +184,7 @@ impl ContentSpec {
             sites: Vec::new(),
             extra_dirs: Vec::new(),
             open: Vec::new(),
+            presentation: Vec::new(),
         }
     }
 
@@ -243,6 +251,7 @@ impl ContentSpecBuilder {
                 placement: f(p),
                 load: Load::Eager,
                 required: true,
+                presentation: false,
             })
             .map_err(|_| path.to_owned());
         self.docs.insert(doc.to_owned(), entry);
@@ -282,6 +291,16 @@ impl ContentSpecBuilder {
     #[must_use]
     pub fn open_family(mut self, doc: &str) -> Self {
         self.open.push(doc.to_owned());
+        self
+    }
+
+    /// Marks `doc` (a document or a whole family) presentation only: the
+    /// game promises that what it holds never changes game state, so a
+    /// pack that only patches it, or adds members to it, keeps vanilla
+    /// saves like an art-only pack.
+    #[must_use]
+    pub fn presentation_only(mut self, doc: &str) -> Self {
+        self.presentation.push(doc.to_owned());
         self
     }
 
@@ -333,6 +352,12 @@ impl ContentSpecBuilder {
             match docs.get_mut(&name).map(|e| &mut e.placement) {
                 Some(Placement::EachFile { open, .. }) => *open = true,
                 _ => return Err(ContentSpecError::NotAFamily(name)),
+            }
+        }
+        for name in self.presentation {
+            match docs.get_mut(&name) {
+                Some(entry) => entry.presentation = true,
+                None => return Err(ContentSpecError::UnknownDoc(name)),
             }
         }
         let extra_dirs = self

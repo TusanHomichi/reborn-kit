@@ -133,9 +133,12 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   touching undeclared fields, and a shorthand inside `$add`/`$replace` are
   refused. `round_trip` checks the encode/expand law.
 - **Saves.** `save_plan` keeps the vanilla save folder for art-only packs
-  (assets the game's presentation policy declares harmless) and isolates
-  saves in a per-profile folder for anything else, listing every cause.
-  Profile names are stable across pack updates.
+  (assets the game's presentation policy declares harmless, and patches to
+  or new members of documents the content spec marks `presentation_only`)
+  and isolates saves in a per-profile folder for anything else, listing
+  every cause. A game extension decides whether it affects saves knowing
+  the pack's kind, so one field can mean the vanilla start on the base and
+  a new start on an overlay. Profile names are stable across pack updates.
 - **Sharing.** `ensure_shareable` refuses `base` packs and unmodified root
   copies always, and content derived from the root (whole lists or tables
   rewritten, grids resized, root assets replaced) unless the author opts in

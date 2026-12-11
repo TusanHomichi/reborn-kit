@@ -7,7 +7,7 @@ mod support;
 use kit_diag::{FileId, SourceMap};
 use kit_pack::content::{ContentSpec, ContentSpecError, Site};
 use kit_pack::manifest::{
-    GameExt, PackId, PackIdError, PackManifest, RelationKind, RelationProblem,
+    GameExt, PackId, PackIdError, PackKind, PackManifest, RelationKind, RelationProblem,
 };
 use kit_pack::report::{KitPackError, KitPackErrorKind, Report};
 use kit_pack::schema::{manifest_schema, pack_id_schema};
@@ -171,7 +171,14 @@ fn a_game_extension_leaves_saves_alone_unless_it_says_otherwise() {
     impl GameExt for Plain {
         const NAMESPACE: &'static str = "plain";
     }
-    assert!(!Plain::default().affects_saves());
+    for kind in [
+        PackKind::Base,
+        PackKind::Sandbox,
+        PackKind::TotalConversion,
+        PackKind::Overlay,
+    ] {
+        assert!(!Plain::default().affects_saves(kind));
+    }
 }
 
 #[test]
@@ -260,6 +267,11 @@ fn content_specs_refuse_inconsistencies() {
         .build()
         .unwrap_err();
     assert_eq!(err, ContentSpecError::BadSite("dialogue".into()));
+    let err = full(ContentSpec::builder(pack_spec()))
+        .presentation_only("map")
+        .build()
+        .unwrap_err();
+    assert_eq!(err, ContentSpecError::UnknownDoc("map".into()));
     assert!(full(ContentSpec::builder(pack_spec())).build().is_ok());
 }
 

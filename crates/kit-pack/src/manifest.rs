@@ -210,9 +210,12 @@ pub trait GameExt: DeserializeOwned + Default {
     /// The key naming this game inside the `game` block.
     const NAMESPACE: &'static str;
 
-    /// Whether this extension changes what a save means (for example a new
-    /// game entry point), which isolates saves even for art-only packs.
-    fn affects_saves(&self) -> bool {
+    /// Whether this extension, on a pack of `kind`, changes what a save
+    /// means (for example a new game entry point), which isolates saves
+    /// even for art-only packs. The kind lets one field mean different
+    /// things on a root and on an overlay.
+    fn affects_saves(&self, kind: PackKind) -> bool {
+        let _ = kind;
         false
     }
 

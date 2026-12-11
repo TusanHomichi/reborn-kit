@@ -66,6 +66,127 @@ fn art_only_packs_keep_vanilla_saves_and_other_assets_isolate_them() {
     );
 }
 
+/// A game may promise that a document family holds only what the player
+/// sees: patching it, or adding a member, then keeps vanilla saves, while a
+/// game-state document still isolates them.
+#[test]
+fn patches_to_presentation_only_documents_keep_vanilla_saves() {
+    let spec = builder()
+        .open_family("maps")
+        .presentation_only("maps")
+        .build()
+        .expect("valid spec");
+    let mut sources = SourceMap::new();
+    let root = open(root_source(), &mut sources);
+    let tint = open(
+        overlay(
+            "tint",
+            json!({}),
+            &[
+                ("patches/maps/cave.json", r#"{"palette": 9}"#),
+                (
+                    "patches/maps/den.json",
+                    r#"{"name": "den", "palette": 1, "tiles": [[0]]}"#,
+                ),
+            ],
+        ),
+        &mut sources,
+    );
+    let prices = open(
+        overlay(
+            "prices",
+            json!({}),
+            &[("patches/data/items.json", r#"{"1": {"price": 11}}"#)],
+        ),
+        &mut sources,
+    );
+    let content = load(
+        &spec,
+        &[&root, &tint, &prices],
+        &LoadOptions::default(),
+        &mut sources,
+    )
+    .expect("loads");
+    let plan = save_plan(&content, &MAP_ART);
+    assert_eq!(plan.art_only, [id("tint")]);
+    assert_eq!(
+        plan.affecting,
+        [(
+            id("prices"),
+            vec![SaveCause::Patch {
+                target: RelPath::parse("data/items.json").expect("path")
+            }]
+        )]
+    );
+    // Without the promise the same packs both isolate saves.
+    let content = load(
+        &open_content_spec(),
+        &[&root, &tint, &prices],
+        &LoadOptions::default(),
+        &mut sources,
+    )
+    .expect("loads");
+    let plan = save_plan(&content, &MAP_ART);
+    assert!(plan.art_only.is_empty(), "{plan:?}");
+    assert_eq!(plan.affecting[0].0, id("tint"));
+    assert_eq!(
+        plan.affecting[0].1,
+        [
+            SaveCause::Patch {
+                target: RelPath::parse("maps/cave.json").expect("path")
+            },
+            SaveCause::Added {
+                target: RelPath::parse("maps/den.json").expect("path")
+            },
+        ]
+    );
+}
+
+/// The game extension sees the pack's kind: the same `new_start` flag is
+/// the vanilla game's own start on the base root and a new start on an
+/// overlay.
+#[test]
+fn a_game_extension_decides_with_the_pack_kind() {
+    let mut sources = SourceMap::new();
+    let root_src = root_source().with(
+        "mod.json",
+        manifest(
+            "base",
+            "base",
+            json!({"game": {"testgame": {"new_start": true}}}),
+        ),
+    );
+    let root = open(root_src, &mut sources);
+    let start = open(
+        overlay(
+            "start",
+            json!({"game": {"testgame": {"new_start": true}}}),
+            &[("assets/maps/field.png", "x")],
+        ),
+        &mut sources,
+    );
+    let content = load(
+        &content_spec(),
+        &[&root],
+        &LoadOptions::default(),
+        &mut sources,
+    )
+    .expect("loads");
+    assert_eq!(save_plan(&content, &MAP_ART).scope, SaveScope::Vanilla);
+    let content = load(
+        &content_spec(),
+        &[&root, &start],
+        &LoadOptions::default(),
+        &mut sources,
+    )
+    .expect("loads");
+    let plan = save_plan(&content, &MAP_ART);
+    assert_eq!(
+        plan.affecting,
+        [(id("start"), vec![SaveCause::GameExtension])]
+    );
+}
+
 #[test]
 fn long_profile_slugs_are_shortened_with_a_fnv_1a_hash() {
     let ids = [

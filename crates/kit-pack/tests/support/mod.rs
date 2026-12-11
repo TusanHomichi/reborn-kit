@@ -10,7 +10,7 @@ use kit_pack::codec::{CodecCx, CodecError, ShorthandCodec};
 use kit_pack::content::{ContentSpec, ContentSpecBuilder, Site};
 use kit_pack::discovery::{OpenPack, open_pack};
 use kit_pack::key::KeyTy;
-use kit_pack::manifest::GameExt;
+use kit_pack::manifest::{GameExt, PackKind};
 use kit_pack::num::FloatPolicy;
 use kit_pack::source::MemorySource;
 use kit_pack::ty::{
@@ -31,8 +31,9 @@ pub struct TestExt {
 
 impl GameExt for TestExt {
     const NAMESPACE: &'static str = "testgame";
-    fn affects_saves(&self) -> bool {
-        self.new_start
+    /// A new start on the base root is the vanilla game's own.
+    fn affects_saves(&self, kind: PackKind) -> bool {
+        self.new_start && kind != PackKind::Base
     }
     fn schema() -> Value {
         json!({
@@ -214,7 +215,8 @@ pub fn pack_spec() -> PackSpec {
     }
 }
 
-fn builder() -> ContentSpecBuilder {
+/// The test game's layout, before options a test adds.
+pub fn builder() -> ContentSpecBuilder {
     ContentSpec::builder(pack_spec())
         .file("items", "data/items.json")
         .merged_dir("dialogue", "data/dialogue", "json")

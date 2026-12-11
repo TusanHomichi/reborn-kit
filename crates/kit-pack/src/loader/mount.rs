@@ -181,7 +181,7 @@ impl Mount<'_> {
         self.content.packs.push(PackFiles {
             id: id.clone(),
             kind,
-            ext_affects_saves: pack.manifest.game.affects_saves(),
+            ext_affects_saves: pack.manifest.game.affects_saves(pack.manifest.kind),
             files: used,
         });
     }
