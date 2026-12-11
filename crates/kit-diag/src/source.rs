@@ -16,6 +16,16 @@ pub struct SourceFile {
     pub text: String,
 }
 
+/// The UTF-8 byte-order mark some editors write at the start of a file.
+pub const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// `bytes` without one leading [`UTF8_BOM`]: the one place every reader of
+/// a JSON file drops it.
+#[must_use]
+pub fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
+}
+
 /// Registered files and how often each was parsed.
 #[derive(Debug, Default)]
 pub struct SourceMap {
@@ -32,8 +42,10 @@ impl SourceMap {
 
     /// Registers `bytes` as `source_label`/`path` and parses them as JSON.
     ///
-    /// The file is registered even when it fails, so the error's span can
-    /// still be rendered against its text.
+    /// One leading byte-order mark is dropped before the text is kept, so
+    /// spans, lines and columns count from the first character an editor
+    /// shows. The file is registered even when it fails, so the error's span
+    /// can still be rendered against its text.
     ///
     /// # Errors
     ///
@@ -43,8 +55,10 @@ impl SourceMap {
         &mut self,
         source_label: &str,
         path: &str,
-        bytes: Vec<u8>,
+        mut bytes: Vec<u8>,
     ) -> Result<(FileId, JsonNode), (FileId, SyntaxError)> {
+        let mark = bytes.len() - strip_bom(&bytes).len();
+        bytes.drain(..mark);
         *self
             .parse_counts
             .entry((source_label.to_owned(), path.to_owned()))
@@ -124,5 +138,26 @@ mod tests {
         assert_eq!(err.kind, SyntaxErrorKind::NotUtf8);
         assert!(map.parse_counts().values().all(|&n| n == 1));
         assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn one_byte_order_mark_is_dropped_and_positions_count_without_it() {
+        let mut map = SourceMap::new();
+        let (file, node) = map
+            .parse("mem", "a.json", b"\xEF\xBB\xBF{\"a\": 1}".to_vec())
+            .expect("parses");
+        assert_eq!(map.file(file).map(|f| f.text.as_str()), Some("{\"a\": 1}"));
+        assert_eq!(node.origin.span.start, 0);
+
+        let (file, err) = map
+            .parse("mem", "b.json", b"\xEF\xBB\xBF{\"a\": @}".to_vec())
+            .expect_err("syntax");
+        let text = &map.file(file).expect("registered").text;
+        assert_eq!(crate::line_col(text, err.span.start), (1, 7));
+
+        let (_, err) = map
+            .parse("mem", "c.json", b"\xEF\xBB\xBF\xEF\xBB\xBF{}".to_vec())
+            .expect_err("only one mark is dropped");
+        assert_eq!(err.span.start, 0);
     }
 }

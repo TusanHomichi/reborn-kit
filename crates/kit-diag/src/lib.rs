@@ -25,7 +25,7 @@ pub use diagnostic::{Diagnostic, Location, Severity};
 pub use json::{FileId, JsonKind, JsonNode, Member, Origin, Span, line_col};
 pub use parse::{MAX_DEPTH, SyntaxError, SyntaxErrorKind, parse};
 pub use pointer::JsonPointer;
-pub use source::{SourceFile, SourceMap};
+pub use source::{SourceFile, SourceMap, UTF8_BOM, strip_bom};
 
 /// Parses `text` and decodes it strictly as `T`, for callers that need no
 /// spans afterwards (a value read from a constant, a test fixture).

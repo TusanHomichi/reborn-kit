@@ -236,8 +236,7 @@ pub fn load<G: GameSettings>(path: &Path, cx: &MigrationContext) -> Loaded<G> {
     };
     // Editors on some platforms write a byte-order mark; invalid UTF-8 is
     // damage, not a reason to lock.
-    let slice = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    let Ok(text) = std::str::from_utf8(slice) else {
+    let Ok(text) = std::str::from_utf8(kit_diag::strip_bom(&bytes)) else {
         return damaged(path, Damage::NotUtf8);
     };
     let root = match kit_diag::parse(FileId::SYNTHETIC, text) {
