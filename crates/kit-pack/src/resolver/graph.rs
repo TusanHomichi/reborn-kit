@@ -33,8 +33,9 @@ impl RuleGraph<'_> {
             })
     }
 
-    /// One cycle per strongly connected component with more than one item,
-    /// listing every rule edge (and kind) along it.
+    /// One cycle per strongly connected component that holds a cycle (more
+    /// than one item, or one item with a rule naming itself), listing every
+    /// rule edge (and kind) along it.
     pub(super) fn rule_cycles(&self) -> Vec<Vec<Edge>> {
         let n = self.ids.len();
         let mut succs = vec![Vec::new(); n];
@@ -43,7 +44,8 @@ impl RuleGraph<'_> {
         }
         let comps = tarjan(&succs);
         let mut out = Vec::new();
-        for comp in comps.into_iter().filter(|c| c.len() > 1) {
+        let cyclic = |c: &Vec<usize>| c.len() > 1 || self.edges.contains_key(&(c[0], c[0]));
+        for comp in comps.into_iter().filter(cyclic) {
             let members: BTreeSet<usize> = comp.iter().copied().collect();
             let start = *comp
                 .iter()
