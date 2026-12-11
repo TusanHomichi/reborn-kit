@@ -1,0 +1,62 @@
+//! Typed game packs and mods: one patch engine, one loader, one resolver.
+//!
+//! The engine (type model, wire codec, context-free patch parse,
+//! base-dependent apply, diff, provenance, JSON Schema generation):
+//!
+//! - [`ty`]: the declarative type model ([`PackSpec`], [`TableSpec`]);
+//! - [`wire`], [`patch`], [`apply`], [`diff`], [`compose`]: decode, parse,
+//!   apply and diff, with the law `apply(base, diff(base, x)) == x`;
+//! - [`provenance`]: who wrote what, and how overlapping writes relate;
+//! - [`constraints`]: post-merge references and budgets;
+//! - [`schema`]: Draft 2020-12 schemas for documents and patches.
+//!
+//! The pack layer around it:
+//!
+//! - [`manifest`]: `mod.json` as [`PackManifest<Ext>`] with a namespaced
+//!   game block, [`PackKind`] and resolver relations;
+//! - [`source`]: [`PackSource`] (directory, memory, consumer containers);
+//! - [`discovery`]: opening packs and scanning `mods/`;
+//! - [`content`] and [`codec`]: where documents live, how they load, and
+//!   round-trippable [`ShorthandCodec`]s;
+//! - [`loader`]: the single loader ([`load`] / [`check`]) with lazy
+//!   documents and hot reload;
+//! - [`resolver`]: pure load-order resolution into a UI-ready plan;
+//! - [`saves`] and [`share`]: save isolation and the shareability guard;
+//! - [`report`]: typed, located [`KitPackError`]s.
+
+pub mod apply;
+pub mod codec;
+pub mod compose;
+pub mod constraints;
+pub mod content;
+pub mod diff;
+pub mod discovery;
+pub mod error;
+pub mod fuzz;
+pub mod key;
+pub mod loader;
+pub mod manifest;
+pub mod node;
+pub mod num;
+pub mod patch;
+pub mod provenance;
+pub mod report;
+pub mod resolver;
+pub mod saves;
+pub mod schema;
+pub mod share;
+pub mod source;
+#[cfg(feature = "testkit")]
+pub mod testkit;
+pub mod ty;
+pub mod wire;
+
+pub use codec::{CodecCx, CodecError, RoundTrip, ShorthandCodec, round_trip};
+pub use content::{ContentSpec, ContentSpecError, DocEntry, Load, Placement, Site};
+pub use discovery::{DiscoveryEntry, IgnoredReason, OpenPack, discover_mods, open_pack};
+pub use loader::{Content, FileRole, LoadOptions, PackFile, PackFiles, check, load};
+pub use manifest::{GameExt, PackId, PackIdError, PackKind, PackManifest, Relations};
+pub use report::{KitPackError, KitPackErrorKind, Report};
+pub use resolver::{ModEntry, ModInfo, ResolveInput, ResolvedPlan, Strategy, resolve};
+pub use source::{ContainerFormat, DirectorySource, MemorySource, PackSource, RelPath};
+pub use ty::{PackSpec, TableSpec};

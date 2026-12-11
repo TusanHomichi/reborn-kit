@@ -1,0 +1,430 @@
+//! The type model a game declares for its pack: one table abstraction with
+//! three wire encodings, tagged unions, sets, grids, ladders, references,
+//! read-only and capability-gated fields, and post-merge constraints.
+
+use crate::key::{Key, KeyTy};
+use crate::num::FloatPolicy;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A value type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ty {
+    /// `true`/`false`.
+    Bool,
+    /// Integer in `min..=max` (both within `±SAFE_INT`).
+    Int {
+        /// Smallest value.
+        min: i64,
+        /// Largest value.
+        max: i64,
+    },
+    /// Float in `min..=max`, canonicalized by the document's number policy.
+    Float {
+        /// Smallest value.
+        min: f64,
+        /// Largest value.
+        max: f64,
+    },
+    /// String of at most `max_chars` Unicode scalar values.
+    Str {
+        /// Character limit.
+        max_chars: u32,
+    },
+    /// One of a closed set of strings.
+    Enum(Vec<String>),
+    /// One of a closed, ascending scale of integers (a rating ladder).
+    Ladder(Vec<i64>),
+    /// A typed reference to a record of the named table, checked after merge.
+    Ref {
+        /// Target table name.
+        table: String,
+        /// Target table key grammar.
+        key: KeyTy,
+    },
+    /// The inner type or JSON `null`.
+    Nullable(Box<Ty>),
+    /// Fixed fields.
+    Struct(StructTy),
+    /// Internally tagged union.
+    Union(UnionTy),
+    /// Ordered list, replaced whole.
+    List {
+        /// Item type.
+        item: Box<Ty>,
+        /// Length limit.
+        max_items: u32,
+    },
+    /// Primitive set, patched with `$add`/`$remove`, stored sorted.
+    Set(Box<Ty>),
+    /// 2D grid of primitive cells, patched cell by cell.
+    Grid {
+        /// Cell type.
+        cell: Box<Ty>,
+        /// Limit on rows and on columns.
+        max_dim: u32,
+    },
+    /// Keyed records.
+    Table(Box<TableSpec>),
+    /// Opaque JSON, replaced whole (used for inferred schemas).
+    Any,
+}
+
+/// Who may write a field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Access {
+    /// Any patch.
+    Write,
+    /// No patch: the value is code-encoded or derived, and the builder cannot
+    /// write it back.
+    ReadOnly,
+    /// Only a mod that declares this capability, on a host that provides it.
+    Capability(String),
+}
+
+/// One struct field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDef {
+    /// Field type.
+    pub ty: Ty,
+    /// Whether complete values must carry it.
+    pub required: bool,
+    /// Who may write it.
+    pub access: Access,
+    /// Wire value a complete value written by a patch (`$add` rows,
+    /// `$replace` payloads, union switches) gets when it omits the field.
+    /// Base data always spells every required field out.
+    pub default: Option<Value>,
+}
+
+impl FieldDef {
+    /// A required, writable field.
+    #[must_use]
+    pub fn req(ty: Ty) -> Self {
+        Self {
+            ty,
+            required: true,
+            access: Access::Write,
+            default: None,
+        }
+    }
+
+    /// An optional, writable field.
+    #[must_use]
+    pub fn opt(ty: Ty) -> Self {
+        Self {
+            required: false,
+            ..Self::req(ty)
+        }
+    }
+
+    /// The same field, read-only.
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.access = Access::ReadOnly;
+        self
+    }
+
+    /// The same field with a declared default for complete values written
+    /// by patches. [`validate_spec`] checks that it decodes as the field.
+    #[must_use]
+    pub fn with_default(mut self, value: Value) -> Self {
+        self.default = Some(value);
+        self
+    }
+
+    /// The same field, gated by a capability.
+    #[must_use]
+    pub fn gated(mut self, cap: &str) -> Self {
+        self.access = Access::Capability(cap.to_owned());
+        self
+    }
+
+    /// Whether a patch holding `caps` may write this field.
+    #[must_use]
+    pub fn writable(&self, caps: &BTreeSet<String>) -> bool {
+        match &self.access {
+            Access::Write => true,
+            Access::ReadOnly => false,
+            Access::Capability(c) => caps.contains(c),
+        }
+    }
+}
+
+/// Fixed fields by name.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StructTy {
+    /// The fields.
+    pub fields: BTreeMap<String, FieldDef>,
+}
+
+impl StructTy {
+    /// Builds a struct from `(name, field)` pairs.
+    #[must_use]
+    pub fn of(fields: Vec<(&str, FieldDef)>) -> Self {
+        Self {
+            fields: fields.into_iter().map(|(n, f)| (n.to_owned(), f)).collect(),
+        }
+    }
+}
+
+/// Internally tagged union: the `kind_field` names the variant, and a
+/// variant's fields never survive a switch to another variant (naming the
+/// kind in a patch replaces the whole value).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnionTy {
+    /// Name of the field holding the variant name.
+    pub kind_field: String,
+    /// Variants by tag value.
+    pub variants: BTreeMap<String, StructTy>,
+}
+
+impl UnionTy {
+    /// The definition of `field` in any variant (definitions agree by spec rule).
+    #[must_use]
+    pub fn field(&self, field: &str) -> Option<&FieldDef> {
+        self.variants.values().find_map(|v| v.fields.get(field))
+    }
+}
+
+/// Record order of a keyed array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    /// Base order is kept; added records follow, sorted by key.
+    Stable,
+    /// Keys are the records' 0-based positions.
+    Dense,
+}
+
+/// Wire encoding of a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Encoding {
+    /// JSON array. `key_fields` name the record fields that carry the key
+    /// atoms; empty means the key is the position (dense only).
+    KeyedArray {
+        /// Key-carrying fields, one per key atom.
+        key_fields: Vec<String>,
+        /// Order rule.
+        order: Order,
+    },
+    /// JSON object keyed by the key's property-name spelling.
+    MapObject,
+}
+
+/// One class of a slot-keyed table: positions `first..=last` share a schema
+/// chosen by position, with no tag in the row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotClass {
+    /// First slot.
+    pub first: i64,
+    /// Last slot.
+    pub last: i64,
+    /// Row type for these slots.
+    pub row: Ty,
+}
+
+/// Row schema of a table.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rows {
+    /// Every row has one type.
+    Uniform(Ty),
+    /// The row type depends on the slot key (dense tables only).
+    BySlot(Vec<SlotClass>),
+}
+
+/// A keyed table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableSpec {
+    /// Name used by references and constraints.
+    pub name: Option<String>,
+    /// Key grammar.
+    pub key: KeyTy,
+    /// Wire encoding.
+    pub encoding: Encoding,
+    /// Row schema.
+    pub rows: Rows,
+    /// Whether `$add` is allowed.
+    pub add: bool,
+    /// Whether `$delete` is allowed.
+    pub delete: bool,
+}
+
+impl TableSpec {
+    /// The row type of `key`.
+    #[must_use]
+    pub fn row_ty(&self, key: &Key) -> Option<&Ty> {
+        match &self.rows {
+            Rows::Uniform(ty) => Some(ty),
+            Rows::BySlot(classes) => {
+                let k = key.as_int()?;
+                classes
+                    .iter()
+                    .find(|c| (c.first..=c.last).contains(&k))
+                    .map(|c| &c.row)
+            }
+        }
+    }
+
+    /// Whether table order is positional.
+    #[must_use]
+    pub fn dense(&self) -> bool {
+        matches!(
+            self.encoding,
+            Encoding::KeyedArray {
+                order: Order::Dense,
+                ..
+            }
+        )
+    }
+
+    /// Whether the wire keeps a base order that is not key order.
+    #[must_use]
+    pub fn ordered(&self) -> bool {
+        matches!(
+            self.encoding,
+            Encoding::KeyedArray {
+                order: Order::Stable,
+                ..
+            }
+        )
+    }
+}
+
+/// How a document is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// One JSON file.
+    File,
+    /// A directory of JSON files merged into one map-object table.
+    Dir,
+}
+
+/// One pack document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocSpec {
+    /// Root type.
+    pub root: Ty,
+    /// Number policy.
+    pub floats: FloatPolicy,
+    /// Storage layout.
+    pub layout: Layout,
+}
+
+/// Cross-record aggregate byte budget: the summed UTF-8 length of `field`
+/// over every record of `table`, plus `per_record` for each record holding
+/// the field, must not exceed `max_bytes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Budget {
+    /// Table name.
+    pub table: String,
+    /// String field measured.
+    pub field: String,
+    /// Bytes added per contributing record (pointer, terminator).
+    pub per_record: u64,
+    /// Limit.
+    pub max_bytes: u64,
+}
+
+/// Everything declarative a game tells the engine.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PackSpec {
+    /// Documents by name.
+    pub docs: BTreeMap<String, DocSpec>,
+    /// Post-merge budgets.
+    pub budgets: Vec<Budget>,
+}
+
+/// Where a named table lives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableLoc<'a> {
+    /// Document name.
+    pub doc: &'a str,
+    /// Struct fields from the document root to the table.
+    pub fields: Vec<&'a str>,
+    /// The table.
+    pub ty: &'a TableSpec,
+}
+
+/// Every named table reachable from a document root through struct fields.
+#[must_use]
+pub fn named_tables(spec: &PackSpec) -> BTreeMap<&str, TableLoc<'_>> {
+    fn walk<'a>(
+        doc: &'a str,
+        ty: &'a Ty,
+        fields: &mut Vec<&'a str>,
+        out: &mut BTreeMap<&'a str, TableLoc<'a>>,
+    ) {
+        match ty {
+            Ty::Table(t) => {
+                if let Some(name) = &t.name {
+                    out.insert(
+                        name,
+                        TableLoc {
+                            doc,
+                            fields: fields.clone(),
+                            ty: t,
+                        },
+                    );
+                }
+            }
+            Ty::Struct(st) => {
+                for (name, f) in &st.fields {
+                    fields.push(name);
+                    walk(doc, &f.ty, fields, out);
+                    fields.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (name, doc) in &spec.docs {
+        walk(name, &doc.root, &mut Vec::new(), &mut out);
+    }
+    out
+}
+
+/// A spec mistake, found before any pack loads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecError {
+    /// Where (document, then type path).
+    pub at: Vec<String>,
+    /// What.
+    pub problem: SpecProblem,
+}
+
+/// What is wrong with a spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecProblem {
+    /// Integer bounds outside `±SAFE_INT` or inverted.
+    BadIntBounds,
+    /// Float field in an integer-strict document, or bad float bounds.
+    BadFloat,
+    /// Empty, unsorted, or out-of-range ladder or enum.
+    BadClosedSet,
+    /// Field name empty or `$`-prefixed.
+    BadFieldName,
+    /// Union variants disagree on a shared field, carry the tag as a field,
+    /// or hold non-writable fields.
+    BadUnion,
+    /// Set item is not a single-atom primitive.
+    BadSetItem,
+    /// Grid cell is not a primitive integer type.
+    BadGridCell,
+    /// Key grammar or key fields inconsistent with the encoding.
+    BadKey,
+    /// Slot classes overlap, or a slot table is not dense and fixed.
+    BadSlots,
+    /// Duplicate table name, or a reference to an unknown table.
+    BadTableName,
+    /// A merged directory document whose root is not a map-object table.
+    BadLayout,
+    /// A read-only or capability field inside list items: lists are
+    /// written whole, so such a field could never be kept.
+    UnwritableInList,
+    /// A declared default that does not decode as its field's type.
+    BadDefault,
+}
+
+mod validate;
+pub use validate::validate_spec;

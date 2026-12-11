@@ -1,0 +1,49 @@
+[workspace]
+members = [
+  "crates/kit-diag",
+  "crates/kit-pack",
+  "crates/kit-settings",
+  "crates/kit-test-consumers",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT"
+repository = "https://github.com/TusanHomichi/reborn-kit"
+publish = false
+
+[workspace.metadata.crane]
+name = "reborn-kit"
+
+[workspace.dependencies]
+kit-diag = { path = "crates/kit-diag" }
+kit-pack = { path = "crates/kit-pack" }
+kit-settings = { path = "crates/kit-settings" }
+semver = { version = "1.0.28", features = ["serde"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.151"
+# Test-only.
+allocation-counter = "0.8.1"
+jsonschema = { version = "0.61", default-features = false }
+proptest = { version = "1", default-features = false, features = ["std", "bit-set"] }
+tempfile = "3.27.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# The property and schema-equivalence suites are slow unoptimized.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+debug = false

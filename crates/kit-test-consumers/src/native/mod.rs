@@ -1,0 +1,215 @@
+//! A game authored as JSON from the start: string ids, factions referenced
+//! by characters and characters by dialogue (checked after every pack
+//! applies), dialogue split across files merged into one table, maps
+//! loaded one file at a time, and one [`mount`] that both the game and the
+//! offline checker call.
+
+pub mod settings;
+
+use kit_diag::SourceMap;
+use kit_pack::content::ContentSpec;
+use kit_pack::discovery::{DiscoveryEntry, IgnoredReason, OpenPack, discover_mods};
+use kit_pack::key::KeyTy;
+use kit_pack::loader::{Content, LoadOptions, load};
+use kit_pack::manifest::GameExt;
+use kit_pack::num::FloatPolicy;
+use kit_pack::report::{KitPackError, Report};
+use kit_pack::resolver::{
+    Candidate, ModEntry, ModInfo, PlanStatus, ResolveInput, ResolvedPlan, Strategy, resolve,
+};
+use kit_pack::source::ContainerFormat;
+use kit_pack::ty::{DocSpec, Encoding, FieldDef, Layout, PackSpec, Rows, StructTy, TableSpec, Ty};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// The game's `mod.json` block (`"native": { ... }`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeExt {
+    /// Setting era the pack targets (informational).
+    #[serde(default)]
+    pub era: Option<String>,
+}
+
+impl GameExt for NativeExt {
+    const NAMESPACE: &'static str = "native";
+}
+
+/// One character row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Npc {
+    /// Display name.
+    pub name: String,
+    /// Faction id.
+    pub faction: String,
+}
+
+const ID: u8 = 32;
+
+fn str_ty(max_chars: u32) -> Ty {
+    Ty::Str { max_chars }
+}
+
+fn reference(table: &str) -> Ty {
+    Ty::Ref {
+        table: table.to_owned(),
+        key: KeyTy::str(ID),
+    }
+}
+
+fn by_id(name: &str, row: StructTy) -> Ty {
+    Ty::Table(Box::new(TableSpec {
+        name: Some(name.to_owned()),
+        key: KeyTy::str(ID),
+        encoding: Encoding::MapObject,
+        rows: Rows::Uniform(Ty::Struct(row)),
+        add: true,
+        delete: true,
+    }))
+}
+
+/// The type model.
+#[must_use]
+pub fn pack_spec() -> PackSpec {
+    let faction = StructTy::of(vec![
+        ("name", FieldDef::req(str_ty(24))),
+        (
+            "hostile",
+            FieldDef::opt(Ty::Bool).with_default(false.into()),
+        ),
+    ]);
+    let npc = StructTy::of(vec![
+        ("name", FieldDef::req(str_ty(24))),
+        ("faction", FieldDef::req(reference("factions"))),
+    ]);
+    let line = StructTy::of(vec![
+        ("speaker", FieldDef::req(reference("npcs"))),
+        ("text", FieldDef::req(str_ty(400))),
+    ]);
+    let map = StructTy::of(vec![
+        ("name", FieldDef::req(str_ty(32))),
+        (
+            "tiles",
+            FieldDef::req(Ty::Grid {
+                cell: Box::new(Ty::Int { min: 0, max: 4095 }),
+                max_dim: 256,
+            }),
+        ),
+        ("objects", FieldDef::opt(Ty::Any)),
+    ]);
+    let doc = |root, layout| DocSpec {
+        root,
+        floats: FloatPolicy::Disallow,
+        layout,
+    };
+    PackSpec {
+        docs: BTreeMap::from([
+            (
+                "factions".into(),
+                doc(by_id("factions", faction), Layout::File),
+            ),
+            ("npcs".into(), doc(by_id("npcs", npc), Layout::Dir)),
+            ("dialogue".into(), doc(by_id("dialogue", line), Layout::Dir)),
+            ("maps".into(), doc(Ty::Struct(map), Layout::File)),
+        ]),
+        budgets: Vec::new(),
+    }
+}
+
+/// Where each document lives.
+///
+/// # Panics
+///
+/// Never: the spec is fixed and covered by tests.
+#[must_use]
+pub fn content_spec() -> ContentSpec {
+    ContentSpec::builder(pack_spec())
+        .file("factions", "data/factions.json")
+        .merged_dir("npcs", "data/npcs", "json")
+        .merged_dir("dialogue", "data/dialogue", "json")
+        .each_file("maps", "maps", "json")
+        .lazy("maps")
+        .build()
+        .expect("the native spec is valid")
+}
+
+/// What [`mount`] found and loaded.
+#[derive(Debug)]
+pub struct Mounted {
+    /// The resolver's plan (rows, problems, suggestion).
+    pub plan: ResolvedPlan,
+    /// The loaded content, when the plan was ready and every pack loaded.
+    pub content: Option<Content>,
+    /// Every load error, when the plan was ready and a pack failed.
+    pub report: Option<Report>,
+    /// `mods/` entries that are not packs at all.
+    pub ignored: Vec<(String, IgnoredReason)>,
+}
+
+/// Discovers `mods_dir`, resolves the player's `entries` against `root`,
+/// and loads the plan. The game's mount and the offline checker are this
+/// one function, so they cannot disagree.
+///
+/// # Errors
+///
+/// Only when `mods_dir` exists but cannot be listed; every pack's own
+/// failure is reported in the plan or the report.
+pub fn mount(
+    spec: &ContentSpec,
+    root: &OpenPack<NativeExt>,
+    mods_dir: &Path,
+    containers: &[&dyn ContainerFormat],
+    entries: &[ModEntry],
+    sources: &mut SourceMap,
+) -> Result<Mounted, KitPackError> {
+    let mut packs = Vec::new();
+    let mut candidates = Vec::new();
+    let mut ignored = Vec::new();
+    for entry in discover_mods::<NativeExt>(mods_dir, containers, sources)? {
+        match entry {
+            DiscoveryEntry::Pack(pack) => {
+                candidates.push(Candidate::Valid(ModInfo::of(&pack)));
+                packs.push(pack);
+            }
+            DiscoveryEntry::Invalid { label, error } => candidates.push(Candidate::Invalid {
+                source: label,
+                error,
+            }),
+            DiscoveryEntry::Ignored { label, reason } => ignored.push((label, reason)),
+        }
+    }
+    let root_info = ModInfo::of(root);
+    let plan = resolve(
+        &ResolveInput {
+            default_root: Some(&root_info),
+            candidates: &candidates,
+            entries,
+        },
+        Strategy::MinimalDisplacement,
+    );
+    let (mut content, mut report) = (None, None);
+    if plan.status == PlanStatus::Ready {
+        let ordered: Vec<&OpenPack<NativeExt>> = plan
+            .load_order
+            .iter()
+            .map(|id| {
+                std::iter::once(root)
+                    .chain(&packs)
+                    .find(|p| p.manifest.id == *id)
+                    .expect("the plan names discovered packs only")
+            })
+            .collect();
+        match load(spec, &ordered, &LoadOptions::default(), sources) {
+            Ok(c) => content = Some(c),
+            Err(r) => report = Some(r),
+        }
+    }
+    Ok(Mounted {
+        plan,
+        content,
+        report,
+        ignored,
+    })
+}

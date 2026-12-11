@@ -1,0 +1,23 @@
+[package]
+name = "kit-test-consumers"
+description = "Internal proof that the kit crates serve three differently shaped games through public seams only. Never shipped."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kit-diag.workspace = true
+kit-pack.workspace = true
+kit-settings.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

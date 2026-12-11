@@ -1,0 +1,30 @@
+[package]
+name = "kit-pack"
+description = "Game-agnostic pack and mod composition: patch algebra, provenance, JSON Schema generation, pack seams, load-order resolver and save isolation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Value generators, spec inference and the provenance workload, for tests,
+# benchmarks and fuzz drivers. Never needed at runtime.
+testkit = []
+
+[dependencies]
+kit-diag.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+allocation-counter.workspace = true
+jsonschema.workspace = true
+kit-pack = { path = ".", features = ["testkit"] }
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

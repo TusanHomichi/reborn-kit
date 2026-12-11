@@ -1,0 +1,19 @@
+# The gate is the flake: CI runs `nix flake check` through burrow's shared workflow.
+name: flake
+on:
+  pull_request:
+  push:
+    branches: [main, "conary/train/**"]
+concurrency:
+  group: ${{ format('{0} {1}', github.workflow, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+  cancel-in-progress: true
+jobs:
+  check:
+    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@395c0161a8d7505f95f88edd6136e7a8a9a68a7b # main
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    with:
+      docs-paths: README.md AGENTS.md CLAUDE.md docs/**
+      docs-checks: links secrets

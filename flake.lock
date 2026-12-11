@@ -1,0 +1,146 @@
+{
+  "nodes": {
+    "burrow": {
+      "inputs": {
+        "crane": "crane",
+        "microvm": "microvm",
+        "nixpkgs": "nixpkgs",
+        "nixpkgs-unstable": "nixpkgs-unstable",
+        "rust-overlay": "rust-overlay"
+      },
+      "locked": {
+        "lastModified": 1796935311,
+        "narHash": "sha256-jlyo1re19YuJy63iI+PQbGIYhzKrvefyhklmmbjYW+s=",
+        "ref": "main",
+        "rev": "395c0161a8d7505f95f88edd6136e7a8a9a68a7b",
+        "revCount": 1104,
+        "type": "git",
+        "url": "https://github.com/FieldmouseWorks/burrow"
+      },
+      "original": {
+        "ref": "main",
+        "rev": "395c0161a8d7505f95f88edd6136e7a8a9a68a7b",
+        "type": "git",
+        "url": "https://github.com/FieldmouseWorks/burrow"
+      }
+    },
+    "crane": {
+      "locked": {
+        "lastModified": 1794962885,
+        "narHash": "sha256-zrweT2tXbcWiJMACOhOr2eYFJKVa6g59ouRaZ3BS5Do=",
+        "ref": "refs/heads/master",
+        "rev": "95e62def851e9d650f0eab63cb4f59a3306e20bd",
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/ipetkov/crane"
+      },
+      "original": {
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/ipetkov/crane"
+      }
+    },
+    "microvm": {
+      "inputs": {
+        "nixpkgs": [
+          "burrow",
+          "nixpkgs"
+        ],
+        "spectrum": "spectrum"
+      },
+      "locked": {
+        "lastModified": 1795298370,
+        "narHash": "sha256-mruPu1cqOVBxPiRwrh6r1tnX1OAzMggy+rDk6YuqhK8=",
+        "ref": "refs/heads/main",
+        "rev": "430a46d03ef15f1b8b715fafa85f21847960b783",
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/microvm-nix/microvm.nix"
+      },
+      "original": {
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/microvm-nix/microvm.nix"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1795502373,
+        "narHash": "sha256-CiSQ3/bsP5gXG2SQzOgwhqwl9MkBRhQQqJd3YmpaYL4=",
+        "ref": "nixos-26.05",
+        "rev": "5b31ff946309736077f0c4ee23bb85d0a0a1c181",
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/NixOS/nixpkgs"
+      },
+      "original": {
+        "ref": "nixos-26.05",
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/NixOS/nixpkgs"
+      }
+    },
+    "nixpkgs-unstable": {
+      "locked": {
+        "lastModified": 1795546490,
+        "narHash": "sha256-fD1nLSQM8tFob51/thCOr49JIAIjoqybAY27/+hwZQI=",
+        "ref": "nixos-unstable",
+        "rev": "58d0d3e9d527ca7263be6a45d1f86eacdc700dab",
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/NixOS/nixpkgs"
+      },
+      "original": {
+        "ref": "nixos-unstable",
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/NixOS/nixpkgs"
+      }
+    },
+    "root": {
+      "inputs": {
+        "burrow": "burrow"
+      }
+    },
+    "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "burrow",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796826847,
+        "narHash": "sha256-YDaJSc5ZB3oIet8ib5qS0VUgVzPXY9R96CQ+pA+VtP0=",
+        "ref": "refs/heads/master",
+        "rev": "0e754f122e4ba67a11066ca5e6c469e421a083cc",
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/oxalica/rust-overlay"
+      },
+      "original": {
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/oxalica/rust-overlay"
+      }
+    },
+    "spectrum": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1786032750,
+        "narHash": "sha256-+Ba/kIn5BjvV7PN8bWOo7RoqgTY/Yv2M7qeMf3wS2Ag=",
+        "ref": "refs/heads/main",
+        "rev": "77d2389874bb092b8dbf05ecc5b1030372e80e98",
+        "revCount": 1417,
+        "type": "git",
+        "url": "https://spectrum-os.org/git/spectrum"
+      },
+      "original": {
+        "type": "git",
+        "url": "https://spectrum-os.org/git/spectrum"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

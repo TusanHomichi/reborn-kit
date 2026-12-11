@@ -1,0 +1,419 @@
+//! The loaded content's own surface: document listing and lookup, the
+//! semantic history, typed rows of nested tables, conflicts across
+//! documents, located refusals, optional documents and shorthands at
+//! nested sites.
+
+mod support;
+
+use kit_diag::SourceMap;
+use kit_pack::constraints::Violation;
+use kit_pack::content::{ContentSpec, Site};
+use kit_pack::discovery::discover_mods;
+use kit_pack::error::{PatchErrorKind, Seg};
+use kit_pack::key::{Key, KeyTy};
+use kit_pack::loader::{Content, LoadOptions, check, load};
+use kit_pack::num::FloatPolicy;
+use kit_pack::report::{KitPackErrorKind, Report};
+use kit_pack::source::MemorySource;
+use kit_pack::ty::{
+    DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, StructTy, TableSpec, Ty,
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::BTreeMap;
+use support::*;
+
+fn load_set(
+    spec: &ContentSpec,
+    root: MemorySource,
+    overlays: Vec<MemorySource>,
+) -> (Result<Content, Report>, SourceMap) {
+    let mut sources = SourceMap::new();
+    let mut packs = vec![open(root, &mut sources)];
+    for o in overlays {
+        packs.push(open(o, &mut sources));
+    }
+    let refs: Vec<_> = packs.iter().collect();
+    let result = load(spec, &refs, &LoadOptions::default(), &mut sources);
+    (result, sources)
+}
+
+fn loaded(overlays: Vec<MemorySource>) -> (Result<Content, Report>, SourceMap) {
+    load_set(&content_spec(), root_source(), overlays)
+}
+
+#[test]
+fn documents_are_listed_with_their_state_and_unknown_ones_are_refused() {
+    let (result, mut sources) = loaded(Vec::new());
+    let mut content = result.expect("loads");
+    let names: Vec<(String, bool)> = content
+        .doc_names()
+        .map(|(n, composed)| (n.to_owned(), composed))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("dialogue".to_owned(), true),
+            ("items".to_owned(), true),
+            ("maps/cave.json".to_owned(), false),
+            ("maps/field.json".to_owned(), false),
+        ]
+    );
+    let report = content.doc("maps/lake.json", &mut sources).unwrap_err();
+    assert!(matches!(
+        &*report.errors[0].kind,
+        KitPackErrorKind::UnknownDoc { doc } if doc == "maps/lake.json"
+    ));
+    content
+        .doc("maps/cave.json", &mut sources)
+        .expect("lazy doc");
+    assert!(
+        content
+            .doc_names()
+            .any(|(n, composed)| n == "maps/cave.json" && composed)
+    );
+}
+
+#[test]
+fn an_empty_pack_list_is_refused_for_lack_of_a_root() {
+    let spec = content_spec();
+    let mut sources = SourceMap::new();
+    let none: &[&kit_pack::discovery::OpenPack<TestExt>] = &[];
+    for report in [
+        load(&spec, none, &LoadOptions::default(), &mut sources).unwrap_err(),
+        check(&spec, none, &LoadOptions::default(), &mut sources),
+    ] {
+        assert_eq!(report.errors.len(), 1);
+        assert!(!report.is_ok());
+        assert!(matches!(
+            &*report.errors[0].kind,
+            KitPackErrorKind::BadLoadOrder { index: 0, .. }
+        ));
+    }
+    assert!(Report::default().is_ok());
+}
+
+#[test]
+fn the_history_names_the_pack_that_deleted_a_row() {
+    let cut = overlay(
+        "cut",
+        json!({}),
+        &[("patches/data/items.json", r#"{"$delete": [2]}"#)],
+    );
+    let (result, _) = loaded(vec![cut]);
+    let content = result.expect("loads");
+    let table = [Seg::Doc("items".into())];
+    let by = content.history().deleted_by(&table, &Key::int(2));
+    assert_eq!(
+        by.and_then(|p| content.writer(p)).map(|id| id.as_str()),
+        Some("cut")
+    );
+    assert_eq!(content.history().deleted_by(&table, &Key::int(1)), None);
+}
+
+#[test]
+fn conflicts_of_every_document_are_kept() {
+    let first = overlay(
+        "first",
+        json!({}),
+        &[
+            ("patches/data/items.json", r#"{"1": {"price": 1}}"#),
+            (
+                "patches/data/dialogue/town.json",
+                r#"{"hello": {"speaker": "a"}}"#,
+            ),
+        ],
+    );
+    let second = overlay(
+        "second",
+        json!({"load_after": ["first"]}),
+        &[
+            ("patches/data/items.json", r#"{"1": {"price": 2}}"#),
+            (
+                "patches/data/dialogue/town.json",
+                r#"{"hello": {"speaker": "b"}}"#,
+            ),
+        ],
+    );
+    let (result, _) = loaded(vec![first, second]);
+    let content = result.expect("intentional overrides load");
+    let docs: Vec<&Seg> = content
+        .conflicts()
+        .iter()
+        .filter_map(|c| c.path.first())
+        .collect();
+    assert_eq!(
+        docs,
+        [&Seg::Doc("dialogue".into()), &Seg::Doc("items".into())]
+    );
+}
+
+#[test]
+fn a_refused_conflict_is_located_in_the_later_pack() {
+    let first = overlay(
+        "first",
+        json!({}),
+        &[("patches/data/items.json", r#"{"1": {"price": 1}}"#)],
+    );
+    let second = overlay(
+        "second",
+        json!({}),
+        &[("patches/data/items.json", "\n{\"1\": {\"price\": 2}}")],
+    );
+    let (result, sources) = loaded(vec![first, second]);
+    let rendered = result.expect_err("unordered").render(&sources);
+    assert!(
+        rendered.contains("--> second/patches/data/items.json:2:"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn a_reference_two_packs_wrote_is_located_in_the_last_writer() {
+    let first = overlay(
+        "first",
+        json!({}),
+        &[("patches/data/items.json", r#"{"2": {"upgrade": 9}}"#)],
+    );
+    let second = overlay(
+        "second",
+        json!({"load_after": ["first"]}),
+        &[("patches/data/items.json", "\n\n{\"2\": {\"upgrade\": 8}}")],
+    );
+    let (result, sources) = loaded(vec![first, second]);
+    let report = result.expect_err("dangling");
+    assert!(matches!(
+        &*report.errors[0].kind,
+        KitPackErrorKind::Constraint(Violation::DanglingRef { .. })
+    ));
+    let rendered = report.render(&sources);
+    assert!(
+        rendered.contains("--> second/patches/data/items.json:3:"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn an_engine_error_is_located_in_the_member_file_that_holds_it() {
+    let edit = overlay(
+        "edit",
+        json!({}),
+        &[
+            (
+                "patches/data/dialogue/inn.json",
+                r#"{"rest": {"speaker": "host"}}"#,
+            ),
+            (
+                "patches/data/dialogue/town.json",
+                r#"{"hello": {"speaker": 5}}"#,
+            ),
+        ],
+    );
+    let (result, sources) = loaded(vec![edit]);
+    let rendered = result.expect_err("wrong type").render(&sources);
+    assert!(
+        rendered.contains("--> edit/patches/data/dialogue/town.json:1:"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn an_absent_optional_document_still_lets_references_be_checked() {
+    let spec = ContentSpec::builder(pack_spec())
+        .file("items", "data/items.json")
+        .merged_dir("dialogue", "data/dialogue", "json")
+        .optional("dialogue")
+        .each_file("maps", "maps", "json")
+        .lazy("maps")
+        .build()
+        .expect("spec");
+    let root = MemorySource::new("root")
+        .with("mod.json", manifest("base", "base", json!({})))
+        .with(
+            "data/items.json",
+            r#"[{"id": 1, "name": "Herb", "price": 1, "upgrade": 7}]"#,
+        );
+    let (result, _) = load_set(&spec, root, Vec::new());
+    let report = result.expect_err("dangling");
+    assert!(matches!(
+        &*report.errors[0].kind,
+        KitPackErrorKind::Constraint(Violation::DanglingRef { .. })
+    ));
+}
+
+#[test]
+fn a_mods_path_that_is_a_file_is_an_error_not_an_empty_folder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut sources = SourceMap::new();
+    assert!(
+        discover_mods::<TestExt>(&dir.path().join("none"), &[], &mut sources)
+            .expect("missing is empty")
+            .is_empty()
+    );
+    let file = dir.path().join("mods");
+    std::fs::write(&file, b"x").expect("write");
+    assert!(discover_mods::<TestExt>(&file, &[], &mut sources).is_err());
+}
+
+/// A town document whose id-keyed `lines` table sits under a struct field.
+fn town_spec() -> ContentSpec {
+    let lines = TableSpec {
+        name: Some("lines".into()),
+        key: KeyTy::int(3),
+        encoding: Encoding::KeyedArray {
+            key_fields: vec!["id".into()],
+            order: Order::Stable,
+        },
+        rows: Rows::Uniform(Ty::Struct(StructTy::of(vec![
+            ("speaker", FieldDef::req(Ty::Str { max_chars: 16 })),
+            (
+                "text",
+                FieldDef::req(Ty::List {
+                    item: Box::new(Ty::Str { max_chars: 40 }),
+                    max_items: 8,
+                }),
+            ),
+        ]))),
+        add: true,
+        delete: true,
+    };
+    let town = StructTy::of(vec![
+        ("name", FieldDef::req(Ty::Str { max_chars: 16 })),
+        ("lines", FieldDef::req(Ty::Table(Box::new(lines)))),
+    ]);
+    let pack = PackSpec {
+        docs: BTreeMap::from([(
+            "town".into(),
+            DocSpec {
+                root: Ty::Struct(town),
+                floats: FloatPolicy::Disallow,
+                layout: Layout::File,
+            },
+        )]),
+        budgets: Vec::new(),
+    };
+    ContentSpec::builder(pack)
+        .file("town", "data/town.json")
+        .codec(Site::Rows("lines".into()), Lines)
+        .build()
+        .expect("spec")
+}
+
+fn town_root() -> MemorySource {
+    MemorySource::new("root")
+        .with("mod.json", manifest("base", "base", json!({})))
+        .with(
+            "data/town.json",
+            r#"{"name": "Port", "lines": [{"id": 1, "speaker": "guard", "text": ["Halt."]}]}"#,
+        )
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct Line {
+    speaker: String,
+    text: Vec<String>,
+}
+
+#[test]
+fn a_shorthand_expands_in_a_table_under_a_struct_field() {
+    let say = overlay(
+        "say",
+        json!({}),
+        &[(
+            "patches/data/town.json",
+            r#"{"lines": {"1": {"say": "Who|goes"}}}"#,
+        )],
+    );
+    let (result, _) = load_set(&town_spec(), town_root(), vec![say]);
+    let content = result.expect("loads");
+    let rows: Vec<(Key, Line)> = content.rows("lines").expect("nested rows");
+    assert_eq!(
+        rows,
+        [(
+            Key::int(1),
+            Line {
+                speaker: "guard".into(),
+                text: vec!["Who".into(), "goes".into()],
+            }
+        )]
+    );
+}
+
+#[test]
+fn a_shorthand_in_a_whole_row_has_no_base_to_expand_against() {
+    for body in [
+        r#"{"lines": {"$add": {"2": {"speaker": "cook", "say": "Soup"}}}}"#,
+        r#"{"lines": {"$replace": [{"id": 1, "speaker": "cook", "say": "Soup"}]}}"#,
+    ] {
+        let bad = overlay("bad", json!({}), &[("patches/data/town.json", body)]);
+        let (result, _) = load_set(&town_spec(), town_root(), vec![bad]);
+        let report = result.expect_err(body);
+        assert!(
+            matches!(
+                &*report.errors[0].kind,
+                KitPackErrorKind::ShorthandWithoutBase { codec: "lines" }
+            ),
+            "{body}: {report:?}"
+        );
+    }
+    let typo = overlay(
+        "typo",
+        json!({}),
+        &[(
+            "patches/data/town.json",
+            r#"{"lines": {"1": {"sya": "x"}}}"#,
+        )],
+    );
+    let (result, _) = load_set(&town_spec(), town_root(), vec![typo]);
+    assert!(matches!(
+        &*result.expect_err("unknown").errors[0].kind,
+        KitPackErrorKind::Patch(PatchErrorKind::UnknownField(_))
+    ));
+}
+
+#[test]
+fn one_pack_naming_a_key_in_two_member_files_is_refused() {
+    for (inn, town, pointer) in [
+        (
+            r#"{"hello": {"speaker": "b"}}"#,
+            r#"{"hello": {"speaker": "a"}}"#,
+            "/hello",
+        ),
+        (
+            r#"{"hello": {"speaker": "b"}}"#,
+            r#"{"$delete": ["hello"]}"#,
+            "/$delete",
+        ),
+        (
+            r#"{"bye": {"speaker": "b"}}"#,
+            r#"{"$add": {"bye": {"speaker": "a", "text": ["Go."]}}}"#,
+            "/$add/bye",
+        ),
+    ] {
+        let edit = overlay(
+            "edit",
+            json!({}),
+            &[
+                ("patches/data/dialogue/inn.json", inn),
+                ("patches/data/dialogue/town.json", town),
+            ],
+        );
+        let (result, sources) = loaded(vec![edit]);
+        let report = result.expect_err(town);
+        assert_eq!(report.errors.len(), 1, "{town}: {report:?}");
+        assert!(
+            matches!(
+                &*report.errors[0].kind,
+                KitPackErrorKind::Patch(PatchErrorKind::DuplicateKeyAcrossFiles(other))
+                    if other == "inn.json"
+            ),
+            "{town}: {report:?}"
+        );
+        assert_eq!(report.errors[0].pointer(), pointer, "{town}");
+        let rendered = report.render(&sources);
+        assert!(
+            rendered.contains("--> edit/patches/data/dialogue/town.json:1:"),
+            "{town}: {rendered}"
+        );
+    }
+}

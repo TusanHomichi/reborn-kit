@@ -1,0 +1,6 @@
+# The toolchain reborn-kit builds, tests, and lints with, locally and in CI
+# (the flake reads it). Renovate keeps it on the latest stable.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

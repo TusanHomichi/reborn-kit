@@ -1,0 +1,24 @@
+# Nix build results.
+result
+result-*
+.direnv/
+
+# Machine-local agent notes.
+CLAUDE.local.md
+
+# Cargo build output.
+/target
+
+# Dev-only oracle checkouts and benchmark scratch outputs (never commit).
+/oracle/upstream-checkout/
+/benches/out/
+
+# Local settings or temporary test captures.
+settings.json
+
+# Editor files.
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store

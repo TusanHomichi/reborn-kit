@@ -1,0 +1,27 @@
+# What the shipped workspace may depend on (`cargo deny check licenses
+# sources`). Permissive licences only: no GPL, LGPL or AGPL can reach a kit
+# crate, a crate with no licence fails, and no git source is allowed. Future
+# GPL emulator backends live in their own excluded workspace under
+# `oracle/`, never in this graph.
+
+[graph]
+all-features = true
+
+[licenses]
+# Every licence the current graph uses, and nothing copyleft.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+
+[licenses.private]
+# Workspace crates are `publish = false`; they are checked like any other.
+ignore = false
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

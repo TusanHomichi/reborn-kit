@@ -1,0 +1,108 @@
+//! One versioned `settings.json` for every game on the kit, with typed
+//! migration from each game's legacy layouts and fail-closed persistence.
+//!
+//! ```json
+//! { "format_version": 3,
+//!   "mods": { "root": null, "entries": [ { "id": "a", "enabled": true } ] },
+//!   "game": { "volume": 80 } }
+//! ```
+//!
+//! - [`load`] decides, without writing, whether the file is used, migrated,
+//!   moved aside as damaged, or left untouched with saving locked (the
+//!   decision table is on [`load`]).
+//! - [`Store`] / [`SettingsStore`] hold the session's settings; only a
+//!   [`Writable`] store can save, checked at compile time.
+//! - [`Chain`] builds a game's migrations one typed step at a time.
+
+mod file;
+mod load;
+pub mod migrate;
+mod store;
+
+pub use file::{SaveError, SettingsFile};
+pub use load::{Damage, Loaded, LockReason, Notice, Persistence, load};
+pub use migrate::{Chain, KnownPack, MigrationContext, MigrationError, RunError};
+pub use store::{Locked, SaveOutcome, SettingsStore, Store, Writable, emit_load_notice};
+
+use kit_pack::manifest::PackId;
+use kit_pack::resolver::ModEntry;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+/// Settings file name.
+pub const SETTINGS_FILE: &str = "settings.json";
+
+/// Version key of the unified layout.
+pub const VERSION_KEY: &str = "format_version";
+
+/// The mod list every game shares.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModSettings {
+    /// Root override; `None` uses the game's default root.
+    #[serde(default)]
+    pub root: Option<PackId>,
+    /// The player's entries, in load order.
+    #[serde(default)]
+    pub entries: Vec<ModEntry>,
+}
+
+/// A game's own settings block and its migration history.
+pub trait GameSettings: Serialize + DeserializeOwned + Default + Clone + 'static {
+    /// Key holding the version in legacy files that did not use
+    /// [`VERSION_KEY`] (checked only when that key is absent).
+    const LEGACY_VERSION_KEY: Option<&'static str> = None;
+    /// Version assumed when a file names none (`None`: such a file is
+    /// damaged).
+    const MISSING_VERSION: Option<u32> = None;
+
+    /// Every supported layout, oldest first, ending at the unified one.
+    fn migrations() -> Chain<Settings<Self>>;
+}
+
+/// The unified file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings<G> {
+    format_version: u32,
+    /// The mod list.
+    #[serde(default)]
+    pub mods: ModSettings,
+    /// The game's block.
+    #[serde(default)]
+    pub game: G,
+}
+
+impl<G: GameSettings> Settings<G> {
+    /// Settings at the current version.
+    #[must_use]
+    pub fn new(mods: ModSettings, game: G) -> Self {
+        Self {
+            format_version: G::migrations().current(),
+            mods,
+            game,
+        }
+    }
+
+    /// Version this value was decoded at (current unless read from a newer
+    /// file).
+    #[must_use]
+    pub const fn format_version(&self) -> u32 {
+        self.format_version
+    }
+
+    /// The same settings stamped with the current version.
+    #[must_use]
+    pub(crate) fn at_current(&self) -> Self {
+        Self {
+            format_version: G::migrations().current(),
+            ..self.clone()
+        }
+    }
+}
+
+impl<G: GameSettings> Default for Settings<G> {
+    fn default() -> Self {
+        Self::new(ModSettings::default(), G::default())
+    }
+}

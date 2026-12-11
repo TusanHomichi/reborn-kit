@@ -1,0 +1,21 @@
+[package]
+name = "kit-settings"
+description = "One versioned settings.json for every game: typed migrations, a write-lock typestate and atomic, fail-closed persistence."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kit-diag.workspace = true
+kit-pack.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

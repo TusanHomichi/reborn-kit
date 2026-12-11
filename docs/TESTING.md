@@ -1,0 +1,73 @@
+# Testing
+
+## What the suites prove
+
+- **Engine laws** (`kit-pack/tests/laws.rs`, `fuzz_nopanic.rs`): over
+  generated packs, apply∘diff is the identity, composition is
+  deterministic and independent edits commute or conflict; the byte and
+  value entry points never panic.
+- **Semantics** (`semantics.rs`, `deletes.rs`, `replace.rs`, `defaults.rs`,
+  `encodings.rs`, `conflicts.rs`): engine rules by example, each asserting the
+  typed error and path the rule promises.
+- **Loader** (`loader.rs`, `post_merge.rs`, `content_api.rs`, `reload.rs`):
+  each file parsed once, lazy documents untouched until asked for, errors
+  located in the file an author fixes, and post-merge constraints only over
+  a whole merged state.
+- **Packs** (`manifest_and_spec.rs`, `share_and_saves.rs`): manifests and
+  content specs refuse inconsistencies with located errors; what a pack
+  touched decides its save scope and whether it may be shared.
+- **Resolver** (`resolver_matrix.rs`): the matrix in
+  [DESIGN.md](DESIGN.md#resolver) is generated from the resolver and must
+  match the committed table.
+- **Schemas** (`schema_equiv.rs`): the generated Draft 2020-12 patch
+  schemas and the runtime parser agree on generated valid patches and on
+  single mutations of them. A schema sees one file, so the merged-directory
+  rule that a key belongs to one file is the loader's alone.
+- **Consumers** (`kit-test-consumers`): three differently shaped games use
+  only the public API, so a seam that leaks one game's shape fails to
+  compile or to test for another.
+- **Settings** (`kit-settings/tests/settings.rs`): fail-closed loading,
+  atomic saves, backups that never overwrite, and the migration chain.
+
+## Mutation testing [local]
+
+The mutated scope is the code with the fewest property tests: the loader,
+the pack seams and the settings store (14 files). The patch engine,
+resolver and `kit-diag` were not mutated; their laws, fuzz and matrix
+suites cover them instead.
+
+```sh
+cargo mutants --test-workspace=true -j 2 \
+  --file 'crates/kit-pack/src/loader/*.rs' --file crates/kit-pack/src/saves.rs \
+  --file crates/kit-pack/src/share.rs --file crates/kit-pack/src/discovery.rs \
+  --file crates/kit-pack/src/manifest.rs --file crates/kit-pack/src/report.rs \
+  --file crates/kit-settings/src/load.rs --file crates/kit-settings/src/store.rs \
+  --file crates/kit-settings/src/file.rs --file crates/kit-settings/src/migrate.rs
+```
+
+cargo-mutants 27.1.0, one local run [local]:
+
+| Pass | Tested | Caught | Unviable | Missed | Timeouts |
+|---|---:|---:|---:|---:|---:|
+| Full run | 404 | 226 | 95 | 80 | 3 |
+| `--iterate` after new tests | 131 | 99 | 13 | 16 | 3 |
+| `--iterate` again | 19 | 5 | 0 | 10 | 4 |
+
+Two of the first run's survivors were real defects, fixed with tests that
+fail without the fix. The share audit never reported a resized grid (whole
+grids are written with `$replace`, and the audit matched another patch
+form). One pack could also edit a key from two files of a merged directory
+and the last file won silently.
+
+A timeout is a mutant that made a test hang (an unbounded backup-name
+search), so the suite does notice it. The ten survivors left:
+
+| Mutant | Why no test kills it |
+|---|---|
+| `Debug` for `OpenPack` and `Content` | Debug output is not a contract. |
+| `compose_lazy` recomposes a composed document | Same base and same parsed patches give the same result; only time differs. |
+| `resolve_target`: absolute link joined to its parent | `Path::join` with an absolute path returns that path. |
+| `resolve_target`, `write_atomic`, `move_to_backup_with`: a non-`NotFound` metadata error taken as `NotFound` | A later step meets the same I/O error, so the save still fails and writes nothing. |
+| `write_atomic`: no directory check | Loading already locks a directory at the path; renaming onto one fails with the same kind. |
+| `write_atomic`: removing the temporary file after success too | The rename already moved it; the ignored removal error is the only effect. |
+| `sync_dir` skipped | Durability against power loss; no test can observe it without fault injection. |
