@@ -160,6 +160,9 @@ pub enum RelationProblem {
     RequiresAndConflicts,
     /// A root pack declared ordering relations (roots always load first).
     RootCannotOrder,
+    /// A root pack declared `requires`: nothing loads before a root, so no
+    /// requirement of one could be met.
+    RootCannotRequire,
 }
 
 /// Validated relations of one pack.
@@ -372,10 +375,17 @@ impl<Ext: GameExt> PackManifest<Ext> {
                 if **id == self.id {
                     return Err(fail(*relation, key, id, RelationProblem::SelfReference));
                 }
-                if self.kind.is_root()
-                    && matches!(relation, RelationKind::LoadAfter | RelationKind::LoadBefore)
-                {
-                    return Err(fail(*relation, key, id, RelationProblem::RootCannotOrder));
+                if self.kind.is_root() {
+                    let problem = match relation {
+                        RelationKind::LoadAfter | RelationKind::LoadBefore => {
+                            Some(RelationProblem::RootCannotOrder)
+                        }
+                        RelationKind::Requires => Some(RelationProblem::RootCannotRequire),
+                        RelationKind::Conflicts => None,
+                    };
+                    if let Some(problem) = problem {
+                        return Err(fail(*relation, key, id, problem));
+                    }
                 }
             }
         }
