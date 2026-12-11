@@ -8,7 +8,7 @@ mod support;
 use kit_diag::SourceMap;
 use kit_pack::constraints::Violation;
 use kit_pack::content::{ContentSpec, Site};
-use kit_pack::discovery::discover_mods;
+use kit_pack::discovery::{DiscoveryEntry, ScanPath, discover, discover_mods};
 use kit_pack::error::{PatchErrorKind, Seg};
 use kit_pack::key::{Key, KeyTy};
 use kit_pack::loader::{Content, LoadOptions, check, load};
@@ -253,6 +253,68 @@ fn a_mods_path_that_is_a_file_is_an_error_not_an_empty_folder() {
     let file = dir.path().join("mods");
     std::fs::write(&file, b"x").expect("write");
     assert!(discover_mods::<TestExt>(&file, &[], &mut sources).is_err());
+}
+
+/// Issue #4 item 9: packs kept outside `mods/` are scanned in one pass,
+/// in the order given, and a place that cannot be read is a row of its
+/// own rather than an error that hides the rest.
+#[test]
+fn every_scanned_place_lands_in_one_list_in_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pack = |at: &std::path::Path, id: &str| {
+        std::fs::create_dir_all(at).expect("mkdir");
+        std::fs::write(at.join("mod.json"), manifest(id, "overlay", json!({}))).expect("write");
+    };
+    let mods = dir.path().join("mods");
+    pack(&mods.join("b-mod"), "b-mod");
+    pack(&mods.join("a-mod"), "a-mod");
+    std::fs::create_dir_all(mods.join("notes")).expect("mkdir");
+    pack(&dir.path().join("far/kept"), "kept");
+    std::fs::create_dir_all(dir.path().join("bare")).expect("mkdir");
+    let file = dir.path().join("not-a-folder");
+    std::fs::write(&file, b"x").expect("write");
+    let places = [
+        ScanPath::Pack(dir.path().join("far/kept")),
+        ScanPath::Folder(mods.clone()),
+        ScanPath::Pack(dir.path().join("gone")),
+        ScanPath::Folder(file.clone()),
+        ScanPath::Folder(dir.path().join("no-such-folder")),
+        ScanPath::Pack(dir.path().join("bare")),
+        ScanPath::Pack(file.clone()),
+    ];
+    let mut sources = SourceMap::new();
+    let rows: Vec<String> = discover::<TestExt>(&places, &[], &mut sources)
+        .into_iter()
+        .map(|entry| {
+            let rel = |label: &str| {
+                label
+                    .strip_prefix(&*dir.path().to_string_lossy())
+                    .map_or_else(|| label.to_owned(), str::to_owned)
+            };
+            match entry {
+                DiscoveryEntry::Pack(p) => format!("pack {}", p.manifest.id),
+                DiscoveryEntry::Invalid { label, id, .. } => {
+                    format!("invalid {} {id:?}", rel(&label))
+                }
+                DiscoveryEntry::Ignored { label, reason } => {
+                    format!("ignored {} {reason:?}", rel(&label))
+                }
+            }
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "pack kept",
+            "pack a-mod",
+            "pack b-mod",
+            "ignored /mods/notes NoDescriptor",
+            "invalid /gone None",
+            "invalid /not-a-folder None",
+            "invalid /bare None",
+            "ignored /not-a-folder UnclaimedFile",
+        ]
+    );
 }
 
 /// A town document whose id-keyed `lines` table sits under a struct field.

@@ -1,9 +1,14 @@
-//! Opening packs and scanning `mods/`.
+//! Opening packs and scanning `mods/` and any other places a game keeps
+//! packs.
 //!
-//! Every candidate under `mods/` ends up in the result: a valid [`OpenPack`], an
+//! Every candidate ends up in the result: a valid [`OpenPack`], an
 //! `Invalid` entry carrying its typed error (bad `mod.json`, legacy
-//! `pack.json`), or an `Ignored` entry with the reason. Nothing is dropped
-//! silently, and duplicate ids are left for the resolver to report.
+//! `pack.json`, an unreadable place), or an `Ignored` entry with the
+//! reason. Nothing is dropped silently, and duplicate ids are left for the
+//! resolver to report. A saved [`ModEntry`](crate::resolver::ModEntry) is
+//! an id, never a path: moving a pack between scanned places keeps its
+//! entry, and the places themselves are the game's to keep (for example in
+//! its settings block).
 
 use crate::manifest::{GameExt, LEGACY_MANIFEST_FILES, MANIFEST_FILE, PackId, PackManifest};
 use crate::report::{KitPackError, KitPackErrorKind};
@@ -12,7 +17,7 @@ use crate::source::{
 };
 use kit_diag::{FileId, JsonNode, SourceMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A pack whose `mod.json` decoded and validated.
@@ -129,6 +134,16 @@ fn listing_error(dir: &Path, e: &std::io::Error) -> KitPackError {
     .into()
 }
 
+/// One place [`discover`] looks for packs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanPath {
+    /// A folder of packs, scanned like `mods/` ([`discover_mods`]).
+    Folder(PathBuf),
+    /// One pack: its folder, or a container file a registered format
+    /// claims.
+    Pack(PathBuf),
+}
+
 /// Scans `mods_dir`: each visible folder is a pack candidate, each visible
 /// file is offered to `containers`. Entries starting with `.` or `_` are
 /// private by convention and skipped. A missing `mods_dir` is empty.
@@ -142,58 +157,113 @@ pub fn discover_mods<Ext: GameExt>(
     containers: &[&dyn ContainerFormat],
     sources: &mut SourceMap,
 ) -> Result<Vec<DiscoveryEntry<Ext>>, KitPackError> {
-    let read = match fs::read_dir(mods_dir) {
+    let mut out = Vec::new();
+    scan_folder(mods_dir, containers, sources, &mut out)?;
+    Ok(out)
+}
+
+/// Scans every place in `paths`, in order, into one list: a folder as
+/// [`discover_mods`] scans `mods/` (a missing one is empty), a pack path as
+/// that one pack. A place that cannot be read is an
+/// [`DiscoveryEntry::Invalid`] row like a broken pack, so one bad place
+/// never hides the others.
+pub fn discover<Ext: GameExt>(
+    paths: &[ScanPath],
+    containers: &[&dyn ContainerFormat],
+    sources: &mut SourceMap,
+) -> Vec<DiscoveryEntry<Ext>> {
+    let mut out = Vec::new();
+    for place in paths {
+        match place {
+            ScanPath::Folder(dir) => {
+                if let Err(error) = scan_folder(dir, containers, sources, &mut out) {
+                    out.push(DiscoveryEntry::Invalid {
+                        label: dir.display().to_string(),
+                        id: None,
+                        error,
+                    });
+                }
+            }
+            ScanPath::Pack(path) => match fs::metadata(path) {
+                Ok(_) => out.push(candidate(path, containers, sources, true)),
+                Err(e) => out.push(DiscoveryEntry::Invalid {
+                    label: path.display().to_string(),
+                    id: None,
+                    error: listing_error(path, &e),
+                }),
+            },
+        }
+    }
+    out
+}
+
+fn scan_folder<Ext: GameExt>(
+    dir: &Path,
+    containers: &[&dyn ContainerFormat],
+    sources: &mut SourceMap,
+    out: &mut Vec<DiscoveryEntry<Ext>>,
+) -> Result<(), KitPackError> {
+    let read = match fs::read_dir(dir) {
         Ok(read) => read,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(listing_error(mods_dir, &e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(listing_error(dir, &e)),
     };
     let mut paths = read
         .map(|entry| entry.map(|e| e.path()))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| listing_error(mods_dir, &e))?;
+        .map_err(|e| listing_error(dir, &e))?;
     paths.sort();
-    let mut out = Vec::new();
     for path in paths {
-        let name = path
-            .file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let name = file_name(&path);
         if name.starts_with('.') || name.starts_with('_') {
             continue;
         }
-        let label = path.display().to_string();
-        if path.is_dir() {
-            let has_descriptor = std::iter::once(MANIFEST_FILE)
-                .chain(LEGACY_MANIFEST_FILES.iter().copied())
-                .any(|f| path.join(f).is_file());
-            if !has_descriptor {
-                out.push(DiscoveryEntry::Ignored {
-                    label,
-                    reason: IgnoredReason::NoDescriptor,
-                });
-                continue;
-            }
-            out.push(entry_for(
-                Arc::new(DirectorySource::new(&path)),
-                label,
-                sources,
-            ));
-        } else if let Some(format) = containers.iter().find(|c| c.claims(&name)) {
-            match format.open(&path) {
-                Ok(source) => out.push(entry_for(Arc::from(source), label, sources)),
-                Err(e) => out.push(DiscoveryEntry::Invalid {
-                    label,
-                    id: None,
-                    error: KitPackErrorKind::Source(e).into(),
-                }),
-            }
-        } else {
-            out.push(DiscoveryEntry::Ignored {
-                label,
-                reason: IgnoredReason::UnclaimedFile,
-            });
-        }
+        out.push(candidate(&path, containers, sources, false));
     }
-    Ok(out)
+    Ok(())
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+/// One folder or file as a pack candidate. A folder without a descriptor
+/// found while scanning is not a candidate; named on its own (`named`), it
+/// is a pack that lacks its `mod.json`.
+fn candidate<Ext: GameExt>(
+    path: &Path,
+    containers: &[&dyn ContainerFormat],
+    sources: &mut SourceMap,
+    named: bool,
+) -> DiscoveryEntry<Ext> {
+    let label = path.display().to_string();
+    if path.is_dir() {
+        let has_descriptor = std::iter::once(MANIFEST_FILE)
+            .chain(LEGACY_MANIFEST_FILES.iter().copied())
+            .any(|f| path.join(f).is_file());
+        if !has_descriptor && !named {
+            return DiscoveryEntry::Ignored {
+                label,
+                reason: IgnoredReason::NoDescriptor,
+            };
+        }
+        return entry_for(Arc::new(DirectorySource::new(path)), label, sources);
+    }
+    match containers.iter().find(|c| c.claims(&file_name(path))) {
+        Some(format) => match format.open(path) {
+            Ok(source) => entry_for(Arc::from(source), label, sources),
+            Err(e) => DiscoveryEntry::Invalid {
+                label,
+                id: None,
+                error: KitPackErrorKind::Source(e).into(),
+            },
+        },
+        None => DiscoveryEntry::Ignored {
+            label,
+            reason: IgnoredReason::UnclaimedFile,
+        },
+    }
 }
 
 fn entry_for<Ext: GameExt>(

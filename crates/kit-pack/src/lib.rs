@@ -55,7 +55,9 @@ pub mod wire;
 
 pub use codec::{CodecCx, CodecError, RoundTrip, ShorthandCodec, round_trip};
 pub use content::{ContentSpec, ContentSpecError, DocEntry, Load, Placement, Site};
-pub use discovery::{DiscoveryEntry, IgnoredReason, OpenPack, discover_mods, open_pack};
+pub use discovery::{
+    DiscoveryEntry, IgnoredReason, OpenPack, ScanPath, discover, discover_mods, open_pack,
+};
 pub use loader::{Content, FileRole, LoadOptions, PackFile, PackFiles, check, load};
 pub use manifest::{GameExt, PackId, PackIdError, PackKind, PackManifest, Relations};
 pub use report::{KitPackError, KitPackErrorKind, Report};
