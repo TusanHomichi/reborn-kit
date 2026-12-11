@@ -586,6 +586,7 @@ fn exporting_dialogue_and_palette_edits_via_diff_doc_emits_shareable_shorthands(
             &base_dlg,
             &edited_dlg,
             &BTreeSet::new(),
+            1,
             &BTreeMap::new(),
         )
         .unwrap()
@@ -624,6 +625,7 @@ fn exporting_dialogue_and_palette_edits_via_diff_doc_emits_shareable_shorthands(
             &base_map,
             &edited_map,
             &BTreeSet::new(),
+            1,
             &assets,
         )
         .unwrap()

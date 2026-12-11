@@ -594,10 +594,10 @@ fn expand_record(
     Ok(())
 }
 
-struct EncodeCx<'a> {
-    doc: &'a str,
-    layer: usize,
-    assets: &'a BTreeMap<RelPath, usize>,
+pub(crate) struct EncodeCx<'a> {
+    pub(crate) doc: &'a str,
+    pub(crate) layer: usize,
+    pub(crate) assets: &'a BTreeMap<RelPath, usize>,
 }
 
 /// Rewrites `wire` (the plain wire patch produced by [`crate::compose::diff_doc`])
@@ -605,25 +605,22 @@ struct EncodeCx<'a> {
 /// [`ShorthandCodec::encode`](crate::codec::ShorthandCodec::encode) accepts
 /// them and round-trips cleanly.
 pub(crate) fn encode_wire(
-    doc: &str,
+    cx: &EncodeCx<'_>,
     root: &Ty,
     bindings: &[&Binding],
     base: &Node,
     edited: &Node,
-    assets: &BTreeMap<RelPath, usize>,
     wire: &mut crate::compose::DocWire,
 ) {
-    let layer = assets.values().copied().max().unwrap_or(0).max(1);
-    let cx = EncodeCx { doc, layer, assets };
     let sites = Sites::new(bindings.iter().copied());
     let here = sites.root();
     match wire {
         crate::compose::DocWire::File(value) => {
-            walk_encode(&cx, &here, root, base, edited, None, value);
+            walk_encode(cx, &here, root, base, edited, None, value);
         }
         crate::compose::DocWire::Dir(files) => {
             for value in files.values_mut() {
-                walk_encode(&cx, &here, root, base, edited, None, value);
+                walk_encode(cx, &here, root, base, edited, None, value);
             }
         }
     }

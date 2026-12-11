@@ -244,7 +244,7 @@ fn load_patch_round_trip(
     let base_pack = open(root, &mut sources);
     let mut ov = MemorySource::new("export").with(
         "mod.json",
-        manifest("base", "overlay", json!({"capabilities": caps})),
+        manifest("export", "overlay", json!({"capabilities": caps})),
     );
     for (p, v) in patch_files {
         ov = ov.with(p, v.to_string());
@@ -264,12 +264,14 @@ fn load_patch_round_trip(
         .doc(doc_name, &mut sources)
         .expect("document composes")
         .clone();
-    let doc_spec = &spec.pack().docs[spec
-        .owner(&RelPath::parse(doc_name).unwrap_or_else(|_| {
-            // doc_name may already be spec doc name
-            RelPath::parse("data/quests.json").unwrap()
-        }))
-        .map_or(doc_name, |o| o.spec)];
+    let spec_key = if spec.pack().docs.contains_key(doc_name) {
+        doc_name
+    } else {
+        spec.owner(&RelPath::parse(doc_name).expect("valid doc path"))
+            .expect("owned doc path")
+            .spec
+    };
+    let doc_spec = &spec.pack().docs[spec_key];
     kit_pack::compose::encode_doc(doc_spec, &node).into_file_or_first()
 }
 
@@ -303,7 +305,7 @@ fn assert_patch_round_trips(
     let base = decode_doc(doc_spec, &DocWire::File(base_json.clone())).expect("base");
     let edited = decode_doc(doc_spec, &DocWire::File(edited_json.clone())).expect("edited");
     let wire = spec
-        .diff_doc(spec_or_member, &base, &edited, &BTreeSet::new(), assets)
+        .diff_doc(spec_or_member, &base, &edited, &BTreeSet::new(), 1, assets)
         .expect("diff succeeds")
         .expect("non-empty diff");
 
@@ -313,7 +315,7 @@ fn assert_patch_round_trips(
         &mut sources,
     );
     let mut ov =
-        MemorySource::new("export").with("mod.json", manifest("base", "overlay", json!({})));
+        MemorySource::new("export").with("mod.json", manifest("export", "overlay", json!({})));
     match &wire {
         DocWire::File(v) => {
             let patch_path = format!("patches/{root_doc_path}");
@@ -435,6 +437,7 @@ fn diff_doc_round_trips_across_sites_mixed_edits_and_merged_dirs() {
             &base_scenes,
             &edited_scenes,
             &BTreeSet::new(),
+            1,
             &BTreeMap::new(),
         )
         .expect("dir diff")
@@ -456,8 +459,8 @@ fn diff_doc_round_trips_across_sites_mixed_edits_and_merged_dirs() {
         ),
         &mut sources,
     );
-    let mut ov =
-        MemorySource::new("scene-mod").with("mod.json", manifest("base", "overlay", json!({})));
+    let mut ov = MemorySource::new("scene-mod")
+        .with("mod.json", manifest("scene-mod", "overlay", json!({})));
     for (file, body) in dir_files {
         ov = ov.with(&format!("patches/data/scenes/{file}"), body.to_string());
     }
@@ -606,15 +609,15 @@ fn diff_doc_handles_site_rows_root_family_assets_and_nullable_containers() {
     );
     assert_eq!(wire, DocWire::File(json!({"a": {"say": "A|B"}})));
 
-    // 2. Site::Root family member with `CodecCx::doc`, `CodecCx::layer` from `assets`, and `KeepFromRoot` extras
+    // 2. Site::Root family member with `CodecCx::doc`, `CodecCx::layer` from `layer`, and `KeepFromRoot` extras
     let assets = BTreeMap::from([(RelPath::parse("maps/painted.png").unwrap(), 1usize)]);
     let wire = assert_patch_round_trips(
         &spec,
         empty_root(),
         "maps/town.json",
         "maps/town.json",
-        json!({"title": "Town", "rom_offset": 4096}),
-        json!({"title": "New Town", "art": "maps/painted.png", "rom_offset": 4096}),
+        json!({"title": "Town", "_build_tag": 4096}),
+        json!({"title": "New Town", "art": "maps/painted.png", "_build_tag": 4096}),
         &assets,
     );
     assert_eq!(
@@ -626,12 +629,12 @@ fn diff_doc_handles_site_rows_root_family_assets_and_nullable_containers() {
     let map_spec = &spec.pack().docs["maps"];
     let b_node = decode_doc(
         map_spec,
-        &DocWire::File(json!({"title": "Town", "rom_offset": 4096})),
+        &DocWire::File(json!({"title": "Town", "_build_tag": 4096})),
     )
     .unwrap();
     let e_node = decode_doc(
         map_spec,
-        &DocWire::File(json!({"title": "Town", "rom_offset": 8192})),
+        &DocWire::File(json!({"title": "Town", "_build_tag": 8192})),
     )
     .unwrap();
     let err = spec
@@ -640,12 +643,13 @@ fn diff_doc_handles_site_rows_root_family_assets_and_nullable_containers() {
             &b_node,
             &e_node,
             &BTreeSet::new(),
+            1,
             &assets,
         )
         .expect_err("changed extra refused");
     assert!(matches!(
         &*err.kind,
-        KitPackErrorKind::Patch(PatchErrorKind::UnknownField(f)) if f == "rom_offset"
+        KitPackErrorKind::Patch(PatchErrorKind::UnknownField(f)) if f == "_build_tag"
     ));
 
     // 4. Nullable nested containers when present -> shorthand, and when replaced whole ($replace) -> no shorthand inside $replace!
@@ -690,7 +694,7 @@ fn diff_doc_handles_site_rows_root_family_assets_and_nullable_containers() {
     assert!(val["stable_rows"].get("$replace").is_some());
     assert!(val["stable_rows"]["$replace"][0].get("say").is_none());
 
-    // 5. Equal base == edited returns Ok(None); unknown doc and merged-dir single member path return UnknownDoc.
+    // 5. Equal base == edited returns Ok(None); unknown doc, bare family spec name, and merged-dir single member path return UnknownDoc.
     assert_eq!(
         spec.diff_doc(
             "nullable",
@@ -701,6 +705,7 @@ fn diff_doc_handles_site_rows_root_family_assets_and_nullable_containers() {
             .unwrap(),
             &decode_doc(&spec.pack().docs["nullable"], &DocWire::File(base_null)).unwrap(),
             &BTreeSet::new(),
+            1,
             &BTreeMap::new(),
         )
         .unwrap(),
@@ -708,11 +713,21 @@ fn diff_doc_handles_site_rows_root_family_assets_and_nullable_containers() {
     );
     let q_spec = quests::content_spec();
     let dummy = Node::Struct(BTreeMap::new());
-    for bad_doc in ["unknown", "data/scenes/one.json"] {
+    for bad_doc in ["unknown", "data/scenes/one.json", "rooms"] {
         let err = q_spec
-            .diff_doc(bad_doc, &dummy, &dummy, &BTreeSet::new(), &BTreeMap::new())
+            .diff_doc(
+                bad_doc,
+                &dummy,
+                &dummy,
+                &BTreeSet::new(),
+                1,
+                &BTreeMap::new(),
+            )
             .unwrap_err();
-        assert!(matches!(&*err.kind, KitPackErrorKind::UnknownDoc { .. }));
+        assert!(
+            matches!(&*err.kind, KitPackErrorKind::UnknownDoc { doc } if doc == bad_doc),
+            "bad_doc={bad_doc}: {err:?}"
+        );
     }
 }
 
@@ -787,6 +802,7 @@ fn diff_doc_handles_multi_codec_overlap_and_buggy_codec_fallback() {
             &base,
             &edited,
             &BTreeSet::new(),
+            1,
             &BTreeMap::new(),
         )
         .unwrap()
@@ -851,6 +867,7 @@ fn diff_doc_handles_multi_codec_overlap_and_buggy_codec_fallback() {
                 &base,
                 &edited,
                 &BTreeSet::new(),
+                1,
                 &BTreeMap::new(),
             )
             .unwrap()
@@ -954,7 +971,7 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
     .unwrap();
     // Both family spec name and member path work, drop default read-only/gated fields, and round-trip through loader::load!
     let wired = spec
-        .added_doc("maps/0FE_NewTown.json", &valid_new, &BTreeSet::new())
+        .added_doc("maps/new_town.json", &valid_new, &BTreeSet::new())
         .expect("added_doc");
     assert_eq!(
         wired,
@@ -976,10 +993,10 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
             .with("closed/one.json", json!({"name": "One"}).to_string())
             .with("data/single.json", json!({"name": "Single"}).to_string())
             .with("req/one.json", json!({"stamp": "vanilla"}).to_string()),
-        &[("patches/maps/0FE_NewTown.json", wired)],
+        &[("patches/maps/new_town.json", wired)],
         &[],
         &[],
-        "maps/0FE_NewTown.json",
+        "maps/new_town.json",
     );
     assert_eq!(
         loaded,
@@ -1016,8 +1033,8 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
     // Refuses: non-default read-only, KeepFromRoot extras at root and inside Ty::List<Struct>, out-of-range writable value.
     for bad_json in [
         json!({"name": "BadVer", "format_version": 4, "secret_flag": false, "items": []}),
-        json!({"name": "Extra", "format_version": 5, "secret_flag": false, "id_hex": "0x0FE", "items": []}),
-        json!({"name": "ListUndec", "format_version": 5, "secret_flag": false, "items": [{"name": "X", "record_offset": 12}]}),
+        json!({"name": "Extra", "format_version": 5, "secret_flag": false, "_crc": "abcd", "items": []}),
+        json!({"name": "ListUndec", "format_version": 5, "secret_flag": false, "items": [{"name": "X", "_entry_crc": 12}]}),
     ] {
         let bad_node = decode_doc(maps_spec, &DocWire::File(bad_json.clone())).unwrap();
         let err = spec
@@ -1184,4 +1201,205 @@ fn shareability_allows_shorthands_and_refuses_plain_lists_and_complete_shorthand
         "{err:?}"
     );
     assert_eq!(err.pointer(), "/trees/1/entries/greet/$replace/say");
+}
+
+struct DocTagCodec;
+
+impl ShorthandCodec for DocTagCodec {
+    fn name(&self) -> &'static str {
+        "tag"
+    }
+    fn keys(&self) -> &'static [&'static str] {
+        &["tag"]
+    }
+    fn writes(&self) -> &'static [&'static str] {
+        &["art"]
+    }
+    fn expand(
+        &self,
+        cx: &CodecCx<'_>,
+        base: &Value,
+        shorthand: &Map<String, Value>,
+    ) -> Result<Value, CodecError> {
+        let tag = shorthand
+            .get("tag")
+            .and_then(Value::as_str)
+            .ok_or("bad tag")?;
+        let mut out = base.clone();
+        out["art"] = json!(format!("{}#{tag}", cx.doc));
+        Ok(out)
+    }
+    fn encode(
+        &self,
+        cx: &CodecCx<'_>,
+        _base: &Value,
+        edited: &Value,
+    ) -> Option<Map<String, Value>> {
+        let prefix = format!("{}#", cx.doc);
+        let tag = edited.get("art")?.as_str()?.strip_prefix(&prefix)?;
+        Some(Map::from_iter([("tag".to_owned(), json!(tag))]))
+    }
+}
+
+#[test]
+fn diff_doc_uses_explicit_layer_and_family_member_path_as_codec_cx() {
+    // B1 regression: Mod A (layer 1) supplies `assets/maps/painted.png`, and `export` (layer 2)
+    // supplies NO assets. Calling `diff_doc` with explicit `layer = 2` must NOT guess layer 1
+    // from `assets`, so `RouteRootCodec` declines (or emits plain) and `load` succeeds == edited.
+    let map_doc = StructTy::of(vec![
+        ("title", FieldDef::req(str_ty(16))),
+        ("art", FieldDef::opt(str_ty(48))),
+    ]);
+    let pack = PackSpec {
+        docs: BTreeMap::from([(
+            "maps".into(),
+            DocSpec {
+                root: Ty::Struct(map_doc),
+                floats: FloatPolicy::Disallow,
+                layout: Layout::File,
+                extras: Extras::Refuse,
+            },
+        )]),
+        budgets: Vec::new(),
+    };
+    let map_spec = pack.docs["maps"].clone();
+    let base_val = json!({"title": "Town"});
+    let edited_val = json!({"title": "Town", "art": "maps/painted.png"});
+    let base = decode_doc(&map_spec, &DocWire::File(base_val.clone())).unwrap();
+    let edited = decode_doc(&map_spec, &DocWire::File(edited_val)).unwrap();
+
+    let route_spec = ContentSpec::builder(pack.clone())
+        .each_file("maps", "maps", "json")
+        .codec(Site::Root("maps".into()), RouteRootCodec)
+        .build()
+        .unwrap();
+    let assets_from_mod_a = BTreeMap::from([(RelPath::parse("maps/painted.png").unwrap(), 1usize)]);
+    let DocWire::File(patch_l2) = route_spec
+        .diff_doc(
+            "maps/town.json",
+            &base,
+            &edited,
+            &BTreeSet::new(),
+            2,
+            &assets_from_mod_a,
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("file");
+    };
+    assert_eq!(patch_l2, json!({"art": "maps/painted.png"}));
+
+    let mut sources = SourceMap::new();
+    let root = open(
+        MemorySource::new("root")
+            .with("mod.json", manifest("base", "base", json!({})))
+            .with("maps/town.json", base_val.to_string()),
+        &mut sources,
+    );
+    let mod_a = open(
+        MemorySource::new("mod-a")
+            .with("mod.json", manifest("mod-a", "overlay", json!({})))
+            .with("assets/maps/painted.png", b"painted"),
+        &mut sources,
+    );
+    let export_l2 = open(
+        overlay(
+            "export-l2",
+            json!({"load_after": ["mod-a"]}),
+            &[("patches/maps/town.json", &patch_l2.to_string())],
+        ),
+        &mut sources,
+    );
+    let mut content = load(
+        &route_spec,
+        &[&root, &mod_a, &export_l2],
+        &LoadOptions::default(),
+        &mut sources,
+    )
+    .expect("3-pack load succeeds at layer 2");
+    assert_eq!(
+        content.doc("maps/town.json", &mut sources).unwrap(),
+        &edited
+    );
+
+    // When `export` IS layer 1 supplying the asset, `layer = 1` encodes via RouteRootCodec.
+    let DocWire::File(patch_l1) = route_spec
+        .diff_doc(
+            "maps/town.json",
+            &base,
+            &edited,
+            &BTreeSet::new(),
+            1,
+            &assets_from_mod_a,
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("file");
+    };
+    assert_eq!(patch_l1, json!({"route": "painted"}));
+
+    // B2 regression: bare family spec name is refused (`UnknownDoc`), and member path passes
+    // exact `CodecCx::doc` matching `loader::load` when encoding `cx.doc`-dependent values.
+    let tag_spec = ContentSpec::builder(pack)
+        .each_file("maps", "maps", "json")
+        .codec(Site::Root("maps".into()), DocTagCodec)
+        .build()
+        .unwrap();
+    let err = tag_spec
+        .diff_doc(
+            "maps",
+            &base,
+            &edited,
+            &BTreeSet::new(),
+            1,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        &*err.kind,
+        KitPackErrorKind::UnknownDoc { doc } if doc == "maps"
+    ));
+
+    let tag_edited = decode_doc(
+        &map_spec,
+        &DocWire::File(json!({"title": "Town", "art": "maps/town.json#x"})),
+    )
+    .unwrap();
+    let DocWire::File(tag_patch) = tag_spec
+        .diff_doc(
+            "maps/town.json",
+            &base,
+            &tag_edited,
+            &BTreeSet::new(),
+            1,
+            &BTreeMap::new(),
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("file");
+    };
+    assert_eq!(tag_patch, json!({"tag": "x"}));
+
+    let tag_export = open(
+        overlay(
+            "tag-export",
+            json!({}),
+            &[("patches/maps/town.json", &tag_patch.to_string())],
+        ),
+        &mut sources,
+    );
+    let mut tag_loaded = load(
+        &tag_spec,
+        &[&root, &tag_export],
+        &LoadOptions::default(),
+        &mut sources,
+    )
+    .expect("tag export loads");
+    assert_eq!(
+        tag_loaded.doc("maps/town.json", &mut sources).unwrap(),
+        &tag_edited
+    );
 }

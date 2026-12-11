@@ -138,10 +138,16 @@ pub enum Derived {
 /// Audits `overlay` against the `root` it was authored for;
 /// `root_content` is `root` loaded alone.
 ///
+/// Bound shorthand keys (and `$add` rows using shorthands) are stripped from
+/// patches without expanding codecs before checking shareability; use
+/// [`crate::loader::load`] or [`crate::loader::check`] to validate
+/// shorthand expansion and semantics.
+///
 /// # Errors
 ///
-/// A file of either pack could not be read or parsed, or a patch does not
-/// parse.
+/// A file of either pack could not be read or parsed, or a patch (after
+/// stripping valid record and `$add` shorthands) does not parse or places
+/// a shorthand inside a complete value (`$replace`, enclosing `$add`).
 pub fn audit_shareability<Ext: GameExt>(
     spec: &ContentSpec,
     overlay: &OpenPack<Ext>,
