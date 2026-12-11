@@ -17,7 +17,7 @@ use kit_settings::{KnownPack, MigrationContext, ModSettings, Notice, Settings};
 use kit_test_consumers::native::settings::NativeSettings;
 use kit_test_consumers::native::{Mounted, NativeExt, Npc, content_spec, mount};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn root() -> MemorySource {
@@ -66,7 +66,7 @@ fn mount_in(mods: &Path, entries: &[ModEntry]) -> (Mounted, SourceMap) {
         root: None,
         entries: entries.to_vec(),
     };
-    let mounted = mount(&content_spec(), &root, &places, &[], &mods, &mut sources);
+    let mounted = mount(&content_spec(), &[&root], &places, &[], &mods, &mut sources);
     (mounted, sources)
 }
 
@@ -306,17 +306,15 @@ fn a_migrated_list_naming_missing_packs_mounts_and_reports_each() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mods = dir.path().join("mods");
     mod_dir(&mods, "good", &[]);
-    let far = dir.path().join("elsewhere");
-    mod_dir(&far, "far", &[]);
+    mod_dir(&dir.path().join("elsewhere"), "far", &[]);
     let lost = dir.path().join("lost/pack");
-    let (far_text, lost_text) = (far.join("far"), lost.clone());
     let settings = migrate(
         dir.path(),
         &[
             "base-sim",
             "gone-mod",
-            far_text.to_str().expect("utf-8"),
-            lost_text.to_str().expect("utf-8"),
+            "elsewhere/far",
+            lost.to_str().expect("utf-8"),
             "good",
         ],
         &[
@@ -324,13 +322,16 @@ fn a_migrated_list_naming_missing_packs_mounts_and_reports_each() {
             ("good", PackKind::Overlay, "mods/good"),
         ],
     );
-    assert_eq!(settings.game.extra_packs, [far.join("far"), lost.clone()]);
+    assert_eq!(
+        settings.game.extra_packs,
+        [PathBuf::from("elsewhere/far"), lost.clone()]
+    );
     let mut sources = SourceMap::new();
     let root = open::<NativeExt>(root(), &mut sources);
-    let places = settings.game.scan_paths(&mods);
+    let places = settings.game.scan_paths(dir.path());
     let mounted = mount(
         &content_spec(),
-        &root,
+        &[&root],
         &places,
         &[],
         &settings.mods,
@@ -367,10 +368,10 @@ fn a_migrated_root_that_is_gone_is_the_resolver_s_to_report() {
     );
     let mut sources = SourceMap::new();
     let root = open::<NativeExt>(root(), &mut sources);
-    let places = settings.game.scan_paths(&mods);
+    let places = settings.game.scan_paths(dir.path());
     let mounted = mount(
         &content_spec(),
-        &root,
+        &[&root],
         &places,
         &[],
         &settings.mods,
@@ -383,6 +384,45 @@ fn a_migrated_root_that_is_gone_is_the_resolver_s_to_report() {
         mounted.plan.errors
     );
     assert!(mounted.content.is_none());
+}
+
+#[test]
+fn a_root_override_naming_another_shipped_root_loads_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    mod_dir(&dir.path().join("mods"), "good", &[]);
+    let settings = migrate(
+        dir.path(),
+        &["sandbox-sim", "good"],
+        &[
+            ("base-sim", PackKind::Base, "root"),
+            ("sandbox-sim", PackKind::Sandbox, "sandbox"),
+            ("good", PackKind::Overlay, "mods/good"),
+        ],
+    );
+    assert_eq!(
+        settings.mods.root.as_ref().map(PackId::as_str),
+        Some("sandbox-sim")
+    );
+    let mut sources = SourceMap::new();
+    let base = open::<NativeExt>(root(), &mut sources);
+    let sandbox = open::<NativeExt>(
+        root().with("mod.json", manifest("sandbox-sim", "sandbox", &json!({}))),
+        &mut sources,
+    );
+    let places = settings.game.scan_paths(dir.path());
+    let mounted = mount(
+        &content_spec(),
+        &[&base, &sandbox],
+        &places,
+        &[],
+        &settings.mods,
+        &mut sources,
+    );
+    let plan = &mounted.plan;
+    assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.errors);
+    let order: Vec<&str> = plan.load_order.iter().map(PackId::as_str).collect();
+    assert_eq!(order, ["sandbox-sim", "good"]);
+    assert!(mounted.content.is_some(), "{:?}", mounted.report);
 }
 
 /// Defect 3: errors were located by searching the text for the key, so a

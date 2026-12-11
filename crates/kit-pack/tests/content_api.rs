@@ -276,6 +276,9 @@ fn every_scanned_place_lands_in_one_list_in_order() {
     let places = [
         ScanPath::Pack(dir.path().join("far/kept")),
         ScanPath::Folder(mods.clone()),
+        ScanPath::Pack(mods.join("a-mod")),
+        ScanPath::Pack(dir.path().join("far/../far/kept")),
+        ScanPath::Folder(dir.path().join("far")),
         ScanPath::Pack(dir.path().join("gone")),
         ScanPath::Folder(file.clone()),
         ScanPath::Folder(dir.path().join("no-such-folder")),

@@ -41,18 +41,23 @@ pub struct NativeSettings {
     pub graphics: Graphics,
     /// Sound.
     pub audio: Audio,
-    /// Packs kept outside `mods/`, by path (absent in files written before
-    /// it existed, which read as none).
+    /// Packs kept outside `mods/`, by path, relative ones from the game's
+    /// folder (absent in files written before it existed, which read as
+    /// none).
     pub extra_packs: Vec<PathBuf>,
 }
 
 impl NativeSettings {
-    /// Every place the game looks for packs: `mods_dir`, then each extra
-    /// pack.
+    /// Every place the game in `game_dir` looks for packs: its `mods/`,
+    /// then each extra pack.
     #[must_use]
-    pub fn scan_paths(&self, mods_dir: &Path) -> Vec<ScanPath> {
-        std::iter::once(ScanPath::Folder(mods_dir.to_path_buf()))
-            .chain(self.extra_packs.iter().cloned().map(ScanPath::Pack))
+    pub fn scan_paths(&self, game_dir: &Path) -> Vec<ScanPath> {
+        std::iter::once(ScanPath::Folder(game_dir.join("mods")))
+            .chain(
+                self.extra_packs
+                    .iter()
+                    .map(|p| ScanPath::Pack(game_dir.join(p))),
+            )
             .collect()
     }
 }
@@ -115,8 +120,11 @@ pub fn load_list(order: &[String], cx: &MigrationContext) -> Result<LoadList, Mi
         }
         let Some(pack) = cx.find(raw) else {
             let repeated = match PackId::new(raw) {
-                Ok(id) if i == 0 => root.replace(id).is_some(),
-                Ok(id) if entries.iter().any(|e| e.id == id) => true,
+                Ok(id) if root.as_ref() == Some(&id) || entries.iter().any(|e| e.id == id) => true,
+                Ok(id) if i == 0 => {
+                    root = Some(id);
+                    false
+                }
                 Ok(id) => {
                     entries.push(ModEntry { id, enabled: true });
                     false

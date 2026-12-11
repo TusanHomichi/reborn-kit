@@ -328,6 +328,7 @@ fn native_blank_repeated_or_misplaced_pack_order_is_set_aside() {
         NATIVE_V1.replace("\"night-market\"]", "\"old/path\", \"old/path\"]"),
         NATIVE_V1.replace("\"night-market\"]", "\"sandbox\"]"),
         NATIVE_V1.replace("\"core-sim\", ", ""),
+        NATIVE_V1.replace("\"core-sim\", ", "\"lost-root\", \"lost-root\", "),
     ] {
         let (_dir, path) = write(&bad);
         let loaded = load::<NativeSettings>(&path, &native_context());

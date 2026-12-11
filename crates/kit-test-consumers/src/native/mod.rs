@@ -151,14 +151,14 @@ pub struct Mounted {
 
 /// Discovers every place in `places` (`mods/` and the settings' extra
 /// packs, [`settings::NativeSettings::scan_paths`]), resolves the player's
-/// `mods` (their root override, else `root`, and their entries), and loads
-/// the plan. The game's mount and the
-/// offline checker are this one function, so they cannot disagree. Every
-/// failure, a place that cannot be read included, is a row of the plan or
-/// an error of the report.
+/// `mods` against every root the game ships (`roots`, the default first:
+/// the player's root override picks another), and loads the plan. The
+/// game's mount and the offline checker are this one function, so they
+/// cannot disagree. Every failure, a place that cannot be read included,
+/// is a row of the plan or an error of the report.
 pub fn mount(
     spec: &ContentSpec,
-    root: &OpenPack<NativeExt>,
+    roots: &[&OpenPack<NativeExt>],
     places: &[ScanPath],
     containers: &[&dyn ContainerFormat],
     mods: &ModSettings,
@@ -181,11 +181,11 @@ pub fn mount(
             DiscoveryEntry::Ignored { label, reason } => ignored.push((label, reason)),
         }
     }
-    let root_info = ModInfo::of(root);
+    let root_infos: Vec<ModInfo> = roots.iter().map(|r| ModInfo::of(r)).collect();
     let plan = resolve(
         &ResolveInput {
-            roots: std::slice::from_ref(&root_info),
-            default_root: Some(mods.root.as_ref().unwrap_or(&root_info.id)),
+            roots: &root_infos,
+            default_root: mods.root.as_ref().or(root_infos.first().map(|r| &r.id)),
             candidates: &candidates,
             entries: &mods.entries,
         },
@@ -197,7 +197,9 @@ pub fn mount(
             .load_order
             .iter()
             .map(|id| {
-                std::iter::once(root)
+                roots
+                    .iter()
+                    .copied()
                     .chain(&packs)
                     .find(|p| p.manifest.id == *id)
                     .expect("the plan names discovered packs only")

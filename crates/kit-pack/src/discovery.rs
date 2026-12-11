@@ -16,6 +16,7 @@ use crate::source::{
     ContainerFormat, DirectorySource, PackSource, SourceError, SourceErrorKind, read_json,
 };
 use kit_diag::{FileId, JsonNode, SourceMap};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -157,70 +158,77 @@ pub fn discover_mods<Ext: GameExt>(
     containers: &[&dyn ContainerFormat],
     sources: &mut SourceMap,
 ) -> Result<Vec<DiscoveryEntry<Ext>>, KitPackError> {
-    let mut out = Vec::new();
-    scan_folder(mods_dir, containers, sources, &mut out)?;
-    Ok(out)
+    Ok(listing(mods_dir)?
+        .iter()
+        .map(|path| candidate(path, containers, sources, false))
+        .collect())
 }
 
 /// Scans every place in `paths`, in order, into one list: a folder as
 /// [`discover_mods`] scans `mods/` (a missing one is empty), a pack path as
 /// that one pack. A place that cannot be read is an
 /// [`DiscoveryEntry::Invalid`] row like a broken pack, so one bad place
-/// never hides the others.
+/// never hides the others. A pack reached from two places (a pack path
+/// inside a scanned folder) is one candidate, at its first place.
 pub fn discover<Ext: GameExt>(
     paths: &[ScanPath],
     containers: &[&dyn ContainerFormat],
     sources: &mut SourceMap,
 ) -> Vec<DiscoveryEntry<Ext>> {
     let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
     for place in paths {
-        match place {
-            ScanPath::Folder(dir) => {
-                if let Err(error) = scan_folder(dir, containers, sources, &mut out) {
-                    out.push(DiscoveryEntry::Invalid {
-                        label: dir.display().to_string(),
-                        id: None,
-                        error,
-                    });
-                }
-            }
-            ScanPath::Pack(path) => match fs::metadata(path) {
-                Ok(_) => out.push(candidate(path, containers, sources, true)),
-                Err(e) => out.push(DiscoveryEntry::Invalid {
-                    label: path.display().to_string(),
+        let (found, named) = match place {
+            ScanPath::Folder(dir) => (listing(dir), false),
+            ScanPath::Pack(path) => (
+                fs::metadata(path)
+                    .map(|_| vec![path.clone()])
+                    .map_err(|e| listing_error(path, &e)),
+                true,
+            ),
+        };
+        let found = match found {
+            Ok(found) => found,
+            Err(error) => {
+                let (ScanPath::Folder(at) | ScanPath::Pack(at)) = place;
+                out.push(DiscoveryEntry::Invalid {
+                    label: at.display().to_string(),
                     id: None,
-                    error: listing_error(path, &e),
-                }),
-            },
+                    error,
+                });
+                continue;
+            }
+        };
+        for path in found {
+            // Listed a moment ago, so it resolves; the literal path is
+            // the identity of one that vanished since.
+            let same = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.insert(same) {
+                out.push(candidate(&path, containers, sources, named));
+            }
         }
     }
     out
 }
 
-fn scan_folder<Ext: GameExt>(
-    dir: &Path,
-    containers: &[&dyn ContainerFormat],
-    sources: &mut SourceMap,
-    out: &mut Vec<DiscoveryEntry<Ext>>,
-) -> Result<(), KitPackError> {
+/// The visible entries of `dir`, sorted (entries starting with `.` or
+/// `_` are private by convention); a missing `dir` has none.
+fn listing(dir: &Path) -> Result<Vec<PathBuf>, KitPackError> {
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(listing_error(dir, &e)),
     };
     let mut paths = read
         .map(|entry| entry.map(|e| e.path()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| listing_error(dir, &e))?;
+    paths.retain(|path| {
+        let name = file_name(path);
+        !name.starts_with('.') && !name.starts_with('_')
+    });
     paths.sort();
-    for path in paths {
-        let name = file_name(&path);
-        if name.starts_with('.') || name.starts_with('_') {
-            continue;
-        }
-        out.push(candidate(&path, containers, sources, false));
-    }
-    Ok(())
+    Ok(paths)
 }
 
 fn file_name(path: &Path) -> String {
