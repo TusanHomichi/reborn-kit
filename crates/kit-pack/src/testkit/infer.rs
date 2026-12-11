@@ -91,6 +91,7 @@ fn infer_present(samples: &[&Value], floats: FloatPolicy) -> Ty {
     if samples.iter().all(|v| v.is_string()) {
         return Ty::Str {
             max_chars: u32::MAX,
+            charset: None,
         };
     }
     if samples.iter().all(|v| v.is_array()) {
@@ -173,6 +174,8 @@ fn infer_table(arrays: &[&Vec<Value>], floats: FloatPolicy) -> Option<Ty> {
             rows: Rows::Uniform(row),
             add: true,
             delete: true,
+            min_rows: 0,
+            max_rows: None,
         })));
     }
     None
@@ -329,5 +332,7 @@ pub fn infer_map_table(values: &[&Value], floats: FloatPolicy) -> Ty {
         rows: Rows::Uniform(infer(&rows, floats)),
         add: true,
         delete: true,
+        min_rows: 0,
+        max_rows: None,
     }))
 }

@@ -539,9 +539,9 @@ pub fn apply_table<'p, R: Recorder>(
                 cx.conflict(ConflictKind::RedundantDelete, Some(by));
             } else {
                 cx.path.pop();
-                return Err(
-                    PatchError::new(PatchErrorKind::UnknownDeleteKey).at(Seg::Key(key.clone()))
-                );
+                return Err(PatchError::new(PatchErrorKind::UnknownDeleteKey)
+                    .at(Seg::Key(key.clone()))
+                    .at(Seg::Directive("$delete")));
             }
             cx.path.pop();
         }

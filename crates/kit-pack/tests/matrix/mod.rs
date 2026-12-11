@@ -46,6 +46,13 @@ impl M {
         m.0.source = "data/base".into();
         m
     }
+    /// The sandbox root the game ships besides its base.
+    pub fn sandbox() -> Self {
+        let mut m = Self::overlay("sandbox");
+        m.0.kind = PackKind::Sandbox;
+        m.0.source = "data/sandbox".into();
+        m
+    }
     /// Sets the kind.
     pub fn kind(mut self, kind: PackKind) -> Self {
         self.0.kind = kind;
@@ -113,10 +120,12 @@ pub struct Scenario {
     pub about: &'static str,
     /// Default root.
     pub root: Option<ModInfo>,
+    /// The game's other roots.
+    pub other_roots: Vec<ModInfo>,
     /// Valid candidates in `mods/`.
     pub mods: Vec<ModInfo>,
-    /// Sources of candidates whose `mod.json` failed.
-    pub invalid: Vec<&'static str>,
+    /// Candidates whose `mod.json` failed: source and the id it claims.
+    pub invalid: Vec<(&'static str, Option<&'static str>)>,
     /// The player's saved entries.
     pub saved: Vec<ModEntry>,
     /// Expected outcome under A, as rendered by [`outcome`].
@@ -129,21 +138,29 @@ impl Scenario {
     /// The resolver candidates.
     pub fn candidates(&self) -> Vec<Candidate> {
         let mut out: Vec<Candidate> = self.mods.iter().cloned().map(Candidate::Valid).collect();
-        for source in &self.invalid {
+        for (source, claims) in &self.invalid {
             out.push(Candidate::Invalid {
                 source: (*source).to_owned(),
+                id: claims.map(id),
                 error: KitPackError::new(KitPackErrorKind::MissingManifest, None),
             });
         }
         out
     }
 
+    /// Every root, the default first.
+    pub fn roots(&self) -> Vec<ModInfo> {
+        self.root.iter().chain(&self.other_roots).cloned().collect()
+    }
+
     /// Resolves `entries` (the saved ones by default) with `strategy`.
     pub fn run_with(&self, entries: &[ModEntry], strategy: Strategy) -> ResolvedPlan {
         let candidates = self.candidates();
+        let roots = self.roots();
         resolve(
             &ResolveInput {
-                default_root: self.root.as_ref(),
+                roots: &roots,
+                default_root: self.root.as_ref().map(|r| &r.id),
                 candidates: &candidates,
                 entries,
             },
@@ -202,6 +219,7 @@ pub fn outcome(plan: &ResolvedPlan) -> String {
     for a in &plan.adjustments {
         notes.push(match a {
             Adjustment::NewModEnabled { id } => format!("+{id}"),
+            Adjustment::NewModDisabled { id } => format!("+~{id}"),
             Adjustment::NewModPlaced { id, index } => format!("placed {id}@{index}"),
             Adjustment::StaleEntryDropped { id } => format!("stale {id}"),
             Adjustment::DuplicateEntryDropped { id } => format!("dup-entry {id}"),
@@ -223,6 +241,7 @@ pub fn outcome(plan: &ResolvedPlan) -> String {
             MissingProblem::Disabled => "inactive".to_owned(),
             MissingProblem::Incompatible { found } => format!("found {found}"),
             MissingProblem::RootCannotRequire => "root".to_owned(),
+            MissingProblem::Invalid => "invalid".to_owned(),
             _ => "other".to_owned(),
         };
         notes.push(format!(
@@ -235,12 +254,12 @@ pub fn outcome(plan: &ResolvedPlan) -> String {
     }
     for e in &plan.errors {
         notes.push(match e {
-            PlanError::InvalidPack { source, .. } => format!("invalid {source}"),
             PlanError::DuplicateId { id, sources } => {
                 format!("duplicate {id} in {}", sources.join(", "))
             }
             PlanError::RootInMods { id, .. } => format!("root kind in mods: {id}"),
             PlanError::NoRoot => "no root".to_owned(),
+            PlanError::UnknownRoot { id } => format!("unknown root {id}"),
             PlanError::MultipleTotalConversions { ids: list } => {
                 format!(
                     "total conversions {}",
@@ -255,6 +274,12 @@ pub fn outcome(plan: &ResolvedPlan) -> String {
                 )
             }
             _ => "other".to_owned(),
+        });
+    }
+    for p in &plan.invalid {
+        notes.push(match &p.id {
+            Some(id) => format!("invalid {} ({id})", p.source),
+            None => format!("invalid {}", p.source),
         });
     }
     if !notes.is_empty() {
@@ -322,6 +347,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "empty",
             about: "base only, nothing in mods/",
             root: base(),
+            other_roots: vec![],
             mods: vec![],
             invalid: vec![],
             saved: saved(""),
@@ -332,6 +358,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "valid-order-kept",
             about: "no rules; saved c a b",
             root: base(),
+            other_roots: vec![],
             mods: vec![M::overlay("a").0, M::overlay("b").0, M::overlay("c").0],
             invalid: vec![],
             saved: saved("c a b"),
@@ -342,6 +369,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "new-mods-enabled",
             about: "saved b; a and c newly dropped in",
             root: base(),
+            other_roots: vec![],
             mods: vec![M::overlay("a").0, M::overlay("b").0, M::overlay("c").0],
             invalid: vec![],
             saved: saved("b"),
@@ -352,6 +380,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "requires-reversed",
             about: "ui requires lib; saved ui lib",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("ui").requires("lib", "^1").0,
                 M::overlay("lib").0,
@@ -365,6 +394,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "bystanders",
             about: "x load_after y; saved zeta x alpha y",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("zeta").0,
                 M::overlay("x").after("y").0,
@@ -380,6 +410,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "greedy-trap",
             about: "x1, x2 load_after y; saved x1 x2 a y",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("x1").after("y").0,
                 M::overlay("x2").after("y").0,
@@ -395,6 +426,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "load-before-broken",
             about: "a load_before b; saved b a",
             root: base(),
+            other_roots: vec![],
             mods: vec![M::overlay("a").before("b").0, M::overlay("b").0],
             invalid: vec![],
             saved: saved("b a"),
@@ -405,6 +437,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "new-dep-placed",
             about: "saved ui; lib (required by ui) newly dropped in",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("ui").requires("lib", "^1").0,
                 M::overlay("lib").0,
@@ -418,6 +451,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "new-early-patch",
             about: "saved m n; new early load_before m",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("m").0,
                 M::overlay("n").0,
@@ -432,6 +466,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "new-mod-splits-player-pair",
             about: "saved p q; new n load_after q, load_before p",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("p").0,
                 M::overlay("q").0,
@@ -446,6 +481,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "disabled-keeps-slot",
             about: "c load_before a; saved a ~d b c",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("a").0,
                 M::overlay("b").0,
@@ -461,6 +497,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "missing-absent",
             about: "ui requires lib, not installed",
             root: base(),
+            other_roots: vec![],
             mods: vec![M::overlay("ui").requires("lib", "^1").0],
             invalid: vec![],
             saved: saved("ui"),
@@ -471,6 +508,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "missing-disabled",
             about: "ui requires lib, lib disabled",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("ui").requires("lib", "^1").0,
                 M::overlay("lib").0,
@@ -484,6 +522,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "incompatible-version",
             about: "ui requires lib ^2; lib is 1.4.0",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("ui").requires("lib", "^2").0,
                 M::overlay("lib").v("1.4.0").0,
@@ -497,6 +536,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "conflict",
             about: "a conflicts b (any version)",
             root: base(),
+            other_roots: vec![],
             mods: vec![M::overlay("a").conflicts("b", "*").0, M::overlay("b").0],
             invalid: vec![],
             saved: saved("a b"),
@@ -507,6 +547,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "rule-cycle",
             about: "a requires b, b load_after c, c load_after a",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("a").requires("b", "*").0,
                 M::overlay("b").after("c").0,
@@ -521,6 +562,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "total-conversion",
             about: "tc (total conversion) enabled with overlay o",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("tc").kind(PackKind::TotalConversion).0,
                 M::overlay("o").0,
@@ -531,9 +573,35 @@ pub fn scenarios() -> Vec<Scenario> {
             expect_b: "ready: tc o; root base->tc",
         },
         Scenario {
+            name: "new-total-conversion",
+            about: "saved o; tc (total conversion) newly dropped in",
+            root: base(),
+            other_roots: vec![],
+            mods: vec![
+                M::overlay("tc").kind(PackKind::TotalConversion).0,
+                M::overlay("o").0,
+            ],
+            invalid: vec![],
+            saved: saved("o"),
+            expect_a: "ready: base o; +~tc",
+            expect_b: "ready: base o; +~tc",
+        },
+        Scenario {
+            name: "new-total-conversion-no-root",
+            about: "no default root; tc newly dropped in",
+            root: None,
+            other_roots: vec![],
+            mods: vec![M::overlay("tc").kind(PackKind::TotalConversion).0],
+            invalid: vec![],
+            saved: saved(""),
+            expect_a: "blocked; +~tc; no root",
+            expect_b: "blocked; +~tc; no root",
+        },
+        Scenario {
             name: "two-total-conversions",
             about: "tc1 and tc2 both enabled",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("tc1").kind(PackKind::TotalConversion).0,
                 M::overlay("tc2").kind(PackKind::TotalConversion).0,
@@ -547,6 +615,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "replaced-root-dependency",
             about: "tc enabled; o requires base",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("tc").kind(PackKind::TotalConversion).0,
                 M::overlay("o").requires("base", "*").0,
@@ -560,6 +629,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "stale-and-repeated",
             about: "saved gone a a b; gone was removed",
             root: base(),
+            other_roots: vec![],
             mods: vec![M::overlay("a").0, M::overlay("b").0],
             invalid: vec![],
             saved: saved("gone a a b"),
@@ -570,6 +640,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "duplicate-id",
             about: "two folders declare id a",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("a").src("mods/a-v1").0,
                 M::overlay("a").src("mods/a-v2").0,
@@ -583,16 +654,62 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "invalid-manifest",
             about: "a valid, mods/broken has no mod.json",
             root: base(),
+            other_roots: vec![],
             mods: vec![M::overlay("a").0],
-            invalid: vec!["mods/broken"],
+            invalid: vec![("mods/broken", None)],
             saved: saved("a"),
-            expect_a: "blocked; invalid mods/broken",
-            expect_b: "blocked; invalid mods/broken",
+            expect_a: "ready: base a; invalid mods/broken",
+            expect_b: "ready: base a; invalid mods/broken",
+        },
+        Scenario {
+            name: "invalid-entry-kept",
+            about: "saved a b c; mods/b's mod.json fails but claims id b",
+            root: base(),
+            other_roots: vec![],
+            mods: vec![M::overlay("a").0, M::overlay("c").0],
+            invalid: vec![("mods/b", Some("b"))],
+            saved: saved("a b c"),
+            expect_a: "ready: base a c; invalid mods/b (b)",
+            expect_b: "ready: base a c; invalid mods/b (b)",
+        },
+        Scenario {
+            name: "invalid-dependency",
+            about: "ui requires lib; mods/lib's mod.json fails but claims id lib",
+            root: base(),
+            other_roots: vec![],
+            mods: vec![M::overlay("ui").requires("lib", "^1").0],
+            invalid: vec![("mods/lib", Some("lib"))],
+            saved: saved("lib ui"),
+            expect_a: "blocked; missing lib for ui (invalid); invalid mods/lib (lib)",
+            expect_b: "blocked; missing lib for ui (invalid); invalid mods/lib (lib)",
+        },
+        Scenario {
+            name: "invalid-copy-of-valid",
+            about: "a valid; a broken copy also claims id a",
+            root: base(),
+            other_roots: vec![],
+            mods: vec![M::overlay("a").0],
+            invalid: vec![("mods/a-old", Some("a"))],
+            saved: saved("a"),
+            expect_a: "ready: base a; invalid mods/a-old (a)",
+            expect_b: "ready: base a; invalid mods/a-old (a)",
+        },
+        Scenario {
+            name: "mod-reuses-root-id",
+            about: "an overlay in mods/ declares the id of the game's sandbox root",
+            root: base(),
+            other_roots: vec![M::sandbox().0],
+            mods: vec![M::overlay("sandbox").0],
+            invalid: vec![],
+            saved: saved(""),
+            expect_a: "blocked; duplicate sandbox in data/sandbox, mods/sandbox",
+            expect_b: "blocked; duplicate sandbox in data/sandbox, mods/sandbox",
         },
         Scenario {
             name: "load-before-root",
             about: "o load_before base",
             root: base(),
+            other_roots: vec![],
             mods: vec![M::overlay("o").before("base").0],
             invalid: vec![],
             saved: saved("o"),
@@ -603,6 +720,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "base-in-mods",
             about: "a second base-kind pack dropped into mods/",
             root: base(),
+            other_roots: vec![],
             mods: vec![M::overlay("other-base").kind(PackKind::Base).0],
             invalid: vec![],
             saved: saved(""),
@@ -613,6 +731,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "disabled-rules-ignored",
             about: "a load_after b and d; d load_after a; d disabled; saved a b ~d",
             root: base(),
+            other_roots: vec![],
             mods: vec![
                 M::overlay("a").after("b").after("d").0,
                 M::overlay("b").0,
@@ -640,6 +759,7 @@ fn large() -> Scenario {
         name: "large-heuristic",
         about: "18 packs saved m18..m01; m18>m03, m10>m05, m13>m01 (load_after)",
         root: Some(M::base().0),
+        other_roots: vec![],
         mods,
         invalid: vec![],
         saved: saved(&order.join(" ")),

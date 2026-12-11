@@ -47,6 +47,7 @@ pub(super) fn mount<Ext: GameExt>(
         history: History::default(),
         ledger: (options.provenance == Provenance::On).then(|| Ledger::new(reach.clone())),
         conflicts: Vec::new(),
+        asset_conflicts: Vec::new(),
         reach,
     };
     for (layer, pack) in packs.iter().enumerate() {
@@ -78,6 +79,7 @@ pub(super) fn mount<Ext: GameExt>(
         };
         mount.pack(layer, pack);
     }
+    errors.extend(content.classify_assets());
     let failed = mount_docs(&mut content, sources, &mut errors);
     Some(Mounted {
         content,
@@ -181,7 +183,7 @@ impl Mount<'_> {
         self.content.packs.push(PackFiles {
             id: id.clone(),
             kind,
-            ext_affects_saves: pack.manifest.game.affects_saves(),
+            ext_affects_saves: pack.manifest.game.affects_saves(pack.manifest.kind),
             files: used,
         });
     }

@@ -157,6 +157,45 @@ fn two_unordered_packs_adding_one_member_conflict_at_load() {
 }
 
 #[test]
+fn an_unordered_patch_of_an_added_member_names_the_missing_load_order() {
+    // The family loaded lazily (checked at mount) and eagerly (composed).
+    let eager = ContentSpec::builder(pack_spec())
+        .file("items", "data/items.json")
+        .merged_dir("dialogue", "data/dialogue", "json")
+        .each_file("maps", "maps", "json")
+        .open_family("maps")
+        .extra_dir("scripts")
+        .build()
+        .expect("valid content spec");
+    for spec in [open_content_spec(), eager] {
+        let patch = adds("tweak", json!({}), "{\n  \"palette\": 6\n}");
+        let (loaded, checked, sources) = mount(&spec, vec![adds("wells", json!({}), WELL), patch]);
+        for report in [loaded.expect_err("refused"), checked] {
+            let [error] = report.errors.as_slice() else {
+                panic!("one error: {report:?}")
+            };
+            let KitPackErrorKind::UnorderedMemberPatch { added_by, cause } = &*error.kind else {
+                panic!("a load-order hint: {error:?}")
+            };
+            assert_eq!(added_by.as_str(), "wells");
+            assert!(
+                matches!(&**cause, KitPackErrorKind::Patch(PatchErrorKind::MissingField(f)) if f == "name"),
+                "{cause:?}"
+            );
+            assert_eq!(error.pack.as_ref().map(|p| p.as_str()), Some("tweak"));
+            assert!(error.to_string().contains("load_after"), "{error}");
+            assert!(
+                report
+                    .render(&sources)
+                    .contains("tweak/patches/maps/well.json"),
+                "{}",
+                report.render(&sources)
+            );
+        }
+    }
+}
+
+#[test]
 fn an_identical_second_addition_is_redundant() {
     let (loaded, _, mut sources) = mount(
         &open_content_spec(),

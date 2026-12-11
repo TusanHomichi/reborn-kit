@@ -225,7 +225,12 @@ pub struct ModInput {
 }
 
 /// Why a mod set could not compose.
+///
+/// New kinds may come in a minor release, so a match outside this crate
+/// needs a wildcard arm; one naming every kind does not compile:
+#[doc = concat!("```compile_fail,E0004\n", include_str!("non_exhaustive/compose_error.rs"), "```")]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ComposeError {
     /// Two mods share an id.
     DuplicateModId(String),

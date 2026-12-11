@@ -7,11 +7,14 @@
 //! - a `Base` root with no save-affecting overlay keeps the vanilla save
 //!   folder (`saves/` itself, never `saves/mods/base/`);
 //! - an overlay whose every file is an asset matching the game's
-//!   [`PresentationPolicy`] (and whose game extension does not change what
-//!   a save means) is *art-only* and keeps the vanilla folder;
-//! - any document patch, extra-directory file, non-presentation asset, game
-//!   extension that affects saves, or non-`Base` root isolates saves into a
-//!   profile keyed by the save-affecting pack ids in load order.
+//!   [`PresentationPolicy`] or a patch to (or new member of) a document the
+//!   content spec marks presentation only (and whose game extension does
+//!   not change what a save means) is *art-only* and keeps the vanilla
+//!   folder;
+//! - any other document patch, extra-directory file, non-presentation
+//!   asset, game extension that affects saves, or non-`Base` root isolates
+//!   saves into a profile keyed by the save-affecting pack ids in load
+//!   order.
 
 use crate::loader::{Content, FileRole};
 use crate::manifest::{PackId, PackKind};
@@ -129,8 +132,19 @@ pub fn save_plan(content: &Content, policy: &PresentationPolicy) -> SavePlan {
                 causes.push(SaveCause::Root { kind: pack.kind });
             }
         } else {
+            let presentation = |target: &RelPath| {
+                content.spec.owner(target).is_some_and(|o| {
+                    content
+                        .spec
+                        .docs
+                        .get(o.spec)
+                        .is_some_and(|e| e.presentation)
+                })
+            };
             for file in &pack.files {
                 match file.role {
+                    FileRole::Patch | FileRole::Doc | FileRole::Added
+                        if presentation(&file.target) => {}
                     FileRole::Patch | FileRole::Doc => causes.push(SaveCause::Patch {
                         target: file.target.clone(),
                     }),

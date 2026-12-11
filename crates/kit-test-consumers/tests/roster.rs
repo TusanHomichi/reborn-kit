@@ -1,4 +1,5 @@
-//! The roster consumer: five roster shapes as generic constraints, nested
+//! The roster consumer: five roster shapes as generic constraints, a name
+//! character set, a bounded nested table and the game's own rule, nested
 //! tables that merge deeply, and a container format that plugs into
 //! discovery. Every name and value is invented.
 
@@ -10,11 +11,12 @@ use kit_pack::constraints::Violation;
 use kit_pack::discovery::{DiscoveryEntry, discover_mods};
 use kit_pack::error::PatchErrorKind;
 use kit_pack::key::{Atom, Key};
-use kit_pack::loader::{Content, LoadOptions, load};
+use kit_pack::loader::{Content, load};
 use kit_pack::report::{KitPackErrorKind, Report};
 use kit_pack::source::{MemorySource, SourceErrorKind};
 use kit_test_consumers::roster::{
-    NAME_BUDGET, Playbook, PlaybookError, RosterExt, content_spec, read_playbook, write_playbook,
+    MAX_ROUTES, NAME_BUDGET, Playbook, PlaybookError, RosterExt, content_spec, load_options,
+    read_playbook, write_playbook,
 };
 use serde_json::{Value, json};
 
@@ -57,12 +59,7 @@ fn run(overlays: Vec<MemorySource>) -> (Result<Content, Report>, SourceMap) {
         packs.push(open(o, &mut sources));
     }
     let refs: Vec<_> = packs.iter().collect();
-    let result = load(
-        &content_spec(),
-        &refs,
-        &LoadOptions::default(),
-        &mut sources,
-    );
+    let result = load(&content_spec(), &refs, &load_options(), &mut sources);
     (result, sources)
 }
 
@@ -221,6 +218,98 @@ fn shape_5_code_backed_fields_are_read_only() {
 }
 
 #[test]
+fn names_keep_to_the_league_s_letters() {
+    let at = patch(
+        "at",
+        "patches/league/squads/north.json",
+        &json!({"north:2": {"player_name": "Bo@Bell"}}),
+    );
+    assert_eq!(
+        patch_kind(&refused(vec![at])),
+        PatchErrorKind::OutsideCharset('@')
+    );
+    let spelled = patch(
+        "spelled",
+        "patches/league/squads/north.json",
+        &json!({"north:2": {"player_name": "Bo O'Day-Ray Jr."}}),
+    );
+    run(vec![spelled]).0.expect("letters, spaces and . ' -");
+}
+
+#[test]
+fn a_play_runs_a_bounded_number_of_routes() {
+    let routes = |n: usize| {
+        let adds: serde_json::Map<String, Value> = (0..n)
+            .map(|i| (format!("r{i}"), json!({"depth": 1, "cut": "none"})))
+            .collect();
+        json!({"slant": {"routes": {"$add": adds}}})
+    };
+    let room = MAX_ROUTES as usize - 2;
+    run(vec![patch(
+        "full",
+        "patches/league/plays.json",
+        &routes(room),
+    )])
+    .0
+    .expect("as many routes as a play runs");
+    let (result, sources) = run(vec![patch(
+        "crowded",
+        "patches/league/plays.json",
+        &routes(room + 1),
+    )]);
+    let report = result.expect_err("one route too many");
+    let KitPackErrorKind::Constraint(Violation::RowCount { rows, max, .. }) = only(&report) else {
+        panic!("row count expected: {report:?}")
+    };
+    assert_eq!((*rows, *max), (MAX_ROUTES as usize + 1, Some(MAX_ROUTES)));
+    assert_eq!(report.errors[0].pointer(), "/slant/routes");
+    assert_eq!(
+        report.errors[0].pack.as_ref().map(|p| p.as_str()),
+        Some("crowded")
+    );
+    assert!(
+        report
+            .render(&sources)
+            .contains("crowded/patches/league/plays.json:1:")
+    );
+}
+
+#[test]
+fn the_game_s_rule_keeps_squads_on_roster_slots() {
+    let add = |slot: &str| json!({"$add": {(format!("south:{slot}")): {"player_name": "Di Dunn"}}});
+    run(vec![patch(
+        "five",
+        "patches/league/squads/south.json",
+        &add("5"),
+    )])
+    .0
+    .expect("the roster's last slot");
+    let (result, sources) = run(vec![patch(
+        "six",
+        "patches/league/squads/south.json",
+        &add("6"),
+    )]);
+    let report = result.expect_err("no slot 6");
+    let KitPackErrorKind::Constraint(Violation::Rule { at, message }) = only(&report) else {
+        panic!("rule finding expected: {report:?}")
+    };
+    assert_eq!(message, "the roster has no slot 6");
+    assert_eq!(
+        at.last(),
+        Some(&kit_pack::error::Seg::Key(squad("south", 6)))
+    );
+    assert_eq!(
+        report.errors[0].pack.as_ref().map(|p| p.as_str()),
+        Some("six")
+    );
+    assert!(
+        report
+            .render(&sources)
+            .contains("six/patches/league/squads/south.json:1:")
+    );
+}
+
+#[test]
 fn nested_play_tables_merge_deeply() {
     let edit = json!({"slant": {"routes": {"x": {"depth": 7}, "$add": {"z": {"depth": 1, "cut": "none"}}}}});
     let (result, _) = run(vec![patch("plays", "patches/league/plays.json", &edit)]);
@@ -272,7 +361,7 @@ fn a_container_format_plugs_into_discovery() {
     let content = load(
         &content_spec(),
         &[&root, &pack],
-        &LoadOptions::default(),
+        &load_options(),
         &mut sources,
     )
     .expect("loads");

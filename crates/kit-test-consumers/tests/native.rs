@@ -5,16 +5,19 @@ mod common;
 
 use common::*;
 use kit_diag::{DecodeErrorKind, SourceMap};
-use kit_pack::discovery::{DiscoveryEntry, open_pack};
+use kit_pack::discovery::{DiscoveryEntry, ScanPath, open_pack};
 use kit_pack::error::PatchErrorKind;
 use kit_pack::key::Key;
 use kit_pack::loader::{LoadOptions, check, load};
+use kit_pack::manifest::{PackId, PackKind};
 use kit_pack::report::{KitPackErrorKind, Report};
-use kit_pack::resolver::{ModEntry, PlanError, PlanStatus};
+use kit_pack::resolver::{Adjustment, ModEntry, PlanError, PlanStatus};
 use kit_pack::source::MemorySource;
+use kit_settings::{KnownPack, MigrationContext, ModSettings, Notice, Settings};
+use kit_test_consumers::native::settings::NativeSettings;
 use kit_test_consumers::native::{Mounted, NativeExt, Npc, content_spec, mount};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn root() -> MemorySource {
@@ -58,8 +61,12 @@ fn mod_dir(mods: &Path, id: &str, files: &[(&str, &str)]) {
 fn mount_in(mods: &Path, entries: &[ModEntry]) -> (Mounted, SourceMap) {
     let mut sources = SourceMap::new();
     let root = open::<NativeExt>(root(), &mut sources);
-    let mounted =
-        mount(&content_spec(), &root, mods, &[], entries, &mut sources).expect("mods listed");
+    let places = [ScanPath::Folder(mods.to_path_buf())];
+    let mods = ModSettings {
+        root: None,
+        entries: entries.to_vec(),
+    };
+    let mounted = mount(&content_spec(), &[&root], &places, &[], &mods, &mut sources);
     (mounted, sources)
 }
 
@@ -205,12 +212,11 @@ fn defect_2_discovery_reports_every_folder_and_duplicate() {
         .collect();
     assert_eq!(ignored, ["empty", "notes.txt"]);
     let errors = &mounted.plan.errors;
-    let invalid: Vec<&KitPackErrorKind> = errors
+    let invalid: Vec<&KitPackErrorKind> = mounted
+        .plan
+        .invalid
         .iter()
-        .filter_map(|e| match e {
-            PlanError::InvalidPack { error, .. } => Some(&*error.kind),
-            _ => None,
-        })
+        .map(|p| &*p.error.kind)
         .collect();
     assert!(
         matches!(
@@ -226,6 +232,197 @@ fn defect_2_discovery_reports_every_folder_and_duplicate() {
         e,
         PlanError::DuplicateId { id, sources } if id.as_str() == "twin" && sources.len() == 2
     )));
+}
+
+/// One broken folder isolates itself: the other packs load, the player's
+/// entry for the id its manifest claims keeps its flag and place, and the
+/// failure is listed with that id.
+#[test]
+fn a_broken_pack_never_blocks_the_others_and_keeps_its_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mods = dir.path();
+    mod_dir(mods, "good", &[]);
+    mod_dir(mods, "later", &[]);
+    // Valid JSON whose `id` reads, but the manifest lacks its other fields.
+    write_dir(
+        &mods.join("half"),
+        &[("mod.json", br#"{"schema_version": 1, "id": "half"}"#)],
+    );
+    let entries =
+        [("good", true), ("half", true), ("later", false)].map(|(id, enabled)| ModEntry {
+            id: PackId::new(id).expect("id"),
+            enabled,
+        });
+    let (mounted, _) = mount_in(mods, &entries);
+    let plan = &mounted.plan;
+    assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.errors);
+    let order: Vec<&str> = plan.load_order.iter().map(PackId::as_str).collect();
+    assert_eq!(order, ["base-sim", "good"]);
+    assert!(mounted.content.is_some(), "{:?}", mounted.report);
+    assert_eq!(plan.entries, entries);
+    let [broken] = plan.invalid.as_slice() else {
+        panic!("{:?}", plan.invalid)
+    };
+    assert_eq!(broken.id.as_ref().map(PackId::as_str), Some("half"));
+    assert!(
+        matches!(*broken.error.kind, KitPackErrorKind::Decode(_)),
+        "{:?}",
+        broken.error
+    );
+}
+
+fn migrate(
+    dir: &Path,
+    load_list: &[&str],
+    known: &[(&str, PackKind, &str)],
+) -> Settings<NativeSettings> {
+    let path = dir.join("settings.json");
+    let v1 = json!({"version": 1, "load_list": load_list});
+    std::fs::write(&path, v1.to_string()).expect("write");
+    let cx = MigrationContext {
+        packs: known
+            .iter()
+            .map(|(id, kind, at)| KnownPack {
+                id: PackId::new(id).expect("id"),
+                kind: *kind,
+                path: dir.join(at),
+                enabled_by_default: true,
+            })
+            .collect(),
+    };
+    let loaded = kit_settings::load::<NativeSettings>(&path, &cx);
+    assert!(
+        matches!(loaded.notices[..], [Notice::Migrated { from: 1, .. }]),
+        "{:?}",
+        loaded.notices
+    );
+    loaded.settings
+}
+
+/// Issue #4 item 10: a v1 list naming packs that are gone keeps them, so
+/// the resolver, not the migration, says what became of each.
+#[test]
+fn a_migrated_list_naming_missing_packs_mounts_and_reports_each() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mods = dir.path().join("mods");
+    mod_dir(&mods, "good", &[]);
+    mod_dir(&dir.path().join("elsewhere"), "far", &[]);
+    let lost = dir.path().join("lost/pack");
+    let settings = migrate(
+        dir.path(),
+        &[
+            "base-sim",
+            "gone-mod",
+            "elsewhere/far",
+            lost.to_str().expect("utf-8"),
+            "good",
+        ],
+        &[
+            ("base-sim", PackKind::Base, "root"),
+            ("good", PackKind::Overlay, "mods/good"),
+        ],
+    );
+    assert_eq!(
+        settings.game.extra_packs,
+        [PathBuf::from("elsewhere/far"), lost.clone()]
+    );
+    let mut sources = SourceMap::new();
+    let root = open::<NativeExt>(root(), &mut sources);
+    let places = settings.game.scan_paths(dir.path());
+    let mounted = mount(
+        &content_spec(),
+        &[&root],
+        &places,
+        &[],
+        &settings.mods,
+        &mut sources,
+    );
+    let plan = &mounted.plan;
+    assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.errors);
+    let order: Vec<&str> = plan.load_order.iter().map(PackId::as_str).collect();
+    assert_eq!(order, ["base-sim", "good", "far"], "an extra pack is found");
+    assert!(mounted.content.is_some(), "{:?}", mounted.report);
+    let gone = PackId::new("gone-mod").expect("id");
+    assert!(
+        plan.adjustments
+            .contains(&Adjustment::StaleEntryDropped { id: gone }),
+        "{:?}",
+        plan.adjustments
+    );
+    let [missing] = plan.invalid.as_slice() else {
+        panic!("{:?}", plan.invalid)
+    };
+    assert_eq!(missing.source, lost.display().to_string());
+    assert_eq!(missing.id, None);
+}
+
+#[test]
+fn a_migrated_root_that_is_gone_is_the_resolver_s_to_report() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mods = dir.path().join("mods");
+    mod_dir(&mods, "good", &[]);
+    let settings = migrate(
+        dir.path(),
+        &["lost-root", "good"],
+        &[("good", PackKind::Overlay, "mods/good")],
+    );
+    let mut sources = SourceMap::new();
+    let root = open::<NativeExt>(root(), &mut sources);
+    let places = settings.game.scan_paths(dir.path());
+    let mounted = mount(
+        &content_spec(),
+        &[&root],
+        &places,
+        &[],
+        &settings.mods,
+        &mut sources,
+    );
+    let lost = PackId::new("lost-root").expect("id");
+    assert!(
+        matches!(&mounted.plan.errors[..], [PlanError::UnknownRoot { id }] if *id == lost),
+        "{:?}",
+        mounted.plan.errors
+    );
+    assert!(mounted.content.is_none());
+}
+
+#[test]
+fn a_root_override_naming_another_shipped_root_loads_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    mod_dir(&dir.path().join("mods"), "good", &[]);
+    let settings = migrate(
+        dir.path(),
+        &["sandbox-sim", "good"],
+        &[
+            ("base-sim", PackKind::Base, "root"),
+            ("sandbox-sim", PackKind::Sandbox, "sandbox"),
+            ("good", PackKind::Overlay, "mods/good"),
+        ],
+    );
+    assert_eq!(
+        settings.mods.root.as_ref().map(PackId::as_str),
+        Some("sandbox-sim")
+    );
+    let mut sources = SourceMap::new();
+    let base = open::<NativeExt>(root(), &mut sources);
+    let sandbox = open::<NativeExt>(
+        root().with("mod.json", manifest("sandbox-sim", "sandbox", &json!({}))),
+        &mut sources,
+    );
+    let places = settings.game.scan_paths(dir.path());
+    let mounted = mount(
+        &content_spec(),
+        &[&base, &sandbox],
+        &places,
+        &[],
+        &settings.mods,
+        &mut sources,
+    );
+    let plan = &mounted.plan;
+    assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.errors);
+    let order: Vec<&str> = plan.load_order.iter().map(PackId::as_str).collect();
+    assert_eq!(order, ["sandbox-sim", "good"]);
+    assert!(mounted.content.is_some(), "{:?}", mounted.report);
 }
 
 /// Defect 3: errors were located by searching the text for the key, so a

@@ -4,6 +4,7 @@
 
 use crate::constraints::Violation;
 use crate::error::{PatchError, PatchErrorKind, Seg};
+use crate::loader::AssetConflict;
 use crate::manifest::{PackId, PackIdError, PackKind, RelationKind, RelationProblem};
 use crate::provenance::ConflictKind;
 use crate::source::{FileError, RelPath, SourceError};
@@ -136,6 +137,15 @@ pub enum KitPackErrorKind {
         /// The codec.
         codec: &'static str,
     },
+    /// A file that patches a member of an open family another pack added,
+    /// from a pack that does not order itself after that one: it is read
+    /// as a whole new member instead, and failed as one (`cause`).
+    UnorderedMemberPatch {
+        /// The pack that adds the member first.
+        added_by: PackId,
+        /// Why the file failed as a whole member.
+        cause: Box<KitPackErrorKind>,
+    },
     /// A consumer shorthand codec rejected its input (typed error inside;
     /// downcast to the consumer's error type).
     Shorthand(Arc<dyn std::error::Error + Send + Sync>),
@@ -148,6 +158,10 @@ pub enum KitPackErrorKind {
         /// The later writer.
         later: PackId,
     },
+    /// Two overlays supply one asset in a way the host's policy refuses
+    /// (by default: neither is ordered after the other and the bytes
+    /// differ, so which one wins depends on load order alone).
+    AssetConflict(AssetConflict),
     /// A post-merge rule failed (dangling reference or exceeded budget).
     Constraint(Violation),
     /// A pack holds content derived from the original release and may not
@@ -251,20 +265,25 @@ impl From<KitPackErrorKind> for KitPackError {
 
 /// The JSON pointer a structured engine path names inside one file: fields
 /// and directives by name, keys by their member name, array positions by
-/// index. Documents and files only select the file; grid cells and set
-/// elements are not members, so the pointer stops at their container.
+/// index. Documents and files only select the file; grid cells, set
+/// elements and the keys a `$delete` list holds are not members, so the
+/// pointer stops at their container (the loader spells a `$delete` key as
+/// its element, reading the file with the table's key grammar).
 #[must_use]
 pub fn pointer_of(path: &[Seg]) -> JsonPointer {
     let mut pointer = JsonPointer::root();
+    let mut deleting = false;
     for seg in path {
         pointer = match seg {
             Seg::Doc(_) | Seg::File(_) => continue,
+            Seg::Key(_) if deleting => break,
             Seg::Field(f) => pointer.child(f.clone()),
             Seg::Key(k) => pointer.child(k.name()),
             Seg::Index(i) => pointer.child(i.to_string()),
             Seg::Directive(d) => pointer.child(*d),
             Seg::Cell(..) | Seg::Elem(_) => break,
         };
+        deleting = *seg == Seg::Directive("$delete");
     }
     pointer
 }
@@ -345,6 +364,12 @@ impl fmt::Display for KitPackErrorKind {
                 f,
                 "shorthand `{codec}` needs an existing record; write complete values in full"
             ),
+            Self::UnorderedMemberPatch { added_by, cause } => write!(
+                f,
+                "`{added_by}` adds this member and this pack does not load after it, so the \
+                 file is read as a whole new member ({cause}); declare `requires` or \
+                 `load_after` on `{added_by}` to patch it"
+            ),
             Self::Shorthand(e) => write!(f, "{e}"),
             Self::Conflict {
                 kind,
@@ -354,7 +379,20 @@ impl fmt::Display for KitPackErrorKind {
                 Some(e) => write!(f, "{kind:?} between `{e}` and `{later}`"),
                 None => write!(f, "{kind:?} by `{later}`"),
             },
-            Self::Constraint(v) => write!(f, "{v:?}"),
+            Self::AssetConflict(c) => match c.kind {
+                ConflictKind::UnorderedFieldConflict => write!(
+                    f,
+                    "`{}` and `{}` both supply asset `{}` and neither loads after the other; \
+                     declare `load_after` on the one that should win",
+                    c.earlier, c.later, c.path
+                ),
+                kind => write!(
+                    f,
+                    "{kind:?} between `{}` and `{}` at asset `{}`",
+                    c.earlier, c.later, c.path
+                ),
+            },
+            Self::Constraint(v) => write!(f, "{v}"),
             Self::DerivedContent { path } => write!(
                 f,
                 "`{path}` is derived from the original release; export needs the derived-content opt-in"
@@ -449,6 +487,9 @@ mod tests {
             pointer_of(&[Seg::Field("tags".into()), Seg::Elem(Atom::Int(3))]).to_string(),
             "/tags"
         );
+        // A deleted key is an element of `$delete`, not a member named by it.
+        let deleted = [Seg::Directive("$delete"), Seg::Key(Key::int(7))];
+        assert_eq!(pointer_of(&deleted).to_string(), "/$delete");
     }
 
     #[test]

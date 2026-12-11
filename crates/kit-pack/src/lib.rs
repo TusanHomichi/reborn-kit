@@ -55,10 +55,25 @@ pub mod wire;
 
 pub use codec::{CodecCx, CodecError, RoundTrip, ShorthandCodec, round_trip};
 pub use content::{ContentSpec, ContentSpecError, DocEntry, Load, Placement, Site};
-pub use discovery::{DiscoveryEntry, IgnoredReason, OpenPack, discover_mods, open_pack};
+pub use discovery::{
+    DiscoveryEntry, IgnoredReason, OpenPack, ScanPath, discover, discover_mods, open_pack,
+};
 pub use loader::{Content, FileRole, LoadOptions, PackFile, PackFiles, check, load};
 pub use manifest::{GameExt, PackId, PackIdError, PackKind, PackManifest, Relations};
 pub use report::{KitPackError, KitPackErrorKind, Report};
 pub use resolver::{ModEntry, ModInfo, ResolveInput, ResolvedPlan, Strategy, resolve};
 pub use source::{ContainerFormat, DirectorySource, MemorySource, PackSource, RelPath};
 pub use ty::{PackSpec, TableSpec};
+
+// The variant lists the `#[non_exhaustive]` doctests match: each must
+// compile here, so a new variant has to join its list.
+#[cfg(test)]
+extern crate self as kit_pack;
+#[cfg(test)]
+#[allow(dead_code, reason = "compiled to prove each list is complete")]
+mod non_exhaustive {
+    include!("non_exhaustive/patch_error_kind.rs");
+    include!("non_exhaustive/violation.rs");
+    include!("non_exhaustive/conflict_kind.rs");
+    include!("non_exhaustive/compose_error.rs");
+}

@@ -11,15 +11,19 @@
 //! Errors are collected (never just the first) and located by file, token
 //! span and JSON pointer.
 
+mod assets;
 mod checks;
 mod doc;
 mod locate;
 mod mount;
 mod precheck;
 mod reload;
+mod rules;
 mod shorthand;
 
+pub use assets::{AssetConflict, AssetFile};
 pub use reload::Reloaded;
+pub use rules::{Finding, Rule, RuleCx};
 
 use crate::apply::History;
 use crate::compose::{DocWire, Provenance, encode_doc};
@@ -50,6 +54,8 @@ pub struct LoadOptions {
     pub provenance: Provenance,
     /// Which conflict kinds refuse the mod set.
     pub policy: Policy,
+    /// The game's own checks over composed documents.
+    pub rules: Vec<Arc<dyn Rule>>,
 }
 
 impl Default for LoadOptions {
@@ -58,9 +64,17 @@ impl Default for LoadOptions {
             host_caps: BTreeSet::new(),
             provenance: Provenance::On,
             policy: Policy::default(),
+            rules: Vec::new(),
         }
     }
 }
+
+// Rules are shared across threads with the options that hold them.
+const _: fn() = || {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<LoadOptions>();
+    send_sync::<Content>();
+};
 
 /// What a pack file was used for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +148,7 @@ pub struct Content {
     pub(crate) history: History,
     pub(crate) ledger: Option<Ledger>,
     pub(crate) conflicts: Vec<Conflict>,
+    pub(crate) asset_conflicts: Vec<AssetConflict>,
     /// `reach[later][earlier]` over overlay positions (see the ledger).
     pub(crate) reach: Vec<Vec<bool>>,
 }
@@ -303,12 +318,14 @@ impl Content {
         let spec = &self.spec.pack.docs[&state.spec];
         let bindings: Vec<_> = self.spec.bindings(&state.spec).collect();
         let caps: Vec<BTreeSet<String>> = self.layers.iter().map(|l| l.caps.clone()).collect();
+        let ids: Vec<PackId> = self.layers.iter().map(|l| l.id.clone()).collect();
         let assets = |layer: usize| self.assets_at(layer);
         let cx = ComposeCx {
             name,
             spec,
             bindings,
             caps: &caps,
+            ids: &ids,
             assets: &assets,
             sources,
         };
@@ -329,9 +346,10 @@ impl Content {
         if !refused.is_empty() {
             return Err(Report { errors: refused });
         }
-        let dangling = self.outgoing_refs(name, &state, &node, ledger.as_ref(), sources);
-        if !dangling.is_empty() {
-            return Err(Report { errors: dangling });
+        let mut errors = self.row_count_errors(name, &state, &node, ledger.as_ref(), sources);
+        errors.extend(self.outgoing_checks(name, &state, &node, ledger.as_ref(), sources));
+        if !errors.is_empty() {
+            return Err(Report { errors });
         }
         state.composed = Some(node);
         self.docs.insert(name.to_owned(), state);
@@ -395,7 +413,7 @@ pub fn load<Ext: GameExt>(
     };
     if content.merged() {
         errors.extend(content.constraints(sources));
-        errors.extend(content.composed_refs(sources));
+        errors.extend(content.composed_checks(sources));
     }
     if errors.is_empty() {
         Ok(content)
@@ -423,7 +441,7 @@ pub fn check<Ext: GameExt>(
     };
     if content.merged() {
         errors.extend(content.constraints(sources));
-        errors.extend(content.composed_refs(sources));
+        errors.extend(content.composed_checks(sources));
     }
     let pending: Vec<String> = content
         .docs

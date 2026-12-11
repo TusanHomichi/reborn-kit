@@ -5,7 +5,7 @@ use crate::error::{Expected, PatchError, PatchErrorKind, Result, Seg};
 use crate::key::{Atom, AtomTy, Key};
 use crate::node::{Node, Table};
 use crate::num::{FloatPolicy, SAFE_INT, float_value, read_float, read_int};
-use crate::ty::{Access, Encoding, FieldDef, StructTy, TableSpec, Ty};
+use crate::ty::{Access, Charset, Encoding, FieldDef, StructTy, TableSpec, Ty};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,18 +69,32 @@ pub(crate) fn read_ladder(
     }
 }
 
+/// Reads a string of at most `max_chars` characters, each in `charset`.
+fn read_str<'v>(
+    max_chars: u32,
+    charset: Option<&Charset>,
+    v: &'v Value,
+) -> Result<&'v str, PatchErrorKind> {
+    let Value::String(s) = v else {
+        return Err(PatchErrorKind::WrongType(Expected::String));
+    };
+    if s.chars().count() > max_chars as usize {
+        return Err(PatchErrorKind::TooLong);
+    }
+    match charset.and_then(|c| c.first_outside(s)) {
+        Some(c) => Err(PatchErrorKind::OutsideCharset(c)),
+        None => Ok(s),
+    }
+}
+
 /// Reads one primitive set element.
 pub(crate) fn read_atom(item: &Ty, v: &Value, floats: FloatPolicy) -> Result<Atom, PatchErrorKind> {
     match item {
         Ty::Int { min, max } => read_int(v, *min, *max, floats).map(Atom::Int),
         Ty::Ladder(steps) => read_ladder(steps, v, floats).map(Atom::Int),
-        Ty::Str { max_chars } => match v {
-            Value::String(s) if s.chars().count() <= *max_chars as usize => {
-                Ok(Atom::Str(s.clone()))
-            }
-            Value::String(_) => Err(PatchErrorKind::TooLong),
-            _ => Err(PatchErrorKind::WrongType(Expected::String)),
-        },
+        Ty::Str { max_chars, charset } => {
+            read_str(*max_chars, charset.as_ref(), v).map(|s| Atom::Str(s.to_owned()))
+        }
         Ty::Enum(vs) => match v {
             Value::String(s) if vs.contains(s) => Ok(Atom::Str(s.clone())),
             Value::String(_) => Err(PatchErrorKind::UnknownEnum),
@@ -111,11 +125,10 @@ pub fn decode(ty: &Ty, v: &Value, cx: &Cx<'_>) -> Result<Node> {
             }
             FloatPolicy::Disallow => Err(PatchErrorKind::WrongType(Expected::Integer).into()),
         },
-        Ty::Str { max_chars } => match v {
-            Value::String(s) if s.chars().count() <= *max_chars as usize => Ok(prim(v)),
-            Value::String(_) => Err(PatchErrorKind::TooLong.into()),
-            _ => Err(PatchErrorKind::WrongType(Expected::String).into()),
-        },
+        Ty::Str { max_chars, charset } => {
+            read_str(*max_chars, charset.as_ref(), v)?;
+            Ok(prim(v))
+        }
         Ty::Enum(_) => read_atom(ty, v, cx.floats)
             .map(|_| prim(v))
             .map_err(PatchError::from),

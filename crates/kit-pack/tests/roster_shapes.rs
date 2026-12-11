@@ -8,6 +8,7 @@ use common::*;
 use kit_pack::compose::{ComposeError, Provenance, compose};
 use kit_pack::constraints::{CheckCx, Violation, check};
 use kit_pack::error::PatchErrorKind;
+use kit_pack::error::Seg;
 use kit_pack::key::{Atom, Key};
 use serde_json::{Value, json};
 
@@ -164,7 +165,10 @@ fn aggregate_budget_names_every_contributor_and_its_writer() {
     assert_eq!((*total, *max), (17 + 9 + 8 + 8, 40));
     let named: Vec<(String, u64, Option<String>)> = contributors
         .iter()
-        .map(|c| (c.key.name(), c.bytes, c.writer.clone()))
+        .map(|c| match c.at.as_slice() {
+            [.., Seg::Key(key), Seg::Field(_)] => (key.name(), c.bytes, c.writer.clone()),
+            at => panic!("{at:?}"),
+        })
         .collect();
     assert_eq!(
         named,

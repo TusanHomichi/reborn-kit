@@ -26,7 +26,13 @@ fn int(min: i64, max: i64) -> Ty {
 #[must_use]
 pub fn spec() -> PackSpec {
     let row = StructTy::of(vec![
-        ("name", FieldDef::req(Ty::Str { max_chars: 24 })),
+        (
+            "name",
+            FieldDef::req(Ty::Str {
+                max_chars: 24,
+                charset: None,
+            }),
+        ),
         ("price", FieldDef::req(int(0, 65_535))),
         (
             "tags",
@@ -54,6 +60,8 @@ pub fn spec() -> PackSpec {
         rows: Rows::Uniform(Ty::Struct(row)),
         add: true,
         delete: true,
+        min_rows: 0,
+        max_rows: None,
     };
     let doc = DocSpec {
         root: Ty::Table(Box::new(table)),

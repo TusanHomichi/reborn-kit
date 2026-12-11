@@ -5,7 +5,9 @@
 mod common;
 
 use common::*;
-use kit_pack::compose::{DocPatch, DocWire, Pack, decode_doc, diff_doc, doc_patch_to_wire};
+use kit_pack::compose::{
+    DocPatch, DocWire, ModInput, Pack, decode_doc, decode_pack, diff_doc, doc_patch_to_wire,
+};
 use kit_pack::error::{PatchErrorKind, Seg};
 use kit_pack::key::{Key, KeyTy};
 use kit_pack::patch::Patch;
@@ -78,6 +80,8 @@ fn fixed_spec() -> PackSpec {
         rows: Rows::Uniform(strukt(vec![("v", FieldDef::req(int(0, 9)))])),
         add: false,
         delete: false,
+        min_rows: 0,
+        max_rows: None,
     };
     let doc = DocSpec {
         root: Ty::Table(Box::new(table)),
@@ -262,4 +266,95 @@ fn nullable_values_cannot_hold_unwritable_fields() {
     let writable = strukt(vec![("x", FieldDef::opt(int(0, 9)))]);
     validate_spec(&spec(Ty::Nullable(Box::new(writable)))).expect("all writable");
     validate_spec(&spec(Ty::Nullable(Box::new(int(0, 9))))).expect("a primitive");
+}
+
+#[test]
+fn optional_values_cannot_need_fields_no_patch_may_write_back() {
+    let doc = |field: Ty| DocSpec {
+        root: strukt(vec![("o", FieldDef::opt(field))]),
+        floats: lenient(),
+        layout: Layout::File,
+    };
+    let spec = |field: Ty| PackSpec {
+        docs: BTreeMap::from([("d".to_owned(), doc(field))]),
+        budgets: Vec::new(),
+    };
+    let locked = |f: FieldDef| strukt(vec![("x", FieldDef::opt(int(0, 9))), ("locked", f)]);
+    let required = FieldDef::req(int(0, 9));
+    let refused = [
+        locked(required.clone().read_only()),
+        locked(required.clone().gated("edit")),
+        strukt(vec![(
+            "deep",
+            FieldDef::req(locked(required.clone().read_only())),
+        )]),
+    ];
+    for field in refused {
+        let err = validate_spec(&spec(field)).unwrap_err();
+        assert_eq!(err.problem, SpecProblem::UnwritableInOptional, "{err:?}");
+        assert_eq!(err.at, ["d", "o"]);
+    }
+    let accepted = [
+        // A default fills it in on `$replace`.
+        locked(required.clone().read_only().with_default(json!(3))),
+        // An optional read-only field may stay absent.
+        locked(FieldDef::opt(int(0, 9)).read_only()),
+        // An optional parent may stay absent too.
+        strukt(vec![(
+            "deep",
+            FieldDef::opt(locked(FieldDef::opt(int(0, 9)))),
+        )]),
+    ];
+    for field in accepted {
+        validate_spec(&spec(field.clone())).unwrap_or_else(|e| panic!("{field:?}: {e:?}"));
+    }
+}
+
+#[test]
+fn an_optional_value_with_a_defaulted_read_only_field_is_written_back() {
+    let inner = strukt(vec![
+        ("x", FieldDef::opt(int(0, 9))),
+        (
+            "locked",
+            FieldDef::req(int(0, 9)).read_only().with_default(json!(3)),
+        ),
+    ]);
+    let doc = DocSpec {
+        root: strukt(vec![("o", FieldDef::opt(inner))]),
+        floats: lenient(),
+        layout: Layout::File,
+    };
+    let spec = PackSpec {
+        docs: BTreeMap::from([("d".to_owned(), doc)]),
+        budgets: Vec::new(),
+    };
+    validate_spec(&spec).expect("valid");
+    let base = decode_pack(
+        &spec,
+        &BTreeMap::from([(
+            "d".to_owned(),
+            DocWire::File(json!({"o": {"x": 1, "locked": 5}})),
+        )]),
+    )
+    .expect("base");
+    let unset = ModInput {
+        id: "a".into(),
+        depends: vec![],
+        requires: vec![],
+        patches: BTreeMap::from([("d".into(), DocWire::File(json!({"o": {"$unset": true}})))]),
+    };
+    let back = ModInput {
+        id: "b".into(),
+        depends: vec!["a".into()],
+        requires: vec![],
+        patches: BTreeMap::from([(
+            "d".into(),
+            DocWire::File(json!({"o": {"$replace": {"x": 2}}})),
+        )]),
+    };
+    let composed = run(&spec, &base, &[unset, back]).expect("written back");
+    assert_eq!(
+        doc_value(&spec, &composed, "d"),
+        json!({"o": {"x": 2, "locked": 3}})
+    );
 }

@@ -1,7 +1,8 @@
-//! A small synthetic game for loader tests: an item table, a merged
+//! A small synthetic game for loader tests: an item table (with bundles of
+//! other items), a merged
 //! dialogue directory with a line shorthand, and a lazy family of maps with
-//! a palette-shift shorthand, an optional chest item and flags. Every name
-//! and value is invented.
+//! a palette-shift shorthand, an optional chest item, flags and a table of
+//! spawn points. Every name and value is invented.
 #![allow(dead_code)]
 
 use kit_diag::SourceMap;
@@ -9,7 +10,7 @@ use kit_pack::codec::{CodecCx, CodecError, ShorthandCodec};
 use kit_pack::content::{ContentSpec, ContentSpecBuilder, Site};
 use kit_pack::discovery::{OpenPack, open_pack};
 use kit_pack::key::KeyTy;
-use kit_pack::manifest::GameExt;
+use kit_pack::manifest::{GameExt, PackKind};
 use kit_pack::num::FloatPolicy;
 use kit_pack::source::MemorySource;
 use kit_pack::ty::{
@@ -21,7 +22,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The test game's manifest extension.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestExt {
     #[serde(default)]
@@ -30,8 +31,16 @@ pub struct TestExt {
 
 impl GameExt for TestExt {
     const NAMESPACE: &'static str = "testgame";
-    fn affects_saves(&self) -> bool {
-        self.new_start
+    /// A new start on the base root is the vanilla game's own.
+    fn affects_saves(&self, kind: PackKind) -> bool {
+        self.new_start && kind != PackKind::Base
+    }
+    fn schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {"new_start": {"type": "boolean"}},
+            "additionalProperties": false,
+        })
     }
 }
 
@@ -130,39 +139,82 @@ pub fn pack_spec() -> PackSpec {
             order: Order::Stable,
         },
         rows: Rows::Uniform(Ty::Struct(StructTy::of(vec![
-            ("name", FieldDef::req(Ty::Str { max_chars: 16 })),
+            (
+                "name",
+                FieldDef::req(Ty::Str {
+                    max_chars: 16,
+                    charset: None,
+                }),
+            ),
             ("price", FieldDef::req(int(0, 9999))),
             ("sprite", FieldDef::opt(int(0, 99)).read_only()),
             ("upgrade", FieldDef::opt(item_ref())),
+            ("bundle", FieldDef::opt(Ty::Set(Box::new(item_ref())))),
         ]))),
         add: true,
         delete: true,
+        min_rows: 0,
+        max_rows: None,
     };
     let dialogue = TableSpec {
         name: Some("dialogue".into()),
         key: KeyTy::str(24),
         encoding: Encoding::MapObject,
         rows: Rows::Uniform(Ty::Struct(StructTy::of(vec![
-            ("speaker", FieldDef::req(Ty::Str { max_chars: 16 })),
+            (
+                "speaker",
+                FieldDef::req(Ty::Str {
+                    max_chars: 16,
+                    charset: None,
+                }),
+            ),
             ("gift", FieldDef::opt(item_ref())),
             (
                 "text",
                 FieldDef::req(Ty::List {
-                    item: Box::new(Ty::Str { max_chars: 40 }),
+                    item: Box::new(Ty::Str {
+                        max_chars: 40,
+                        charset: None,
+                    }),
                     max_items: 8,
                 }),
             ),
         ]))),
         add: true,
         delete: true,
+        min_rows: 0,
+        max_rows: None,
+    };
+    let spawns = TableSpec {
+        name: None,
+        key: KeyTy::str(8),
+        encoding: Encoding::MapObject,
+        rows: Rows::Uniform(Ty::Struct(StructTy::of(vec![(
+            "x",
+            FieldDef::req(int(0, 99)),
+        )]))),
+        add: true,
+        delete: true,
+        min_rows: 0,
+        max_rows: None,
     };
     let map = StructTy::of(vec![
-        ("name", FieldDef::req(Ty::Str { max_chars: 16 })),
+        (
+            "name",
+            FieldDef::req(Ty::Str {
+                max_chars: 16,
+                charset: None,
+            }),
+        ),
+        ("spawns", FieldDef::opt(Ty::Table(Box::new(spawns)))),
         ("palette", FieldDef::req(int(0, 255))),
         ("chest", FieldDef::opt(item_ref())),
         (
             "flags",
-            FieldDef::opt(Ty::Set(Box::new(Ty::Str { max_chars: 8 }))),
+            FieldDef::opt(Ty::Set(Box::new(Ty::Str {
+                max_chars: 8,
+                charset: None,
+            }))),
         ),
         (
             "tiles",
@@ -193,7 +245,8 @@ pub fn pack_spec() -> PackSpec {
     }
 }
 
-fn builder() -> ContentSpecBuilder {
+/// The test game's layout, before options a test adds.
+pub fn builder() -> ContentSpecBuilder {
     ContentSpec::builder(pack_spec())
         .file("items", "data/items.json")
         .merged_dir("dialogue", "data/dialogue", "json")
@@ -234,7 +287,7 @@ pub fn root_source() -> MemorySource {
             "data/items.json",
             r#"[
   {"id": 1, "name": "Herb", "price": 10, "sprite": 3},
-  {"id": 2, "name": "Rope", "price": 4},
+  {"id": 2, "name": "Rope", "price": 4, "bundle": [3]},
   {"id": 3, "name": "Kit", "price": 20, "upgrade": 1}
 ]"#,
         )

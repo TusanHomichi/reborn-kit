@@ -1,17 +1,22 @@
 //! What the loader checks once documents composed: conflicts the policy
-//! refuses, post-merge constraints over the eager documents, and the
-//! references out of every other document into them, each located in the
-//! file an author fixes.
+//! refuses, row counts, post-merge constraints and the game's rules over
+//! the eager documents, and the references out of and rules over every
+//! other document, each located in the file an author fixes and blamed on
+//! the pack that wrote what failed.
 
 use super::Content;
 use super::doc::DocState;
 use super::locate::spell;
+use super::rules::RuleCx;
 use crate::compose::Pack;
-use crate::constraints::{CheckCx, Violation, check as check_constraints, dangling_refs};
+use crate::constraints::{CheckCx, Violation, check_with, dangling_refs, row_counts};
+use crate::content::Placement;
 use crate::error::Seg;
+use crate::key::Atom;
+use crate::key::Key;
 use crate::manifest::PackId;
 use crate::node::Node;
-use crate::provenance::{Conflict, Ledger, Severity};
+use crate::provenance::{Conflict, Ledger, Op, Severity};
 use crate::report::{KitPackError, KitPackErrorKind, locate, pointer_of};
 use crate::ty::named_tables;
 use kit_diag::{Location, SourceMap};
@@ -86,39 +91,107 @@ impl Content {
             }
         }
         let order = self.order();
-        let violations = check_constraints(&CheckCx {
-            spec: &self.spec.eager,
-            pack: &pack,
-            history: &self.history,
-            ledger: self.ledger.as_ref(),
-            order: &order,
-        });
+        let members = |family: &str, key: &Key| self.has_member(family, key);
+        let violations = check_with(
+            &CheckCx {
+                spec: &self.spec.eager,
+                pack: &pack,
+                history: &self.history,
+                ledger: self.ledger.as_ref(),
+                order: &order,
+            },
+            &members,
+        );
         for (name, node) in pack.docs {
             if let Some(d) = self.docs.get_mut(&name) {
                 d.composed = Some(node);
             }
         }
-        violations
+        let mut errors: Vec<KitPackError> = violations
             .into_iter()
-            .map(|v| {
-                let state = match &v {
-                    Violation::DanglingRef { at, .. } => match at.first() {
-                        Some(Seg::Doc(doc)) => self.docs.get(doc),
-                        _ => None,
-                    },
-                    Violation::BudgetExceeded { .. } => None,
+            .map(|v| self.violation_error(v, None, self.ledger.as_ref(), sources))
+            .collect();
+        for name in self.spec.eager.docs.keys() {
+            if let Some((state, node)) = self
+                .docs
+                .get(name)
+                .and_then(|s| Some((s, s.composed.as_ref()?)))
+            {
+                errors.extend(self.rule_errors(name, state, node, self.ledger.as_ref(), sources));
+            }
+        }
+        errors
+    }
+
+    /// Tables of document `name`, composed as `node` from `state` with
+    /// writes in `ledger`, holding fewer or more rows than allowed.
+    pub(super) fn row_count_errors(
+        &self,
+        name: &str,
+        state: &DocState,
+        node: &Node,
+        ledger: Option<&Ledger>,
+        sources: &SourceMap,
+    ) -> Vec<KitPackError> {
+        let Some(spec) = self.spec.pack.docs.get(&state.spec) else {
+            return Vec::new();
+        };
+        row_counts(name, &spec.root, node)
+            .into_iter()
+            .map(|v| self.violation_error(v, Some(state), ledger, sources))
+            .collect()
+    }
+
+    /// The game's rules over document `name`, composed as `node` from
+    /// `state` with writes in `ledger`.
+    fn rule_errors(
+        &self,
+        name: &str,
+        state: &DocState,
+        node: &Node,
+        ledger: Option<&Ledger>,
+        sources: &SourceMap,
+    ) -> Vec<KitPackError> {
+        if self.options.rules.is_empty() {
+            return Vec::new();
+        }
+        let eager = |d: &str| {
+            self.spec
+                .eager
+                .docs
+                .contains_key(d)
+                .then(|| self.docs.get(d)?.composed.as_ref())
+                .flatten()
+        };
+        let cx = RuleCx {
+            doc: name,
+            spec: &state.spec,
+            node,
+            eager: &eager,
+        };
+        self.options
+            .rules
+            .iter()
+            .flat_map(|rule| rule.check(&cx))
+            .map(|finding| {
+                let mut at = vec![Seg::Doc(name.to_owned())];
+                at.extend(finding.at);
+                let v = Violation::Rule {
+                    at,
+                    message: finding.message,
                 };
-                self.violation_error(v, state, self.ledger.as_ref(), sources)
+                self.violation_error(v, Some(state), ledger, sources)
             })
             .collect()
     }
 
     /// References out of document `name` (a lazy document or a family
     /// member, which the post-merge pass does not see), composed as `node`
-    /// from `state` with writes in `ledger`, into the eager tables. Eager
-    /// documents are final after mount, so the check is exact; it waits
-    /// until every eager document composed, as the post-merge pass does.
-    pub(super) fn outgoing_refs(
+    /// from `state` with writes in `ledger`, into the eager tables, and the
+    /// game's rules over it. Eager documents are final after mount, so the
+    /// check is exact; it waits until every eager document composed, as
+    /// the post-merge pass does.
+    pub(super) fn outgoing_checks(
         &self,
         name: &str,
         state: &DocState,
@@ -135,27 +208,58 @@ impl Content {
         let named = named_tables(&self.spec.eager);
         let order = self.order();
         let docs = |d: &str| self.docs.get(d).and_then(|s| s.composed.as_ref());
-        dangling_refs(&named, name, &spec.root, node, &docs, &self.history, &order)
-            .into_iter()
-            .map(|v| self.violation_error(v, Some(state), ledger, sources))
-            .collect()
+        let members = |family: &str, key: &Key| self.has_member(family, key);
+        let mut errors: Vec<KitPackError> = dangling_refs(
+            &named,
+            &members,
+            name,
+            &spec.root,
+            node,
+            &docs,
+            &self.history,
+            &order,
+        )
+        .into_iter()
+        .map(|v| self.violation_error(v, Some(state), ledger, sources))
+        .collect();
+        errors.extend(self.rule_errors(name, state, node, ledger, sources));
+        errors
     }
 
-    /// [`Self::outgoing_refs`] of every document composed so far that the
-    /// post-merge pass does not see (a family loaded eagerly composes at
-    /// mount, possibly before the tables it references).
-    pub(super) fn composed_refs(&self, sources: &SourceMap) -> Vec<KitPackError> {
+    /// Whether family `family` has the member a reference spells `key` (its
+    /// file stem), read from the files mounted (root members and members
+    /// overlays added), never by composing one; `None` when `family` is no
+    /// family.
+    fn has_member(&self, family: &str, key: &Key) -> Option<bool> {
+        let Placement::EachFile { dir, ext, .. } = &self.spec.docs.get(family)?.placement else {
+            return None;
+        };
+        let [Atom::Str(stem)] = key.0.as_slice() else {
+            return Some(false);
+        };
+        // Placements never overlap, so the file has no other owner.
+        Some(self.docs.contains_key(&format!("{dir}/{stem}.{ext}")))
+    }
+
+    /// [`Self::outgoing_checks`] of every document composed so far that
+    /// the post-merge pass does not see (a family loaded eagerly composes
+    /// at mount, possibly before the tables it references).
+    pub(super) fn composed_checks(&self, sources: &SourceMap) -> Vec<KitPackError> {
         self.docs
             .iter()
             .filter_map(|(name, state)| Some((name, state, state.composed.as_ref()?)))
             .flat_map(|(name, state, node)| {
-                self.outgoing_refs(name, state, node, self.ledger.as_ref(), sources)
+                self.outgoing_checks(name, state, node, self.ledger.as_ref(), sources)
             })
             .collect()
     }
 
-    /// A violation as a located error, blamed on the pack that deleted the
-    /// target or, failing that, on the pack that wrote the reference.
+    /// A violation as a located error. A dangling reference whose target
+    /// a pack deleted is blamed on that pack; otherwise a violation is
+    /// blamed on the pack whose write last decided anything at, above or
+    /// below its path, and located where that pack's patch (else another,
+    /// else the root's files) spells the path. `state` is the document's
+    /// when it is not yet in [`Content`].
     fn violation_error(
         &self,
         v: Violation,
@@ -163,25 +267,34 @@ impl Content {
         ledger: Option<&Ledger>,
         sources: &SourceMap,
     ) -> KitPackError {
-        let pack = match &v {
-            Violation::DanglingRef { deleted_by, at, .. } => deleted_by
-                .as_ref()
-                .and_then(|p| PackId::new(p).ok())
-                .or_else(|| {
-                    let writer = ledger?.last_writer(at)?;
-                    self.writer(writer).cloned()
-                }),
-            Violation::BudgetExceeded { contributors, .. } => contributors
-                .iter()
-                .find_map(|c| c.writer.as_ref())
-                .and_then(|p| PackId::new(p).ok()),
-        };
-        let at = match (&v, state) {
-            (Violation::DanglingRef { at, .. }, Some(state)) => {
-                self.locate_in(state, ledger, at, sources)
+        let deleted_by = match &v {
+            Violation::DanglingRef { deleted_by, .. } => {
+                deleted_by.as_ref().and_then(|p| PackId::new(p).ok())
             }
             _ => None,
         };
+        let path = blamed_path(&v);
+        let writer = match &v {
+            // Rows a pack added or deleted change a count, not a field
+            // another pack edited inside a row.
+            Violation::RowCount { at, rows, min, .. } => {
+                let prefer = if *rows < *min as usize {
+                    Op::Delete
+                } else {
+                    Op::Add
+                };
+                ledger.and_then(|l| l.last_row_writer(at, prefer))
+            }
+            _ => path.as_deref().and_then(|p| ledger?.last_writer_within(p)),
+        };
+        let pack = deleted_by.or_else(|| self.writer(writer?).cloned());
+        let state = state.or_else(|| match path.as_deref()?.first()? {
+            Seg::Doc(doc) => self.docs.get(doc),
+            _ => None,
+        });
+        let at = state.zip(path.as_deref()).and_then(|(state, path)| {
+            self.locate_in(state, writer, ledger.is_some(), path, sources)
+        });
         let error = KitPackError::new(KitPackErrorKind::Constraint(v), at);
         match pack {
             Some(p) => error.in_pack(&p),
@@ -189,22 +302,30 @@ impl Content {
         }
     }
 
-    /// Where a path of the document composed from `state` is spelled: in
-    /// the patch of the pack that last wrote it (per `ledger`), else in a
-    /// later-to-earlier patch, else in the root's base files; `None` when
-    /// no file spells the whole path.
+    /// Where a path of the document composed from `state` is spelled:
+    /// when provenance is on (`blamed_by_ledger`) and no overlay is
+    /// blamed (`writer.is_none()`), in the root's base files alone so an
+    /// unrelated overlay patch is not pointed at; otherwise in the patch
+    /// of overlay `writer` (by position), else in a later-to-earlier
+    /// patch, else in the root's base files; `None` when no file spells
+    /// the whole path. Grid cells and set elements are spelled at their
+    /// grid or set.
     fn locate_in(
         &self,
         state: &DocState,
-        ledger: Option<&Ledger>,
+        writer: Option<u32>,
+        blamed_by_ledger: bool,
         path: &[Seg],
         sources: &SourceMap,
     ) -> Option<Location> {
         let root = &self.spec.pack.docs.get(&state.spec)?.root;
-        let writer = ledger
-            .and_then(|l| l.last_writer(path))
-            .map(|w| w as usize + 1);
-        let mut layers: Vec<_> = state.patches.iter().rev().collect();
+        let base_only = blamed_by_ledger && writer.is_none();
+        let writer = writer.map(|w| w as usize + 1);
+        let mut layers: Vec<_> = if base_only {
+            Vec::new()
+        } else {
+            state.patches.iter().rev().collect()
+        };
         layers.sort_by_key(|p| Some(p.layer) != writer);
         let patched = layers
             .into_iter()
@@ -213,9 +334,13 @@ impl Content {
             .base
             .values()
             .filter_map(|b| Some((b.file?, b.value.as_ref()?)));
+        let cut = path
+            .iter()
+            .position(|s| matches!(s, Seg::Cell(..) | Seg::Elem(_)))
+            .unwrap_or(path.len());
         let (file, pointer) = patched
             .chain(base)
-            .find_map(|(file, value)| spell(root, path, value).map(|p| (file, p)))?;
+            .find_map(|(file, value)| spell(root, &path[..cut], value).map(|p| (file, p)))?;
         Some(locate(sources, file, pointer))
     }
 
@@ -232,4 +357,31 @@ impl Content {
                 None => self.spec.docs.get(name).is_none_or(|e| !e.required),
             })
     }
+}
+
+/// The path a violation is about: where a reference was written, the
+/// largest string a pack wrote toward a budget (else the largest), the
+/// table or the rule's finding.
+fn blamed_path(v: &Violation) -> Option<Vec<Seg>> {
+    match v {
+        Violation::DanglingRef { at, key, .. } => Some(written_at(at, key)),
+        Violation::BudgetExceeded { contributors, .. } => contributors
+            .iter()
+            .find(|c| c.writer.is_some())
+            .or(contributors.first())
+            .map(|c| c.at.clone()),
+        Violation::RowCount { at, .. } | Violation::Rule { at, .. } => Some(at.clone()),
+    }
+}
+
+/// The path a reference at `at` to `key` was written at: a set holds its
+/// references as elements, each added by its own write, so a one-atom key
+/// names its element under `at`. A scalar reference has no element writes
+/// beneath it, so the extra segment finds the same writer there.
+fn written_at(at: &[Seg], key: &Key) -> Vec<Seg> {
+    let mut path = at.to_vec();
+    if let [atom] = key.0.as_slice() {
+        path.push(Seg::Elem(atom.clone()));
+    }
+    path
 }

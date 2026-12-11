@@ -334,3 +334,135 @@ fn every_gap_kind_is_a_real_gap() {
     );
     assert_eq!(err.kind.class(), ErrorClass::ShapeGap);
 }
+
+/// Issue #1: a string's character set is checked alike by the decoder and
+/// by the generated pattern, through the characters a regex class treats
+/// specially, set elements included, and generated values keep to it.
+#[test]
+fn a_charset_is_read_alike_by_the_decoder_and_the_schema() {
+    use kit_pack::ty::{Charset, FieldDef, Layout, StructTy, Ty};
+    let charset = Charset::ranges(['a'..='f', '0'..='3'])
+        .with_chars("]\\-^[ \u{7}")
+        .with_ranges(['\u{e9}'..='\u{ea}', '\u{1F600}'..='\u{1F601}']);
+    let text = || Ty::Str {
+        max_chars: 8,
+        charset: Some(charset.clone()),
+    };
+    let doc = DocSpec {
+        root: Ty::Struct(StructTy::of(vec![
+            ("name", FieldDef::opt(text())),
+            ("tags", FieldDef::opt(Ty::Set(Box::new(text())))),
+        ])),
+        floats: FloatPolicy::Disallow,
+        layout: Layout::File,
+    };
+    let none = BTreeSet::new();
+    let patch = jsonschema::draft202012::new(&patch_schema(&doc, &none)).expect("compiles");
+    let value = jsonschema::draft202012::new(&value_schema(&doc)).expect("compiles");
+    let samples = [
+        ("", true),
+        ("abc012", true),
+        ("]", true),
+        ("\\", true),
+        ("-", true),
+        ("^", true),
+        ("[", true),
+        ("a-f", true),
+        ("\u{7}", true),
+        ("\u{e9}\u{ea}", true),
+        ("\u{1F600}\u{1F601}", true),
+        ("g", false),
+        ("4", false),
+        ("A", false),
+        ("\u{8}", false),
+        ("\n", false),
+        ("_", false),
+        ("\u{eb}", false),
+        ("\u{1F602}", false),
+        ("abc\n", false),
+        ("b", true),
+        ("e", true),
+    ];
+    for (s, ok) in samples {
+        for v in [json!({ "name": s }), json!({ "tags": { "$add": [s] } })] {
+            let runtime = parse_doc_patch(&doc, &DocWire::File(v.clone()), &none);
+            assert_eq!(runtime.is_ok(), ok, "decoder on {s:?}: {:?}", runtime.err());
+            if !ok {
+                let kind = runtime.expect_err("refused").kind;
+                assert!(
+                    matches!(kind, PatchErrorKind::OutsideCharset(c) if !charset.contains(c)),
+                    "{kind:?}"
+                );
+            }
+            assert_eq!(patch.is_valid(&v), ok, "patch schema on {s:?}");
+        }
+        assert_eq!(
+            value.is_valid(&json!({ "name": s })),
+            ok,
+            "value schema on {s:?}"
+        );
+    }
+    let mut rng = seeded(7, FloatPolicy::Disallow, &none);
+    for _ in 0..200 {
+        let v = kit_pack::wire::encode(&doc.root, &rng.node(&doc.root));
+        assert!(value.is_valid(&v), "generated {v}");
+        let base = kit_pack::wire::Cx {
+            floats: FloatPolicy::Disallow,
+            mode: kit_pack::wire::Mode::Base,
+        };
+        let decoded = kit_pack::wire::decode(&doc.root, &v, &base);
+        assert!(decoded.is_ok(), "generated {v}: {:?}", decoded.err());
+    }
+    for empty in [Charset::chars(""), Charset::range('b'..='a')] {
+        let doc = DocSpec {
+            root: Ty::Struct(StructTy::of(vec![(
+                "name",
+                FieldDef::opt(Ty::Str {
+                    max_chars: 8,
+                    charset: Some(empty),
+                }),
+            )])),
+            floats: FloatPolicy::Disallow,
+            layout: Layout::File,
+        };
+        let spec = PackSpec {
+            docs: BTreeMap::from([("d".to_owned(), doc)]),
+            budgets: Vec::new(),
+        };
+        let err = kit_pack::ty::validate_spec(&spec).expect_err("refused");
+        assert_eq!(err.problem, kit_pack::ty::SpecProblem::EmptyCharset);
+    }
+}
+
+/// Each character a regex class treats specially is escaped wherever it
+/// lands (first, an endpoint, alone), and equal sets normalize alike.
+#[test]
+fn charset_patterns_escape_what_a_class_treats_specially() {
+    use kit_pack::schema::charset_pattern;
+    use kit_pack::ty::Charset;
+    for (charset, pattern) in [
+        (Charset::chars("]"), r"^[\]]*$"),
+        (Charset::chars("\\"), r"^[\\]*$"),
+        (Charset::chars("-"), r"^[\-]*$"),
+        (Charset::chars("^"), r"^[\^]*$"),
+        (Charset::chars("["), r"^[\[]*$"),
+        (Charset::chars("c-a"), r"^[\-ac]*$"),
+        (Charset::range('['..='^'), r"^[\[-\^]*$"),
+        (Charset::ranges(['a'..='c', 'b'..='e']), r"^[a-e]*$"),
+        (Charset::ranges(['a'..='e', 'b'..='c']), r"^[a-e]*$"),
+        (Charset::chars("ab").with_chars("c"), r"^[a-c]*$"),
+    ] {
+        assert_eq!(charset_pattern(&charset), pattern);
+        let regex = jsonschema::draft202012::new(&json!({"type": "string", "pattern": pattern}))
+            .expect("compiles");
+        for c in ['a', 'c', 'x', ']', '\\', '-', '^', '[', '_'] {
+            assert_eq!(
+                regex.is_valid(&json!(c.to_string())),
+                charset.contains(c),
+                "{pattern} on {c:?}"
+            );
+        }
+    }
+    assert_eq!(Charset::chars("ab"), Charset::range('a'..='b'));
+    assert_eq!(Charset::chars("ab").as_ranges(), [('a', 'b')]);
+}

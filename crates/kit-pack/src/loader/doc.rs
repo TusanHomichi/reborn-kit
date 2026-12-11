@@ -2,16 +2,18 @@
 //! the root's base files, then apply each overlay layer's patch in order.
 //! Mount, lazy requests and hot reload all compose through [`compose`].
 
+use super::locate::patch_error;
 use super::shorthand::{self, LayerCx};
 use crate::apply::{ApplyCx, History};
 use crate::compose::{DocPatch, DocWire, apply_doc, decode_added, decode_doc, parse_doc_patch};
 use crate::content::{Binding, Load};
 use crate::error::{PatchError, PatchErrorKind, SegRef};
+use crate::manifest::PackId;
 use crate::node::Node;
 use crate::provenance::{Conflict, Op, Recorder};
 use crate::report::{KitPackError, KitPackErrorKind, locate};
 use crate::source::RelPath;
-use crate::ty::{DocSpec, Layout};
+use crate::ty::{DocSpec, Layout, Ty};
 use kit_diag::{FileId, JsonPointer, SourceMap};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,6 +106,16 @@ impl DocState {
         }
     }
 
+    /// The layer that first added this document, when overlay `layer` adds
+    /// it too without ordering itself after that one: the root has no such
+    /// file, so `layer`'s file is read as a whole new document, and a
+    /// patch there is most likely missing its load order.
+    pub(crate) fn unordered_adder(&self, layer: usize) -> Option<usize> {
+        let first = self.patches.first()?;
+        let adds = self.patches.iter().any(|p| p.layer == layer && p.adds);
+        (self.base.is_empty() && adds && first.layer != layer).then_some(first.layer)
+    }
+
     /// What overlay `layer`'s files are to this document.
     pub(crate) fn role(&self, layer: usize) -> super::FileRole {
         let adds = self.patches.iter().any(|p| p.layer == layer && p.adds);
@@ -152,6 +164,8 @@ pub(crate) struct ComposeCx<'a> {
     pub(crate) bindings: Vec<&'a Binding>,
     /// Capabilities each layer holds (index = layer).
     pub(crate) caps: &'a [BTreeSet<String>],
+    /// Pack ids (index = layer).
+    pub(crate) ids: &'a [PackId],
     /// Asset layering as each layer saw it (index = layer).
     pub(crate) assets: &'a dyn Fn(usize) -> BTreeMap<RelPath, usize>,
     pub(crate) sources: &'a SourceMap,
@@ -184,7 +198,7 @@ pub(crate) fn compose<R: Recorder>(
                 layer: 0,
             });
         };
-        add_layer(cx, first, rec).map_err(failed(first.layer))?
+        add_layer(cx, state, first, rec).map_err(failed(first.layer))?
     } else {
         let Some(wire) = state.base_wire(cx.spec.layout) else {
             return Err(Failed {
@@ -205,7 +219,7 @@ pub(crate) fn compose<R: Recorder>(
     };
     for layer in layers {
         if layer.adds {
-            node = add_layer(cx, layer, rec).map_err(failed(layer.layer))?;
+            node = add_layer(cx, state, layer, rec).map_err(failed(layer.layer))?;
         } else {
             apply_layer(cx, layer, &mut node, history, rec, conflicts)
                 .map_err(failed(layer.layer))?;
@@ -219,14 +233,17 @@ pub(crate) fn compose<R: Recorder>(
 /// ordering itself after the first is an unordered conflict.
 fn add_layer<R: Recorder>(
     cx: &ComposeCx<'_>,
+    state: &DocState,
     layer: &LayerPatch,
     rec: &mut R,
 ) -> Result<Node, KitPackError> {
+    let adder = state.unordered_adder(layer.layer).map(|l| &cx.ids[l]);
     let node = added(
         cx.spec,
         &cx.bindings,
         layer,
         &cx.caps[layer.layer],
+        adder,
         cx.sources,
     )?;
     if R::ENABLED {
@@ -238,8 +255,30 @@ fn add_layer<R: Recorder>(
 
 /// A mod-added family member: the layer's one file decoded whole as a
 /// value the mod writes ([`decode_added`]), with no record for a
-/// shorthand to expand against.
+/// shorthand to expand against. When `adder` (see
+/// [`DocState::unordered_adder`]) added it first, a failure says the file
+/// was read as a new member for want of a load order.
 pub(crate) fn added(
+    spec: &DocSpec,
+    bindings: &[&Binding],
+    layer: &LayerPatch,
+    caps: &BTreeSet<String>,
+    adder: Option<&PackId>,
+    sources: &SourceMap,
+) -> Result<Node, KitPackError> {
+    whole_member(spec, bindings, layer, caps, sources).map_err(|e| match adder {
+        Some(added_by) => KitPackError {
+            kind: Box::new(KitPackErrorKind::UnorderedMemberPatch {
+                added_by: added_by.clone(),
+                cause: e.kind,
+            }),
+            ..e
+        },
+        None => e,
+    })
+}
+
+fn whole_member(
     spec: &DocSpec,
     bindings: &[&Binding],
     layer: &LayerPatch,
@@ -292,13 +331,7 @@ fn apply_layer<R: Recorder>(
         })?;
     }
     let wire = wire_of(cx.spec.layout, values);
-    let located = |e: PatchError| {
-        let file = DocState::file_for(&layer.files, &e).map(|f| f.file);
-        match file {
-            Some(file) => KitPackError::patch(cx.sources, file, &e),
-            None => KitPackError::from(KitPackErrorKind::Patch(e.kind)),
-        }
-    };
+    let located = |e: PatchError| located(cx.sources, &cx.spec.root, layer, e);
     let parsed = parse_doc_patch(cx.spec, &wire, caps).map_err(located)?;
     let mut apply_cx = ApplyCx {
         mod_ix: u32::try_from(layer.layer - 1).unwrap_or(u32::MAX),
@@ -310,6 +343,20 @@ fn apply_layer<R: Recorder>(
         path: vec![SegRef::Doc(cx.name)],
     };
     apply_doc(cx.spec, node, &parsed, &mut apply_cx).map_err(located)
+}
+
+/// An engine error in one of `layer`'s patch files, located where that file
+/// spells its path (the merged-directory member it names, else the first).
+pub(crate) fn located(
+    sources: &SourceMap,
+    root: &Ty,
+    layer: &LayerPatch,
+    error: PatchError,
+) -> KitPackError {
+    match DocState::file_for(&layer.files, &error) {
+        Some(f) => patch_error(sources, root, f.file, &f.value, &error),
+        None => KitPackErrorKind::Patch(error.kind).into(),
+    }
 }
 
 /// The engine's wire form for one layer's patch values.
@@ -341,13 +388,8 @@ pub(crate) fn shape_check(
             (m.clone(), v)
         })
         .collect();
-    parse_doc_patch(spec, &wire_of(spec.layout, values), caps).map_err(|e| {
-        let file = DocState::file_for(&layer.files, &e).map(|f| f.file);
-        match file {
-            Some(file) => KitPackError::patch(sources, file, &e),
-            None => KitPackError::from(KitPackErrorKind::Patch(e.kind)),
-        }
-    })
+    parse_doc_patch(spec, &wire_of(spec.layout, values), caps)
+        .map_err(|e| located(sources, &spec.root, layer, e))
 }
 
 /// Removes `binding`'s keys where its codec reads them: the root object,

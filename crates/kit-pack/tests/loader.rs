@@ -71,7 +71,7 @@ fn mount_parses_each_file_once_and_leaves_lazy_documents_unread() {
     assert!(content.get("maps/cave.json").is_none());
     assert_eq!(
         file_value(content.value("items"))[1],
-        json!({"id": 2, "name": "Rope", "price": 6})
+        json!({"id": 2, "name": "Rope", "price": 6, "bundle": [3]})
     );
     content
         .doc("maps/cave.json", &mut sources)
@@ -250,6 +250,51 @@ fn engine_errors_are_located_in_the_file_that_caused_them() {
         "{}",
         report.render(&sources)
     );
+}
+
+#[test]
+fn deleting_an_unknown_key_is_located_at_its_delete_element() {
+    let mut sources = SourceMap::new();
+    let root = open(root_source(), &mut sources);
+    let mods = open(
+        overlay(
+            "prune",
+            json!({}),
+            &[
+                ("patches/data/items.json", "{\n  \"$delete\": [3, 77]\n}"),
+                (
+                    "patches/data/dialogue/inn.json",
+                    "{\"$delete\": [\n  \"rest\",\n  \"bye\"]}",
+                ),
+            ],
+        ),
+        &mut sources,
+    );
+    let report = check(
+        &content_spec(),
+        &[&root, &mods],
+        &LoadOptions::default(),
+        &mut sources,
+    );
+    let unknown: Vec<String> = report
+        .errors
+        .iter()
+        .filter(|e| {
+            matches!(
+                &*e.kind,
+                KitPackErrorKind::Patch(PatchErrorKind::UnknownDeleteKey)
+            )
+        })
+        .map(|e| e.pointer())
+        .collect();
+    assert_eq!(unknown, ["/$delete/1", "/$delete/1"], "{report:?}");
+    let rendered = report.render(&sources);
+    for at in [
+        "prune/patches/data/items.json:2:18",
+        "prune/patches/data/dialogue/inn.json:3:3",
+    ] {
+        assert!(rendered.contains(at), "{at} in {rendered}");
+    }
 }
 
 #[test]

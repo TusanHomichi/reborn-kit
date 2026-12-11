@@ -186,7 +186,8 @@ fn cartridge_v2_entries_resolve_without_new_pack_surprises() {
     let candidates: Vec<Candidate> = mods.iter().cloned().map(Candidate::Valid).collect();
     let plan = resolve(
         &ResolveInput {
-            default_root: Some(root),
+            roots: std::slice::from_ref(root),
+            default_root: Some(&root.id),
             candidates: &candidates,
             entries: &loaded.settings.mods.entries,
         },
@@ -277,11 +278,57 @@ fn native_pack_order_becomes_a_root_and_explicit_entries() {
 }
 
 #[test]
-fn native_unresolvable_or_repeated_pack_order_is_set_aside() {
+fn native_names_no_discovered_pack_has_are_kept_not_refused() {
+    let (_dir, path) = write(&NATIVE_V1.replace(
+        r#"["core-sim", "packs/lantern-quest", "night-market"]"#,
+        r#"["lost-root", "packs/deleted-pack", "gone-mod", "night-market"]"#,
+    ));
+    let loaded = load::<NativeSettings>(&path, &native_context());
+    assert!(
+        matches!(loaded.notices[..], [Notice::Migrated { from: 1, .. }]),
+        "{:?}",
+        loaded.notices
+    );
+    let mods = &loaded.settings.mods;
+    assert_eq!(mods.root, Some(id("lost-root")), "kept for the resolver");
+    assert_eq!(
+        mods.entries,
+        entries(&[
+            ("gone-mod", true),
+            ("night-market", true),
+            ("lantern-quest", false),
+            ("unused-pack", false)
+        ])
+    );
+    assert_eq!(
+        loaded.settings.game.extra_packs,
+        [PathBuf::from("packs/deleted-pack")],
+        "a path is a place to look, never an id"
+    );
+}
+
+#[test]
+fn a_native_file_written_before_extra_packs_loads_as_none() {
+    let (_dir, path) = write(
+        r#"{"format_version": 2, "mods": {"root": "core-sim", "entries": []},
+            "game": {"graphics": {"fullscreen": false, "aspect": "keep"}, "audio": {"volume": 50}}}"#,
+    );
+    let loaded = load::<NativeSettings>(&path, &native_context());
+    assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+    assert!(loaded.settings.game.extra_packs.is_empty());
+    assert_eq!(loaded.settings.game.audio.volume, 50);
+}
+
+#[test]
+fn native_blank_repeated_or_misplaced_pack_order_is_set_aside() {
     for bad in [
-        NATIVE_V1.replace("packs/lantern-quest", "packs/deleted-pack"),
         NATIVE_V1.replace("\"night-market\"]", "\"lantern-quest\"]"),
+        NATIVE_V1.replace("\"night-market\"]", "\"night-market\", \" \"]"),
+        NATIVE_V1.replace("\"night-market\"]", "\"gone-mod\", \"gone-mod\"]"),
+        NATIVE_V1.replace("\"night-market\"]", "\"old/path\", \"old/path\"]"),
+        NATIVE_V1.replace("\"night-market\"]", "\"sandbox\"]"),
         NATIVE_V1.replace("\"core-sim\", ", ""),
+        NATIVE_V1.replace("\"core-sim\", ", "\"lost-root\", \"lost-root\", "),
     ] {
         let (_dir, path) = write(&bad);
         let loaded = load::<NativeSettings>(&path, &native_context());

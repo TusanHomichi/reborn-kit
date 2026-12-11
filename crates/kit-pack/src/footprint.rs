@@ -14,17 +14,27 @@
 //! is recorded by its always-writable part (composition restores read-only
 //! and capability fields from the base), so two writes found identical
 //! here ([`ConflictKind::RedundantIdenticalWrite`]) may differ once
-//! composed. Refuse that kind only after composing. What depends on the
-//! base is left out: removing a record or set element that an earlier pack
-//! added, replaced or removed (composition decides whether it is still
-//! there), and shorthand expansions (the loader expands them against the
-//! record).
+//! composed. Refuse that kind only after composing.
+//!
+//! A record or set element counts as present when no earlier write
+//! decided it (the base alone does), or when the latest earlier write was
+//! at exactly its path and proved it exists: an addition, or an edit or
+//! whole replacement of that record (both fail on an absent one). A
+//! removal of something present is recorded; what an earlier pack removed,
+//! or what a write above it replaced wholesale, is left out, because only
+//! composition knows whether it is still there. Shorthand expansions are
+//! left out too (the loader expands them against the record).
+//!
+//! The same presence rule finds one error before the base is read: adding
+//! a record that an earlier pack added (and nothing removed since) fails
+//! with [`PatchErrorKind::AddExisting`] whatever the base holds, ordered
+//! or not, identical or not. [`record_doc`] returns those errors.
 //!
 //! [`ConflictKind::RedundantIdenticalWrite`]: crate::provenance::ConflictKind::RedundantIdenticalWrite
 
 use crate::apply::writable_part;
 use crate::compose::DocPatch;
-use crate::error::{SegRef, owned_path};
+use crate::error::{PatchError, PatchErrorKind, Seg, SegRef, owned_path};
 use crate::node::Node;
 use crate::patch::{Patch, TablePatch};
 use crate::provenance::{Ledger, Op, Recorder};
@@ -33,24 +43,39 @@ use std::collections::BTreeSet;
 
 /// Records into `ledger` every write the mod at load position `mod_ix`
 /// makes to document `doc` through `patch`, whatever the base holds (see
-/// the module notes for what is left out).
-pub fn record_doc(spec: &DocSpec, doc: &str, patch: &DocPatch, mod_ix: u32, ledger: &mut Ledger) {
+/// the module notes for what is left out), and returns the errors its
+/// composition certainly raises: additions of records an earlier pack
+/// added, each at the path composition reports (inside the document,
+/// under the merged-directory file that spells it).
+pub fn record_doc(
+    spec: &DocSpec,
+    doc: &str,
+    patch: &DocPatch,
+    mod_ix: u32,
+    ledger: &mut Ledger,
+) -> Vec<PatchError> {
     let none = BTreeSet::new();
     let mut walk = Walk {
         ledger,
         mod_ix,
         path: vec![SegRef::Doc(doc)],
         none: &none,
+        errors: Vec::new(),
     };
     match (patch, &spec.root) {
         (DocPatch::File(p), root) => walk.patch(root, p),
         (DocPatch::Dir(files), Ty::Table(t)) => {
-            for tp in files.values() {
+            for (file, tp) in files {
+                let from = walk.errors.len();
                 walk.table(t, tp);
+                for e in &mut walk.errors[from..] {
+                    e.path.insert(0, Seg::File(file.clone()));
+                }
             }
         }
         (DocPatch::Dir(_), _) => {}
     }
+    walk.errors
 }
 
 struct Walk<'p, 'l> {
@@ -59,6 +84,8 @@ struct Walk<'p, 'l> {
     path: Vec<SegRef<'p>>,
     /// No capabilities: the part of a value every pack may write.
     none: &'l BTreeSet<String>,
+    /// Errors composition certainly raises.
+    errors: Vec<PatchError>,
 }
 
 fn strip(ty: &Ty) -> &Ty {
@@ -75,12 +102,22 @@ impl<'p> Walk<'p, '_> {
 
     /// Whether the record or element at the current path is present as
     /// far as the base alone decides: no earlier write here or above, or
-    /// an earlier pack added it. A removal of something absent fails or
-    /// is a redundant delete when composed, never a write.
+    /// the latest one proved it exists (see the module notes). A removal
+    /// of something absent fails or is a redundant delete when composed,
+    /// never a write.
     fn present(&self) -> bool {
         match self.ledger.decided(&owned_path(&self.path)) {
             None => true,
-            Some((exact, rec)) => exact && matches!(rec.op, Op::Add | Op::ElemAdd),
+            Some((exact, rec)) => exact && proves_presence(rec.op),
+        }
+    }
+
+    /// The pack that added the record at the current path, when that
+    /// addition is the latest write deciding it: adding it again fails.
+    fn added_by(&self) -> Option<u32> {
+        match self.ledger.decided(&owned_path(&self.path)) {
+            Some((true, rec)) if rec.op == Op::Add => Some(rec.mod_ix),
+            _ => None,
         }
     }
 
@@ -154,10 +191,23 @@ impl<'p> Walk<'p, '_> {
         for (key, row) in &tp.add {
             if let Some(row_ty) = t.row_ty(key) {
                 self.path.push(SegRef::Key(key));
+                if let Some(by) = self.added_by() {
+                    let kind = PatchErrorKind::AddExisting { added_by: Some(by) };
+                    let mut at: Vec<Seg> = owned_path(&self.path[1..]);
+                    at.insert(at.len() - 1, Seg::Directive("$add"));
+                    self.errors.push(PatchError { path: at, kind });
+                }
                 let part = writable_part(row_ty, row, self.none);
                 self.write(Op::Add, Some(&part));
                 self.path.pop();
             }
         }
     }
+}
+
+/// Whether a write at exactly a record's or element's path shows it
+/// exists afterwards: an addition creates it, and an edit or a whole
+/// replacement of it fails when it is absent.
+const fn proves_presence(op: Op) -> bool {
+    matches!(op, Op::Add | Op::ElemAdd | Op::Replace | Op::Set)
 }

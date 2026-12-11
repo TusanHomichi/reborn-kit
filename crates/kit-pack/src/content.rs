@@ -8,8 +8,8 @@
 
 use crate::codec::ShorthandCodec;
 use crate::source::RelPath;
-use crate::ty::{Layout, PackSpec, SpecError, StructTy, Ty, named_tables, validate_spec};
-use std::collections::BTreeMap;
+use crate::ty::{Layout, PackSpec, SpecError, StructTy, Ty, named_tables, validate_spec_with};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -76,6 +76,10 @@ pub struct DocEntry {
     pub load: Load,
     /// Whether every root pack must supply it.
     pub required: bool,
+    /// Whether patching it (or adding a member to it) changes only what the
+    /// player sees, never game state: such a patch keeps vanilla saves
+    /// ([`crate::saves::save_plan`]).
+    pub presentation: bool,
 }
 
 /// A codec bound to a site, resolved against the spec.
@@ -128,6 +132,11 @@ pub enum ContentSpecError {
     CodecWritesUnknown(&'static str),
     /// Only a family ([`Placement::EachFile`]) can be opened to new members.
     NotAFamily(String),
+    /// A builder call names no placed document.
+    UnknownDoc(String),
+    /// A family shares its name with a named table, so a reference to the
+    /// name could mean either.
+    AmbiguousRefTarget(String),
 }
 
 impl fmt::Display for ContentSpecError {
@@ -165,6 +174,7 @@ pub struct ContentSpecBuilder {
     sites: Vec<(Site, Arc<dyn ShorthandCodec>)>,
     extra_dirs: Vec<Result<RelPath, String>>,
     open: Vec<String>,
+    presentation: Vec<String>,
 }
 
 impl ContentSpec {
@@ -177,6 +187,7 @@ impl ContentSpec {
             sites: Vec::new(),
             extra_dirs: Vec::new(),
             open: Vec::new(),
+            presentation: Vec::new(),
         }
     }
 
@@ -243,6 +254,7 @@ impl ContentSpecBuilder {
                 placement: f(p),
                 load: Load::Eager,
                 required: true,
+                presentation: false,
             })
             .map_err(|_| path.to_owned());
         self.docs.insert(doc.to_owned(), entry);
@@ -285,6 +297,16 @@ impl ContentSpecBuilder {
         self
     }
 
+    /// Marks `doc` (a document or a whole family) presentation only: the
+    /// game promises that what it holds never changes game state, so a
+    /// pack that only patches it, or adds members to it, keeps vanilla
+    /// saves like an art-only pack.
+    #[must_use]
+    pub fn presentation_only(mut self, doc: &str) -> Self {
+        self.presentation.push(doc.to_owned());
+        self
+    }
+
     /// Loads `doc` on first request instead of at mount.
     #[must_use]
     pub fn lazy(mut self, doc: &str) -> Self {
@@ -324,15 +346,32 @@ impl ContentSpecBuilder {
     ///
     /// The first inconsistency found.
     pub fn build(self) -> Result<ContentSpec, ContentSpecError> {
-        validate_spec(&self.pack).map_err(ContentSpecError::Spec)?;
         let mut docs = BTreeMap::new();
         for (name, entry) in self.docs {
             docs.insert(name, entry.map_err(ContentSpecError::BadPath)?);
+        }
+        let families: BTreeSet<String> = docs
+            .iter()
+            .filter(|(_, e)| matches!(e.placement, Placement::EachFile { .. }))
+            .map(|(n, _)| n.clone())
+            .collect();
+        validate_spec_with(&self.pack, &families).map_err(ContentSpecError::Spec)?;
+        if let Some(name) = named_tables(&self.pack)
+            .keys()
+            .find(|t| families.contains(**t))
+        {
+            return Err(ContentSpecError::AmbiguousRefTarget((*name).to_owned()));
         }
         for name in self.open {
             match docs.get_mut(&name).map(|e| &mut e.placement) {
                 Some(Placement::EachFile { open, .. }) => *open = true,
                 _ => return Err(ContentSpecError::NotAFamily(name)),
+            }
+        }
+        for name in self.presentation {
+            match docs.get_mut(&name) {
+                Some(entry) => entry.presentation = true,
+                None => return Err(ContentSpecError::UnknownDoc(name)),
             }
         }
         let extra_dirs = self

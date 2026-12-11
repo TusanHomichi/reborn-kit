@@ -126,7 +126,7 @@ impl Content {
             // An eager table changed: the post-merge pass and every
             // composed document referencing into it see it again.
             let mut errors = self.constraints(sources);
-            errors.extend(self.composed_refs(sources));
+            errors.extend(self.composed_checks(sources));
             if !errors.is_empty() {
                 result = Err(Report { errors });
             }

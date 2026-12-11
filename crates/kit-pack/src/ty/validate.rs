@@ -13,6 +13,8 @@ struct V<'a> {
     floats: FloatPolicy,
     at: Vec<String>,
     tables: &'a BTreeSet<(String, KeyTy)>,
+    /// Document families a reference may name (placed by a content spec).
+    families: &'a BTreeSet<String>,
 }
 
 impl V<'_> {
@@ -25,6 +27,9 @@ impl V<'_> {
 
     fn check(&mut self, ty: &Ty) -> Result<(), SpecError> {
         match ty {
+            Ty::Str {
+                charset: Some(c), ..
+            } if c.is_empty() => Err(self.fail(SpecProblem::EmptyCharset)),
             Ty::Bool | Ty::Str { .. } | Ty::Any => Ok(()),
             Ty::Int { min, max } => {
                 if *min < -SAFE_INT || *max > SAFE_INT || min > max {
@@ -65,7 +70,9 @@ impl V<'_> {
                 Ok(())
             }
             Ty::Ref { table, key } => {
-                if !self.tables.contains(&(table.clone(), key.clone())) {
+                let member = self.families.contains(table)
+                    && matches!(key.0.as_slice(), [AtomTy::Str { .. }]);
+                if !member && !self.tables.contains(&(table.clone(), key.clone())) {
                     return Err(self.fail(SpecProblem::BadTableName));
                 }
                 Ok(())
@@ -134,6 +141,9 @@ impl V<'_> {
                 return Err(self.fail(SpecProblem::BadFieldName));
             }
             self.at.push(name.clone());
+            if !f.required && unrestorable(&f.ty) {
+                return Err(self.fail(SpecProblem::UnwritableInOptional));
+            }
             self.check(&f.ty)?;
             if let Some(default) = &f.default {
                 self.check_default(&f.ty, default)?;
@@ -157,6 +167,9 @@ impl V<'_> {
     }
 
     fn check_table(&mut self, t: &TableSpec) -> Result<(), SpecError> {
+        if t.max_rows.is_some_and(|max| max < t.min_rows) {
+            return Err(self.fail(SpecProblem::BadRowCount));
+        }
         let key_ok = !t.key.0.is_empty()
             && t.key.0.iter().all(|a| match a {
                 AtomTy::Int { digits } => (1..=15).contains(digits),
@@ -216,12 +229,22 @@ impl V<'_> {
     }
 }
 
-/// Validates a spec.
+/// Validates a spec: every reference names a table with its key grammar.
 ///
 /// # Errors
 ///
 /// The first rule the spec breaks.
 pub fn validate_spec(spec: &PackSpec) -> Result<(), SpecError> {
+    validate_spec_with(spec, &BTreeSet::new())
+}
+
+/// [`validate_spec`], where a reference may also name one of `families`
+/// (the content spec's [`Placement::EachFile`](crate::content::Placement)
+/// documents) with a single string key: the member's file stem.
+pub(crate) fn validate_spec_with(
+    spec: &PackSpec,
+    families: &BTreeSet<String>,
+) -> Result<(), SpecError> {
     let named = named_tables(spec);
     let mut seen = BTreeSet::new();
     let mut count = 0;
@@ -249,32 +272,62 @@ pub fn validate_spec(spec: &PackSpec) -> Result<(), SpecError> {
             floats: doc.floats,
             at: vec![name.clone()],
             tables: &tables,
+            families,
         };
         v.check(&doc.root)?;
         seen.insert(name);
     }
     for b in &spec.budgets {
-        let Some(loc) = named.get(b.table.as_str()) else {
+        if b.parts.is_empty() {
             return Err(SpecError {
-                at: vec![b.table.clone()],
-                problem: SpecProblem::BadTableName,
+                at: vec![b.name.clone()],
+                problem: SpecProblem::BadBudget,
             });
-        };
-        let field_is_str = match &loc.ty.rows {
-            Rows::Uniform(Ty::Struct(st)) => st
-                .fields
-                .get(&b.field)
-                .is_some_and(|f| matches!(f.ty, Ty::Str { .. })),
-            _ => false,
-        };
-        if !field_is_str {
-            return Err(SpecError {
-                at: vec![b.table.clone(), b.field.clone()],
-                problem: SpecProblem::BadTableName,
-            });
+        }
+        for part in &b.parts {
+            let Some(loc) = named.get(part.table.as_str()) else {
+                return Err(SpecError {
+                    at: vec![b.name.clone(), part.table.clone()],
+                    problem: SpecProblem::BadTableName,
+                });
+            };
+            let leaf = match &loc.ty.rows {
+                Rows::Uniform(row) => measured(row, &part.path),
+                Rows::BySlot(_) => None,
+            };
+            if !matches!(leaf, Some(Ty::Str { .. })) {
+                let mut at = vec![b.name.clone(), part.table.clone()];
+                at.extend(part.path.iter().cloned());
+                return Err(SpecError {
+                    at,
+                    problem: SpecProblem::BadBudget,
+                });
+            }
         }
     }
     Ok(())
+}
+
+/// The type a budget measures at `path` from a row of type `row`: struct
+/// fields by name, through nullable values, nested tables (uniform rows),
+/// lists and sets.
+fn measured<'t>(row: &'t Ty, path: &[String]) -> Option<&'t Ty> {
+    fn through(ty: &Ty) -> Option<&Ty> {
+        match ty {
+            Ty::Nullable(inner) | Ty::Set(inner) | Ty::List { item: inner, .. } => through(inner),
+            Ty::Table(t) => match &t.rows {
+                Rows::Uniform(row) => through(row),
+                Rows::BySlot(_) => None,
+            },
+            ty => Some(ty),
+        }
+    }
+    let mut ty = through(row)?;
+    for field in path {
+        let Ty::Struct(st) = ty else { return None };
+        ty = through(&st.fields.get(field)?.ty)?;
+    }
+    Some(ty)
 }
 
 fn count_names(spec: &PackSpec, count: &mut usize) {
@@ -308,6 +361,27 @@ fn has_unwritable(ty: &Ty) -> bool {
             Rows::Uniform(row) => has_unwritable(row),
             Rows::BySlot(classes) => classes.iter().any(|c| has_unwritable(&c.row)),
         },
+        _ => false,
+    }
+}
+
+/// Whether a complete value of `ty` written by a patch needs a field some
+/// mod may not write: a required read-only or capability field without a
+/// default, directly or inside a required struct or union field. Nullable
+/// values are refused whole ([`SpecProblem::UnwritableInNullable`]).
+fn unrestorable(ty: &Ty) -> bool {
+    let fields = |st: &StructTy| {
+        st.fields.values().any(|f| {
+            f.required
+                && match f.access {
+                    Access::Write => unrestorable(&f.ty),
+                    Access::ReadOnly | Access::Capability(_) => f.default.is_none(),
+                }
+        })
+    };
+    match ty {
+        Ty::Struct(st) => fields(st),
+        Ty::Union(u) => u.variants.values().any(fields),
         _ => false,
     }
 }

@@ -8,20 +8,20 @@ pub mod settings;
 
 use kit_diag::SourceMap;
 use kit_pack::content::ContentSpec;
-use kit_pack::discovery::{DiscoveryEntry, IgnoredReason, OpenPack, discover_mods};
+use kit_pack::discovery::{DiscoveryEntry, IgnoredReason, OpenPack, ScanPath, discover};
 use kit_pack::key::KeyTy;
 use kit_pack::loader::{Content, LoadOptions, load};
 use kit_pack::manifest::GameExt;
 use kit_pack::num::FloatPolicy;
-use kit_pack::report::{KitPackError, Report};
+use kit_pack::report::Report;
 use kit_pack::resolver::{
-    Candidate, ModEntry, ModInfo, PlanStatus, ResolveInput, ResolvedPlan, Strategy, resolve,
+    Candidate, ModInfo, PlanStatus, ResolveInput, ResolvedPlan, Strategy, resolve,
 };
 use kit_pack::source::ContainerFormat;
 use kit_pack::ty::{DocSpec, Encoding, FieldDef, Layout, PackSpec, Rows, StructTy, TableSpec, Ty};
+use kit_settings::ModSettings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
 
 /// The game's `mod.json` block (`"native": { ... }`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -49,7 +49,10 @@ pub struct Npc {
 const ID: u8 = 32;
 
 fn str_ty(max_chars: u32) -> Ty {
-    Ty::Str { max_chars }
+    Ty::Str {
+        max_chars,
+        charset: None,
+    }
 }
 
 fn reference(table: &str) -> Ty {
@@ -67,6 +70,8 @@ fn by_id(name: &str, row: StructTy) -> Ty {
         rows: Rows::Uniform(Ty::Struct(row)),
         add: true,
         delete: true,
+        min_rows: 0,
+        max_rows: None,
     }))
 }
 
@@ -145,48 +150,49 @@ pub struct Mounted {
     pub content: Option<Content>,
     /// Every load error, when the plan was ready and a pack failed.
     pub report: Option<Report>,
-    /// `mods/` entries that are not packs at all.
+    /// Scanned entries that are not packs at all.
     pub ignored: Vec<(String, IgnoredReason)>,
 }
 
-/// Discovers `mods_dir`, resolves the player's `entries` against `root`,
-/// and loads the plan. The game's mount and the offline checker are this
-/// one function, so they cannot disagree.
-///
-/// # Errors
-///
-/// Only when `mods_dir` exists but cannot be listed; every pack's own
-/// failure is reported in the plan or the report.
+/// Discovers every place in `places` (`mods/` and the settings' extra
+/// packs, [`settings::NativeSettings::scan_paths`]), resolves the player's
+/// `mods` against every root the game ships (`roots`, the default first:
+/// the player's root override picks another), and loads the plan. The
+/// game's mount and the offline checker are this one function, so they
+/// cannot disagree. Every failure, a place that cannot be read included,
+/// is a row of the plan or an error of the report.
 pub fn mount(
     spec: &ContentSpec,
-    root: &OpenPack<NativeExt>,
-    mods_dir: &Path,
+    roots: &[&OpenPack<NativeExt>],
+    places: &[ScanPath],
     containers: &[&dyn ContainerFormat],
-    entries: &[ModEntry],
+    mods: &ModSettings,
     sources: &mut SourceMap,
-) -> Result<Mounted, KitPackError> {
+) -> Mounted {
     let mut packs = Vec::new();
     let mut candidates = Vec::new();
     let mut ignored = Vec::new();
-    for entry in discover_mods::<NativeExt>(mods_dir, containers, sources)? {
+    for entry in discover::<NativeExt>(places, containers, sources) {
         match entry {
             DiscoveryEntry::Pack(pack) => {
                 candidates.push(Candidate::Valid(ModInfo::of(&pack)));
                 packs.push(pack);
             }
-            DiscoveryEntry::Invalid { label, error } => candidates.push(Candidate::Invalid {
+            DiscoveryEntry::Invalid { label, id, error } => candidates.push(Candidate::Invalid {
                 source: label,
+                id,
                 error,
             }),
             DiscoveryEntry::Ignored { label, reason } => ignored.push((label, reason)),
         }
     }
-    let root_info = ModInfo::of(root);
+    let root_infos: Vec<ModInfo> = roots.iter().map(|r| ModInfo::of(r)).collect();
     let plan = resolve(
         &ResolveInput {
-            default_root: Some(&root_info),
+            roots: &root_infos,
+            default_root: mods.root.as_ref().or(root_infos.first().map(|r| &r.id)),
             candidates: &candidates,
-            entries,
+            entries: &mods.entries,
         },
         Strategy::MinimalDisplacement,
     );
@@ -196,7 +202,9 @@ pub fn mount(
             .load_order
             .iter()
             .map(|id| {
-                std::iter::once(root)
+                roots
+                    .iter()
+                    .copied()
                     .chain(&packs)
                     .find(|p| p.manifest.id == *id)
                     .expect("the plan names discovered packs only")
@@ -207,10 +215,10 @@ pub fn mount(
             Err(r) => report = Some(r),
         }
     }
-    Ok(Mounted {
+    Mounted {
         plan,
         content,
         report,
         ignored,
-    })
+    }
 }

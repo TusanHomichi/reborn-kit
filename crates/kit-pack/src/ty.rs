@@ -26,10 +26,13 @@ pub enum Ty {
         /// Largest value.
         max: f64,
     },
-    /// String of at most `max_chars` Unicode scalar values.
+    /// String of at most `max_chars` Unicode scalar values, each in
+    /// `charset` when one is given.
     Str {
         /// Character limit.
         max_chars: u32,
+        /// The characters allowed; `None` allows any.
+        charset: Option<Charset>,
     },
     /// One of a closed set of strings.
     Enum(Vec<String>),
@@ -247,6 +250,11 @@ pub struct TableSpec {
     pub add: bool,
     /// Whether `$delete` is allowed.
     pub delete: bool,
+    /// Fewest rows the composed table may hold.
+    pub min_rows: u32,
+    /// Most rows the composed table may hold; `None` for no limit (equal
+    /// to `min_rows` for an exact count).
+    pub max_rows: Option<u32>,
 }
 
 impl TableSpec {
@@ -310,19 +318,42 @@ pub struct DocSpec {
     pub layout: Layout,
 }
 
-/// Cross-record aggregate byte budget: the summed UTF-8 length of `field`
-/// over every record of `table`, plus `per_record` for each record holding
-/// the field, must not exceed `max_bytes`.
+/// A byte budget over strings in eagerly loaded tables: the summed UTF-8
+/// length of every string its parts reach, plus each part's `per_value`
+/// for each string, must not exceed `max_bytes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Budget {
-    /// Table name.
-    pub table: String,
-    /// String field measured.
-    pub field: String,
-    /// Bytes added per contributing record (pointer, terminator).
-    pub per_record: u64,
+    /// Name reported when the budget is exceeded.
+    pub name: String,
+    /// What counts toward it.
+    pub parts: Vec<BudgetPart>,
     /// Limit.
     pub max_bytes: u64,
+}
+
+/// The strings one table contributes to a [`Budget`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetPart {
+    /// Named table whose rows are measured.
+    pub table: String,
+    /// Field names from a row to the measured strings. A nested table,
+    /// list or set reached along the way counts each of its rows, items
+    /// or elements.
+    pub path: Vec<String>,
+    /// Bytes added per string measured (pointer, terminator).
+    pub per_value: u64,
+}
+
+impl BudgetPart {
+    /// The strings of field `field` of every row of `table`.
+    #[must_use]
+    pub fn field(table: &str, field: &str, per_value: u64) -> Self {
+        Self {
+            table: table.to_owned(),
+            path: vec![field.to_owned()],
+            per_value,
+        }
+    }
 }
 
 /// Everything declarative a game tells the engine.
@@ -426,9 +457,103 @@ pub enum SpecProblem {
     /// A read-only or capability field inside a nullable value: a mod could
     /// null it, and writing it back would need the field it may not write.
     UnwritableInNullable,
+    /// An optional field whose value needs a field a mod may not write (a
+    /// required read-only or capability field with no declared default):
+    /// a mod could `$unset` it, and no `$replace` could write it back.
+    UnwritableInOptional,
     /// A declared default that does not decode as its field's type.
     BadDefault,
+    /// A string character set that holds no character (a pattern of an
+    /// empty class is not portable across regex engines).
+    EmptyCharset,
+    /// A table whose fewest rows exceed its most.
+    BadRowCount,
+    /// A budget with no parts, or a part whose path does not lead from a
+    /// row to strings.
+    BadBudget,
 }
 
 mod validate;
 pub use validate::validate_spec;
+pub(crate) use validate::validate_spec_with;
+
+/// The characters a [`Ty::Str`] may hold: inclusive ranges, kept sorted
+/// and merged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Charset(Vec<(char, char)>);
+
+impl Charset {
+    /// Every character of the inclusive `ranges` (a reversed range holds
+    /// none).
+    #[must_use]
+    pub fn ranges(ranges: impl IntoIterator<Item = std::ops::RangeInclusive<char>>) -> Self {
+        Self(Vec::new()).with_ranges(ranges)
+    }
+
+    /// Every character of the inclusive `range`.
+    #[must_use]
+    pub fn range(range: std::ops::RangeInclusive<char>) -> Self {
+        Self::ranges(std::iter::once(range))
+    }
+
+    /// Every character of `chars`.
+    #[must_use]
+    pub fn chars(chars: &str) -> Self {
+        Self::ranges(chars.chars().map(|c| c..=c))
+    }
+
+    /// `self` with the inclusive `ranges` added.
+    #[must_use]
+    pub fn with_ranges(
+        mut self,
+        ranges: impl IntoIterator<Item = std::ops::RangeInclusive<char>>,
+    ) -> Self {
+        self.0.extend(
+            ranges
+                .into_iter()
+                .filter(|r| r.start() <= r.end())
+                .map(|r| (*r.start(), *r.end())),
+        );
+        self.0.sort_unstable();
+        let mut merged: Vec<(char, char)> = Vec::with_capacity(self.0.len());
+        for (lo, hi) in self.0 {
+            match merged.last_mut() {
+                Some(last) if u32::from(lo) <= u32::from(last.1).saturating_add(1) => {
+                    last.1 = last.1.max(hi);
+                }
+                _ => merged.push((lo, hi)),
+            }
+        }
+        Self(merged)
+    }
+
+    /// `self` with every character of `chars` added.
+    #[must_use]
+    pub fn with_chars(self, chars: &str) -> Self {
+        self.with_ranges(chars.chars().map(|c| c..=c))
+    }
+
+    /// The ranges, ascending and disjoint.
+    #[must_use]
+    pub fn as_ranges(&self) -> &[(char, char)] {
+        &self.0
+    }
+
+    /// Whether the set holds no character.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `c` is in the set.
+    #[must_use]
+    pub fn contains(&self, c: char) -> bool {
+        self.0.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
+    }
+
+    /// The first character of `s` outside the set.
+    #[must_use]
+    pub fn first_outside(&self, s: &str) -> Option<char> {
+        s.chars().find(|&c| !self.contains(c))
+    }
+}

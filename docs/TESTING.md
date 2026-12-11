@@ -10,9 +10,17 @@
   `encodings.rs`, `conflicts.rs`, `patch_edges.rs`): engine rules by
   example, each asserting the typed error and path the rule promises.
 - **Loader** (`loader.rs`, `post_merge.rs`, `content_api.rs`, `reload.rs`,
-  `byte_order_marks.rs`): each file parsed once, lazy documents untouched
-  until asked for, errors located in the file an author fixes, and
-  post-merge constraints only over a whole merged state.
+  `byte_order_marks.rs`, `assets.rs`): each file parsed once, lazy
+  documents untouched until asked for, errors located in the file an
+  author fixes, post-merge constraints only over a whole merged state,
+  assets resolved through the content and unordered replacements refused,
+  and discovery across several places.
+- **What a game checks** (`consumer_rules.rs`, `family_refs.rs`): row
+  counts of every composed table, nested ones included; budgets over
+  nested tables, lists, sets and several tables; the game's rules; and
+  references to family members, each at `load`, `doc`, `check` and
+  reload where it applies, blamed on the pack that wrote inside the
+  failing row or table and located in its patch.
 - **Lazy documents and families** (`lazy_refs.rs`, `lazy_conflicts.rs`,
   `open_families.rs`, `footprint.rs`): references out of lazy documents
   checked when they compose, unordered conflicts refused at `load` without
@@ -24,22 +32,37 @@
 - **Resolver** (`resolver_matrix.rs`, `resolver_edges.rs`): the matrix in
   [DESIGN.md](DESIGN.md#resolver) is generated from the resolver and must
   match the committed table; the edges file covers rules naming their own
-  pack, no root, mutual conflicts and rows of a plan that is not ready.
+  pack, no root, an unknown or duplicated root, mutual conflicts, broken
+  packs keeping their entries, printed plan errors and rows of a plan that
+  is not ready.
 - **Schemas** (`schema_equiv.rs`): the generated Draft 2020-12 patch
   schemas and the runtime parser agree on generated valid patches and on
-  single mutations of them. A schema sees one file, so the merged-directory
-  rule that a key belongs to one file is the loader's alone.
+  single mutations of them, and on character sets through every character
+  a regex class treats specially. A schema sees one file, so the
+  merged-directory rule that a key belongs to one file, and row counts,
+  are the loader's alone. `manifest_and_spec.rs` and the settings tests
+  hold the `mod.json` and settings schemas to what decoding accepts.
+- **Error enums** (doctests from `kit-pack/src/non_exhaustive/`): each
+  `#[non_exhaustive]` enum's full variant list compiles inside the crate
+  and fails to compile as a wildcard-free match outside it.
 - **Consumers** (`kit-test-consumers`): three differently shaped games use
   only the public API, so a seam that leaks one game's shape fails to
-  compile or to test for another.
+  compile or to test for another. The roster game also states a name
+  character set, a route-count bound and its own load rule, each checked
+  through a pack that breaks it.
 - **Settings** (`kit-settings/tests/settings.rs`, `edges.rs`): fail-closed
   loading, atomic saves, backups that never overwrite, and the migration
   chain, including versions outside it and a damaged file behind a symlink.
 - **Diagnostics** (`kit-diag/tests/edges.rs`): every string escape, `\u`
-  escapes and surrogate pairs, and strict decoding of unknown fields and
-  malformed enums.
+  escapes and surrogate pairs, strict decoding of unknown fields and
+  malformed enums, and which serde shapes keep strictness and lenient
+  reports (struct variants do; buffered shapes do not, see
+  [DESIGN.md](DESIGN.md#decisions-taken-while-merging-the-spikes)).
 
 ## Mutation testing [local]
+
+This run is from v0.1 and was not repeated for v0.2; v0.2's changes were
+each checked with the targeted mutants below.
 
 The mutated scope is the code with the fewest property tests: the loader,
 the pack seams and the settings store (14 files). The patch engine,
@@ -81,3 +104,12 @@ search), so the suite does notice it. The ten survivors left:
 | `write_atomic`: no directory check | Loading already locks a directory at the path; renaming onto one fails with the same kind. |
 | `write_atomic`: removing the temporary file after success too | The rename already moved it; the ignored removal error is the only effect. |
 | `sync_dir` skipped | Skipping a sync that would succeed is unobservable; a failing one is injected and reported as a `SaveWarning` (`file.rs` and `store.rs` unit tests). |
+
+### Targeted mutants
+
+Each fix also reverts its own lines and runs its new tests against the
+reverted code; every such mutant fails them except this equivalent one:
+
+| Mutant | Why no test kills it |
+|---|---|
+| `diff`: no arm for a nullable written from null | The inner type's diff of a null base falls through to the same whole write. |
