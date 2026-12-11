@@ -6,7 +6,7 @@ use crate::error::{Expected, PatchError, PatchErrorKind, Result, Seg, SegRef};
 use crate::node::Node;
 use crate::patch::{PCx, Patch, parse, parse_table, table_to_json, to_json};
 use crate::provenance::{Conflict, Ledger, Off, Recorder};
-use crate::ty::{DocSpec, Layout, PackSpec, Ty};
+use crate::ty::{DocSpec, Extras, Layout, PackSpec, Ty};
 use crate::wire::{Cx, Mode, decode, decode_dir, encode, encode_dir};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +52,7 @@ pub fn decode_doc(doc: &DocSpec, wire: &DocWire) -> Result<Node> {
     let cx = Cx {
         floats: doc.floats,
         mode: Mode::Base,
+        extras: doc.extras,
     };
     match (doc.layout, wire) {
         (Layout::File, DocWire::File(v)) => decode(&doc.root, v, &cx),
@@ -67,6 +68,7 @@ pub(crate) fn decode_added(doc: &DocSpec, v: &Value, caps: &BTreeSet<String>) ->
     let cx = Cx {
         floats: doc.floats,
         mode: Mode::Patch(caps),
+        extras: Extras::Refuse,
     };
     let mut node = decode(&doc.root, v, &cx)?;
     crate::apply::carry(&doc.root, None, &mut node, caps)?;

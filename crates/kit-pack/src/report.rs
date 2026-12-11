@@ -131,8 +131,11 @@ pub enum KitPackErrorKind {
         /// The undeclared field.
         field: String,
     },
-    /// A shorthand in a complete value (`$add`, `$replace`), where there is
-    /// no base record to expand against.
+    /// A shorthand in a complete value (`$replace`, an enclosing table's
+    /// `$add`, a mod-added document), or in a row added to the bound table
+    /// by a codec that offers no
+    /// [`expand_new`](crate::codec::ShorthandCodec::expand_new): there is no
+    /// base record to expand against.
     ShorthandWithoutBase {
         /// The codec.
         codec: &'static str,

@@ -12,7 +12,7 @@ use kit_pack::manifest::{GameExt, PackKind};
 use kit_pack::num::FloatPolicy;
 use kit_pack::saves::{AssetPattern, PresentationPolicy};
 use kit_pack::ty::{
-    DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, StructTy, TableSpec, Ty,
+    DocSpec, Encoding, Extras, FieldDef, Layout, Order, PackSpec, Rows, StructTy, TableSpec, Ty,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -136,6 +136,7 @@ pub fn pack_spec() -> PackSpec {
         root,
         floats: FloatPolicy::Disallow,
         layout: Layout::File,
+        extras: Extras::Refuse,
     };
     PackSpec {
         docs: BTreeMap::from([

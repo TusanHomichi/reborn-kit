@@ -14,7 +14,7 @@ use crate::provenance::{Conflict, Op, Recorder};
 use crate::report::{KitPackError, KitPackErrorKind, locate};
 use crate::source::RelPath;
 use crate::ty::{DocSpec, Layout, Ty};
-use kit_diag::{FileId, JsonPointer, SourceMap};
+use kit_diag::{FileId, SourceMap};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -288,15 +288,10 @@ fn whole_member(
     let Some(file) = layer.files.values().next() else {
         return Err(KitPackErrorKind::Patch(PatchErrorKind::SparseOnAbsent).into());
     };
-    for binding in bindings.iter().filter(|b| b.fields.is_none()) {
-        let keys = binding.codec.keys();
-        if let Some(key) = keys.iter().find(|k| file.value.get(**k).is_some()) {
-            let kind = KitPackErrorKind::ShorthandWithoutBase {
-                codec: binding.codec.name(),
-            };
-            let at = locate(sources, file.file, JsonPointer::root().child(*key));
-            return Err(KitPackError::new(kind, Some(at)));
-        }
+    if let Some((pointer, codec)) = shorthand::in_complete(&spec.root, bindings, &file.value) {
+        let kind = KitPackErrorKind::ShorthandWithoutBase { codec };
+        let at = locate(sources, file.file, pointer);
+        return Err(KitPackError::new(kind, Some(at)));
     }
     decode_added(spec, &file.value, caps).map_err(|e| KitPackError::patch(sources, file.file, &e))
 }
@@ -368,8 +363,9 @@ pub(crate) fn wire_of(layout: Layout, mut values: BTreeMap<String, Value>) -> Do
 }
 
 /// Shape-checks one layer's patch without a base: everything but codec
-/// keys at their bound sites, which need the record they expand against.
-/// Returns the patch as parsed without them.
+/// keys at their bound sites, which need the record they expand against
+/// (rows added with a shorthand leave the patch too). Returns the patch as
+/// parsed without them.
 pub(crate) fn shape_check(
     spec: &DocSpec,
     bindings: &[&Binding],
@@ -377,48 +373,16 @@ pub(crate) fn shape_check(
     caps: &BTreeSet<String>,
     sources: &SourceMap,
 ) -> Result<DocPatch, KitPackError> {
-    let values = layer
+    let mut values: BTreeMap<String, Value> = layer
         .files
         .iter()
-        .map(|(m, f)| {
-            let mut v = f.value.clone();
-            for b in bindings {
-                strip_site(&mut v, b);
-            }
-            (m.clone(), v)
-        })
+        .map(|(m, f)| (m.clone(), f.value.clone()))
         .collect();
+    shorthand::strip(spec, bindings, &mut values).map_err(|f| {
+        let file = layer.files.get(&f.member).map(|p| p.file);
+        let at = file.map(|file| locate(sources, file, f.pointer));
+        KitPackError::new(*f.kind, at)
+    })?;
     parse_doc_patch(spec, &wire_of(spec.layout, values), caps)
         .map_err(|e| located(sources, &spec.root, layer, e))
-}
-
-/// Removes `binding`'s keys where its codec reads them: the root object,
-/// or each record edit of the bound table.
-fn strip_site(v: &mut Value, binding: &Binding) {
-    let keys = binding.codec.keys();
-    let strip = |m: &mut serde_json::Map<String, Value>| {
-        for k in keys {
-            m.remove(*k);
-        }
-    };
-    match &binding.fields {
-        None => {
-            if let Value::Object(m) = v {
-                strip(m);
-            }
-        }
-        Some(fields) => {
-            let mut table = Some(v);
-            for f in fields {
-                table = table.and_then(|t| t.get_mut(f.as_str()));
-            }
-            if let Some(Value::Object(records)) = table {
-                for (name, record) in records.iter_mut() {
-                    if let (false, Value::Object(m)) = (name.starts_with('$'), record) {
-                        strip(m);
-                    }
-                }
-            }
-        }
-    }
 }

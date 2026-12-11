@@ -54,7 +54,7 @@ pub mod ty;
 pub mod wire;
 
 pub use codec::{CodecCx, CodecError, RoundTrip, ShorthandCodec, round_trip};
-pub use content::{ContentSpec, ContentSpecError, DocEntry, Load, Placement, Site};
+pub use content::{ContentSpec, ContentSpecError, DocEntry, Load, Placement, Site, SiteStep};
 pub use discovery::{
     DiscoveryEntry, IgnoredReason, OpenPack, ScanPath, discover, discover_mods, open_pack,
 };
@@ -63,7 +63,7 @@ pub use manifest::{GameExt, PackId, PackIdError, PackKind, PackManifest, Relatio
 pub use report::{KitPackError, KitPackErrorKind, Report};
 pub use resolver::{ModEntry, ModInfo, ResolveInput, ResolvedPlan, Strategy, resolve};
 pub use source::{ContainerFormat, DirectorySource, MemorySource, PackSource, RelPath};
-pub use ty::{PackSpec, TableSpec};
+pub use ty::{Extras, PackSpec, TableSpec};
 
 // The variant lists the `#[non_exhaustive]` doctests match: each must
 // compile here, so a new variant has to join its list.

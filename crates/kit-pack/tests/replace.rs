@@ -13,7 +13,7 @@ use kit_pack::key::{Key, KeyTy};
 use kit_pack::patch::Patch;
 use kit_pack::provenance::ConflictKind;
 use kit_pack::ty::{
-    DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, SpecProblem, TableSpec, Ty,
+    DocSpec, Encoding, Extras, FieldDef, Layout, Order, PackSpec, Rows, SpecProblem, TableSpec, Ty,
     validate_spec,
 };
 use serde_json::{Value, json};
@@ -87,6 +87,7 @@ fn fixed_spec() -> PackSpec {
         root: Ty::Table(Box::new(table)),
         floats: lenient(),
         layout: Layout::File,
+        extras: Extras::Refuse,
     };
     let spec = PackSpec {
         docs: BTreeMap::from([("fixed".to_owned(), doc)]),
@@ -232,6 +233,7 @@ fn lists_cannot_hold_unwritable_fields() {
         )]),
         floats: lenient(),
         layout: Layout::File,
+        extras: Extras::Refuse,
     };
     let spec = PackSpec {
         docs: BTreeMap::from([("d".to_owned(), doc)]),
@@ -253,6 +255,7 @@ fn nullable_values_cannot_hold_unwritable_fields() {
         root: strukt(vec![("n", FieldDef::opt(field))]),
         floats: lenient(),
         layout: Layout::File,
+        extras: Extras::Refuse,
     };
     let spec = |field: Ty| PackSpec {
         docs: BTreeMap::from([("d".to_owned(), doc(field))]),
@@ -274,6 +277,7 @@ fn optional_values_cannot_need_fields_no_patch_may_write_back() {
         root: strukt(vec![("o", FieldDef::opt(field))]),
         floats: lenient(),
         layout: Layout::File,
+        extras: Extras::Refuse,
     };
     let spec = |field: Ty| PackSpec {
         docs: BTreeMap::from([("d".to_owned(), doc(field))]),
@@ -323,6 +327,7 @@ fn an_optional_value_with_a_defaulted_read_only_field_is_written_back() {
         root: strukt(vec![("o", FieldDef::opt(inner))]),
         floats: lenient(),
         layout: Layout::File,
+        extras: Extras::Refuse,
     };
     let spec = PackSpec {
         docs: BTreeMap::from([("d".to_owned(), doc)]),

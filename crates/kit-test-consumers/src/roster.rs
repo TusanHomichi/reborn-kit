@@ -17,8 +17,8 @@ use kit_pack::num::FloatPolicy;
 use kit_pack::source::SourceErrorKind;
 use kit_pack::source::{ContainerFormat, MemorySource, PackSource, RelPath, SourceError};
 use kit_pack::ty::{
-    Budget, BudgetPart, Charset, DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows,
-    SlotClass, StructTy, TableSpec, Ty,
+    Budget, BudgetPart, Charset, DocSpec, Encoding, Extras, FieldDef, Layout, Order, PackSpec,
+    Rows, SlotClass, StructTy, TableSpec, Ty,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -174,6 +174,7 @@ pub fn pack_spec() -> PackSpec {
         root,
         floats: FloatPolicy::Disallow,
         layout,
+        extras: Extras::Refuse,
     };
     let uniform = |s: StructTy| Rows::Uniform(Ty::Struct(s));
     PackSpec {

@@ -18,7 +18,9 @@ use kit_pack::resolver::{
     Candidate, ModInfo, PlanStatus, ResolveInput, ResolvedPlan, Strategy, resolve,
 };
 use kit_pack::source::ContainerFormat;
-use kit_pack::ty::{DocSpec, Encoding, FieldDef, Layout, PackSpec, Rows, StructTy, TableSpec, Ty};
+use kit_pack::ty::{
+    DocSpec, Encoding, Extras, FieldDef, Layout, PackSpec, Rows, StructTy, TableSpec, Ty,
+};
 use kit_settings::ModSettings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -108,6 +110,7 @@ pub fn pack_spec() -> PackSpec {
         root,
         floats: FloatPolicy::Disallow,
         layout,
+        extras: Extras::Refuse,
     };
     PackSpec {
         docs: BTreeMap::from([

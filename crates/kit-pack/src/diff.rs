@@ -20,9 +20,14 @@ fn is_composite(ty: &Ty) -> bool {
 
 /// A whole write of `x`. A composite becomes a `$replace` holding only what
 /// the patch may write; applying it onto `base` must restore the rest, or
-/// the change is not expressible.
+/// the change is not expressible. A non-composite (such as a list) has no
+/// `$replace` and cannot carry fields from `base`, so `x` must already be
+/// entirely writable.
 fn whole(ty: &Ty, base: Option<&Node>, x: &Node, caps: &BTreeSet<String>) -> Result<Patch> {
     if matches!(x, Node::Prim(Value::Null)) || !is_composite(ty) {
+        if matches!(x, Node::List(_)) && writable_part(ty, x, caps) != *x {
+            return Err(PatchErrorKind::UnwritableChanged("$replace".into()).into());
+        }
         return Ok(Patch::Set(x.clone()));
     }
     Ok(Patch::Replace(payload(ty, base, x, caps)?))

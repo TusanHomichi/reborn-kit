@@ -10,7 +10,7 @@ use kit_pack::error::{ErrorClass, PatchErrorKind};
 use kit_pack::num::FloatPolicy;
 use kit_pack::schema::{patch_schema, value_schema};
 use kit_pack::testkit::generate::Rng;
-use kit_pack::ty::{DocSpec, PackSpec};
+use kit_pack::ty::{DocSpec, Extras, PackSpec};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -355,6 +355,7 @@ fn a_charset_is_read_alike_by_the_decoder_and_the_schema() {
         ])),
         floats: FloatPolicy::Disallow,
         layout: Layout::File,
+        extras: Extras::Refuse,
     };
     let none = BTreeSet::new();
     let patch = jsonschema::draft202012::new(&patch_schema(&doc, &none)).expect("compiles");
@@ -409,6 +410,7 @@ fn a_charset_is_read_alike_by_the_decoder_and_the_schema() {
         let base = kit_pack::wire::Cx {
             floats: FloatPolicy::Disallow,
             mode: kit_pack::wire::Mode::Base,
+            extras: kit_pack::ty::Extras::Refuse,
         };
         let decoded = kit_pack::wire::decode(&doc.root, &v, &base);
         assert!(decoded.is_ok(), "generated {v}: {:?}", decoded.err());
@@ -424,6 +426,7 @@ fn a_charset_is_read_alike_by_the_decoder_and_the_schema() {
             )])),
             floats: FloatPolicy::Disallow,
             layout: Layout::File,
+            extras: Extras::Refuse,
         };
         let spec = PackSpec {
             docs: BTreeMap::from([("d".to_owned(), doc)]),

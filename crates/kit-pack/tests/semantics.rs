@@ -7,7 +7,7 @@ use common::*;
 use kit_pack::error::{Expected, PatchErrorKind};
 use kit_pack::num::FloatPolicy;
 use kit_pack::provenance::ConflictKind;
-use kit_pack::ty::{DocSpec, FieldDef, Layout, PackSpec, SpecProblem, Ty, validate_spec};
+use kit_pack::ty::{DocSpec, Extras, FieldDef, Layout, PackSpec, SpecProblem, Ty, validate_spec};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -362,6 +362,7 @@ fn number_policy_is_per_document() {
             root: strukt(vec![("x", FieldDef::req(Ty::Float { min: 0.0, max: 1.0 }))]),
             floats: FloatPolicy::Disallow,
             layout: Layout::File,
+            extras: Extras::Refuse,
         },
     );
     let bad = PackSpec {

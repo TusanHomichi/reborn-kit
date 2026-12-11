@@ -1,0 +1,684 @@
+//! Shorthand codecs at nested sites (a table inside the rows of another,
+//! in eager, lazy and merged-directory documents) and in rows added under
+//! `$add`: expansion, provenance, and every refusal located at the member
+//! the author wrote.
+
+mod quests;
+mod support;
+
+use kit_diag::SourceMap;
+use kit_pack::compose::DocWire;
+use kit_pack::content::{ContentSpec, ContentSpecError, Site, SiteStep};
+use kit_pack::error::{PatchErrorKind, Seg};
+use kit_pack::key::{Key, KeyTy};
+use kit_pack::loader::{Content, LoadOptions, check, load};
+use kit_pack::num::FloatPolicy;
+use kit_pack::report::{KitPackError, KitPackErrorKind, Report};
+use kit_pack::source::MemorySource;
+use kit_pack::ty::{
+    DocSpec, Encoding, Extras, FieldDef, Layout, Order, PackSpec, Rows, SlotClass, StructTy,
+    TableSpec, Ty,
+};
+use quests::*;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use support::{open, overlay};
+
+fn mount(overlays: Vec<MemorySource>) -> (Result<Content, Report>, SourceMap) {
+    let mut sources = SourceMap::new();
+    let mut packs = vec![open(root_source(), &mut sources)];
+    for o in overlays {
+        packs.push(open(o, &mut sources));
+    }
+    let refs: Vec<_> = packs.iter().collect();
+    let result = load(
+        &content_spec(),
+        &refs,
+        &LoadOptions::default(),
+        &mut sources,
+    );
+    (result, sources)
+}
+
+fn checked(overlays: Vec<MemorySource>) -> (Report, SourceMap) {
+    let mut sources = SourceMap::new();
+    let mut packs = vec![open(root_source(), &mut sources)];
+    for o in overlays {
+        packs.push(open(o, &mut sources));
+    }
+    let refs: Vec<_> = packs.iter().collect();
+    let report = check(
+        &content_spec(),
+        &refs,
+        &LoadOptions::default(),
+        &mut sources,
+    );
+    (report, sources)
+}
+
+fn quest_patch(id: &str, body: &str) -> MemorySource {
+    overlay(id, json!({}), &[("patches/data/quests.json", body)])
+}
+
+fn quests(content: &Content) -> Value {
+    match content.value("quests") {
+        Some(DocWire::File(v)) => v,
+        other => panic!("one-file document: {other:?}"),
+    }
+}
+
+/// The only error of `report`.
+fn only(report: &Report) -> &KitPackError {
+    let [error] = report.errors.as_slice() else {
+        panic!("one error: {report}")
+    };
+    error
+}
+
+/// The only error of a load of `body` as a patch of the quest book.
+fn refusal(body: &str) -> (KitPackError, String) {
+    let (result, sources) = mount(vec![quest_patch("bad", body)]);
+    let report = result.expect_err(body);
+    let error = only(&report).clone();
+    (error, report.render(&sources))
+}
+
+fn key_str(s: &str) -> Seg {
+    Seg::Key(Key::str(s))
+}
+
+fn field(f: &str) -> Seg {
+    Seg::Field(f.into())
+}
+
+fn entry_path(entry: &str) -> Vec<Seg> {
+    vec![
+        Seg::Doc("quests".into()),
+        field("trees"),
+        Seg::Key(Key::int(1)),
+        field("entries"),
+        key_str(entry),
+    ]
+}
+
+#[test]
+fn a_nested_site_must_lead_to_a_table_of_struct_rows() {
+    let bad = |site: Site| {
+        plain_builder()
+            .codec(site, Fixed(&["say"], &["text"]))
+            .build()
+            .unwrap_err()
+    };
+    for (doc, steps) in [
+        ("nowhere", "trees/*/entries"),
+        ("quests", "trees/*/nope"),
+        ("quests", "trees/entries"),
+        ("quests", "*/trees"),
+        ("quests", "trees/*/label"),
+        ("quests", "trees/*/entries/*"),
+        ("quests", "title"),
+    ] {
+        let error = bad(nested(doc, steps));
+        assert_eq!(
+            error,
+            ContentSpecError::BadSite(format!("{doc}:{steps}")),
+            "{doc}:{steps}"
+        );
+    }
+    assert_eq!(
+        bad(Site::NestedRows {
+            doc: "quests".into(),
+            path: Vec::new(),
+        }),
+        ContentSpecError::BadSite("quests:".into())
+    );
+    let key_clash = plain_builder()
+        .codec(
+            nested("quests", "trees/*/entries"),
+            Fixed(&["speaker"], &[]),
+        )
+        .build()
+        .unwrap_err();
+    assert_eq!(key_clash, ContentSpecError::CodecKeyIsField("speaker"));
+    let unknown = plain_builder()
+        .codec(
+            nested("quests", "trees/*/steps"),
+            Fixed(&["say"], &["face"]),
+        )
+        .build()
+        .unwrap_err();
+    assert_eq!(unknown, ContentSpecError::CodecWritesUnknown("face"));
+    for steps in ["trees/*/entries", "trees/*/steps", "trees"] {
+        plain_builder()
+            .codec(nested("quests", steps), Fixed(&["say"], &[]))
+            .build()
+            .unwrap_or_else(|e| panic!("{steps}: {e}"));
+    }
+}
+
+#[test]
+fn a_nested_site_does_not_step_through_slot_keyed_rows() {
+    let slots = Ty::Table(Box::new(TableSpec {
+        name: None,
+        key: KeyTy::int(1),
+        encoding: Encoding::KeyedArray {
+            key_fields: Vec::new(),
+            order: Order::Dense,
+        },
+        rows: Rows::BySlot(vec![SlotClass {
+            first: 0,
+            last: 1,
+            row: Ty::Struct(StructTy::of(vec![(
+                "lines",
+                FieldDef::req(Ty::Table(Box::new(TableSpec {
+                    name: None,
+                    key: KeyTy::str(4),
+                    encoding: Encoding::MapObject,
+                    rows: Rows::Uniform(Ty::Struct(StructTy::of(vec![(
+                        "text",
+                        FieldDef::req(str_ty(8)),
+                    )]))),
+                    add: true,
+                    delete: true,
+                    min_rows: 0,
+                    max_rows: None,
+                }))),
+            )])),
+        }]),
+        add: false,
+        delete: false,
+        min_rows: 2,
+        max_rows: Some(2),
+    }));
+    let pack = PackSpec {
+        docs: BTreeMap::from([(
+            "slots".into(),
+            DocSpec {
+                root: slots,
+                floats: FloatPolicy::Disallow,
+                layout: Layout::File,
+                extras: Extras::Refuse,
+            },
+        )]),
+        budgets: Vec::new(),
+    };
+    let error = ContentSpec::builder(pack)
+        .file("slots", "slots.json")
+        .codec(nested("slots", "*/lines"), Fixed(&["say"], &["text"]))
+        .build()
+        .unwrap_err();
+    assert_eq!(error, ContentSpecError::BadSite("slots:*/lines".into()));
+}
+
+#[test]
+fn codecs_on_the_same_records_may_not_share_a_key() {
+    let twice = plain_builder()
+        .codec(nested("quests", "trees/*/entries"), Say)
+        .codec(
+            nested("quests", "trees/*/entries"),
+            Fixed(&["mood", "say"], &[]),
+        )
+        .build()
+        .unwrap_err();
+    assert_eq!(twice, ContentSpecError::OverlappingCodecKeys("say"));
+    // The same key at different sites reads different records.
+    plain_builder()
+        .codec(nested("quests", "trees/*/entries"), Say)
+        .codec(nested("quests", "trees/*/steps"), Say)
+        .codec(nested("rooms", "notes"), Say)
+        .build()
+        .expect("distinct sites");
+}
+
+#[test]
+fn a_named_table_site_and_its_nested_spelling_are_the_same_records() {
+    let mut pack = pack_spec();
+    let Some(DocSpec {
+        root: Ty::Table(scenes),
+        ..
+    }) = pack.docs.get_mut("scenes")
+    else {
+        panic!("scenes is a table")
+    };
+    scenes.name = Some("scenes".into());
+    let error = ContentSpec::builder(pack)
+        .file("quests", "data/quests.json")
+        .each_file("rooms", "rooms", "json")
+        .merged_dir("scenes", "data/scenes", "json")
+        .codec(Site::Rows("scenes".into()), Fixed(&["say"], &[]))
+        .codec(
+            Site::NestedRows {
+                doc: "scenes".into(),
+                path: Vec::<SiteStep>::new(),
+            },
+            Fixed(&["say"], &[]),
+        )
+        .build()
+        .unwrap_err();
+    assert_eq!(error, ContentSpecError::OverlappingCodecKeys("say"));
+}
+
+#[test]
+fn a_nested_shorthand_expands_into_ordinary_writes_with_provenance() {
+    let voices = quest_patch(
+        "voices",
+        r#"{"trees": {"1": {
+            "entries": {"greet": {"say": "Who|goes", "mood": "grim"}},
+            "steps": {"1": {"say": "Run|Hide"}}
+        }}}"#,
+    );
+    let (result, _) = mount(vec![voices]);
+    let content = result.expect("loads");
+    let book = quests(&content);
+    assert_eq!(
+        book["trees"][0]["entries"]["greet"],
+        json!({"speaker": "guard", "text": ["Who", "goes"], "face": 2})
+    );
+    assert_eq!(
+        book["trees"][0]["steps"][0],
+        json!({"id": 1, "cue": "start", "text": ["Run", "Hide"]})
+    );
+    let ledger = content.ledger().expect("provenance on");
+    let mut text = entry_path("greet");
+    text.push(field("text"));
+    let writer = ledger.last_writer(&text).and_then(|w| content.writer(w));
+    assert_eq!(writer.map(|p| p.as_str()), Some("voices"));
+}
+
+#[test]
+fn nested_shorthand_failures_are_located_where_the_author_wrote_them() {
+    let (error, rendered) = refusal(
+        "{\"trees\": {\"1\": {\"entries\": {\"greet\": {\n  \"say\": \"a\",\n  \"text\": [\"b\"]\n}}}}}",
+    );
+    assert!(matches!(
+        &*error.kind,
+        KitPackErrorKind::ShorthandConflict { codec: "say", field } if field == "text"
+    ));
+    assert_eq!(error.pointer(), "/trees/1/entries/greet/text");
+    assert_eq!(error.pack.as_ref().map(|p| p.as_str()), Some("bad"));
+    assert!(
+        rendered.contains("bad/patches/data/quests.json:3:11"),
+        "{rendered}"
+    );
+    let (error, _) = refusal(r#"{"trees": {"1": {"entries": {"greet": {"say": ""}}}}}"#);
+    let KitPackErrorKind::Shorthand(e) = &*error.kind else {
+        panic!("codec error: {error:?}")
+    };
+    assert_eq!(e.downcast_ref::<SayError>(), Some(&SayError::NotLines));
+    assert_eq!(error.pointer(), "/trees/1/entries/greet/say");
+    let (error, _) = refusal(r#"{"trees": {"1": {"steps": {"1": {"say": 7}}}}}"#);
+    assert!(matches!(&*error.kind, KitPackErrorKind::Shorthand(_)));
+    assert_eq!(error.pointer(), "/trees/1/steps/1/say");
+}
+
+#[test]
+fn a_shorthand_under_a_row_the_base_lacks_is_an_unknown_key() {
+    for (body, pointer) in [
+        (
+            r#"{"trees": {"9": {"entries": {"greet": {"say": "x"}}}}}"#,
+            "/trees/9",
+        ),
+        (
+            r#"{"trees": {"9": {"entries": {"$add": {"new": {"speaker": "a", "say": "x"}}}}}}"#,
+            "/trees/9",
+        ),
+        (
+            r#"{"trees": {"1": {"entries": {"nope": {"say": "x"}}}}}"#,
+            "/trees/1/entries/nope",
+        ),
+        // Without a shorthand the engine's apply finds the same thing.
+        (
+            r#"{"trees": {"9": {"entries": {"greet": {"speaker": "x"}}}}}"#,
+            "/trees/9",
+        ),
+    ] {
+        let (error, _) = refusal(body);
+        assert!(
+            matches!(
+                &*error.kind,
+                KitPackErrorKind::Patch(PatchErrorKind::UnknownKey)
+            ),
+            "{body}: {error:?}"
+        );
+        assert_eq!(error.pointer(), pointer, "{body}");
+    }
+}
+
+#[test]
+fn a_shorthand_inside_an_enclosing_complete_value_has_no_base() {
+    for (body, codec, pointer) in [
+        (
+            r#"{"trees": {"$add": {"5": {"label": "x", "steps": [],
+                "entries": {"e": {"speaker": "a", "say": "b"}}}}}}"#,
+            "say",
+            "/trees/$add/5/entries/e/say",
+        ),
+        (
+            r#"{"trees": {"1": {"$replace": {"label": "x", "steps": [],
+                "entries": {"e": {"speaker": "a", "mood": "calm", "text": []}}}}}}"#,
+            "mood",
+            "/trees/1/$replace/entries/e/mood",
+        ),
+        (
+            r#"{"trees": {"$replace": [{"id": 3, "label": "x", "entries": {},
+                "steps": [{"id": 1, "cue": "c", "say": "b"}]}]}}"#,
+            "say",
+            "/trees/$replace/0/steps/0/say",
+        ),
+        (
+            r#"{"trees": {"1": {"entries": {"$replace": {"e": {"speaker": "a", "say": "b"}}}}}}"#,
+            "say",
+            "/trees/1/entries/$replace/e/say",
+        ),
+        (
+            r#"{"trees": {"1": {"steps": {"$replace": [{"id": 4, "cue": "c", "say": "b"}]}}}}"#,
+            "say",
+            "/trees/1/steps/$replace/0/say",
+        ),
+        (
+            r#"{"trees": {"1": {"entries": {"greet": {"$replace": {"speaker": "a", "say": "b"}}}}}}"#,
+            "say",
+            "/trees/1/entries/greet/$replace/say",
+        ),
+        (
+            r#"{"$replace": {"title": "t", "trees": [{"id": 1, "label": "x", "steps": [],
+                "entries": {"e": {"speaker": "a", "shout": "b"}}}]}}"#,
+            "shout",
+            "/$replace/trees/0/entries/e/shout",
+        ),
+    ] {
+        let (error, _) = refusal(body);
+        assert!(
+            matches!(&*error.kind, KitPackErrorKind::ShorthandWithoutBase { codec: c } if *c == codec),
+            "{body}: {error:?}"
+        );
+        assert_eq!(error.pointer(), pointer, "{body}");
+    }
+}
+
+#[test]
+fn an_added_row_expands_a_shorthand_its_codec_offers() {
+    let adds = quest_patch(
+        "adds",
+        r#"{"trees": {"1": {
+            "entries": {"$add": {"bye": {"speaker": "cook", "say": "See|you", "mood": "glad"}}},
+            "steps": {"$add": {"2": {"cue": "end", "say": "Done"}}}
+        }}}"#,
+    );
+    let (result, _) = mount(vec![adds]);
+    let content = result.expect("loads");
+    let book = quests(&content);
+    assert_eq!(
+        book["trees"][0]["entries"]["bye"],
+        json!({"speaker": "cook", "text": ["See", "you"], "face": 1})
+    );
+    assert_eq!(
+        book["trees"][0]["steps"][1],
+        json!({"id": 2, "cue": "end", "text": ["Done"]})
+    );
+    let ledger = content.ledger().expect("provenance on");
+    let writer = ledger
+        .last_writer(&entry_path("bye"))
+        .and_then(|w| content.writer(w));
+    assert_eq!(writer.map(|p| p.as_str()), Some("adds"));
+}
+
+#[test]
+fn an_added_row_shorthand_is_refused_when_its_codec_cannot_add() {
+    let (error, _) = refusal(
+        r#"{"trees": {"1": {"entries": {"$add": {"bye": {"speaker": "cook", "shout": "hey"}}}}}}"#,
+    );
+    assert!(matches!(
+        &*error.kind,
+        KitPackErrorKind::ShorthandWithoutBase { codec: "shout" }
+    ));
+    assert_eq!(error.pointer(), "/trees/1/entries/$add/bye/shout");
+}
+
+#[test]
+fn an_added_row_shorthand_beside_a_plain_written_field_conflicts() {
+    let (error, _) = refusal(
+        r#"{"trees": {"1": {"entries": {"$add": {"bye": {"speaker": "cook", "say": "a", "text": ["b"]}}}}}}"#,
+    );
+    assert!(matches!(
+        &*error.kind,
+        KitPackErrorKind::ShorthandConflict { codec: "say", field } if field == "text"
+    ));
+    assert_eq!(error.pointer(), "/trees/1/entries/$add/bye/text");
+    // A second codec's expansion is plain to the codec after it.
+    let (error, _) = refusal(
+        r#"{"trees": {"1": {"entries": {"$add": {"bye": {"speaker": "cook", "mood": "glad", "face": 3}}}}}}"#,
+    );
+    assert!(matches!(
+        &*error.kind,
+        KitPackErrorKind::ShorthandConflict { codec: "mood", field } if field == "face"
+    ));
+}
+
+#[test]
+fn an_added_row_expansion_may_only_change_its_codecs_fields() {
+    for (say, plain, outside) in [
+        ("!speaker", json!({}), "speaker"),
+        ("!drop", json!({"face": 3}), "face"),
+        ("!invent", json!({}), "face"),
+    ] {
+        let mut row = json!({"speaker": "cook", "say": say});
+        if let (Some(r), Value::Object(p)) = (row.as_object_mut(), plain) {
+            r.extend(p);
+        }
+        let body = json!({"trees": {"1": {"entries": {"$add": {"bye": row}}}}}).to_string();
+        let (error, _) = refusal(&body);
+        assert!(
+            matches!(
+                &*error.kind,
+                KitPackErrorKind::ShorthandOutsideWrites { codec: "say", field } if field == outside
+            ),
+            "{say}: {error:?}"
+        );
+        assert_eq!(error.pointer(), "/trees/1/entries/$add/bye/say", "{say}");
+    }
+}
+
+#[test]
+fn an_added_row_is_decoded_like_any_added_row() {
+    let add = |row: Value| json!({"trees": {"1": {"entries": {"$add": {"bye": row}}}}}).to_string();
+    // What the codec wrote is blamed on its shorthand.
+    let (error, _) = refusal(&add(json!({"speaker": "cook", "say": "!long"})));
+    assert!(
+        matches!(
+            &*error.kind,
+            KitPackErrorKind::Patch(PatchErrorKind::TooManyItems)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.pointer(), "/trees/1/entries/$add/bye/say");
+    let (error, _) = refusal(&add(json!({"speaker": "cook", "say": "!scalar"})));
+    assert!(matches!(
+        &*error.kind,
+        KitPackErrorKind::Patch(PatchErrorKind::WrongType(_))
+    ));
+    assert_eq!(error.pointer(), "/trees/1/entries/$add/bye/say");
+    // What the author wrote is the engine's to locate.
+    let (error, _) = refusal(&add(json!({"speaker": 5, "say": "Hi"})));
+    assert!(matches!(
+        &*error.kind,
+        KitPackErrorKind::Patch(PatchErrorKind::WrongType(_))
+    ));
+    assert_eq!(error.pointer(), "/trees/1/entries/$add/bye/speaker");
+    let (error, _) = refusal(&add(json!({"say": "Hi"})));
+    assert!(
+        matches!(&*error.kind, KitPackErrorKind::Patch(PatchErrorKind::MissingField(f)) if f == "speaker"),
+        "{error:?}"
+    );
+    assert_eq!(error.pointer(), "/trees/1/entries/$add/bye");
+    // An empty `$add` is still the engine's error, not dropped.
+    let (error, _) = refusal(r#"{"trees": {"1": {"entries": {"$add": {}}}}}"#);
+    assert!(matches!(
+        &*error.kind,
+        KitPackErrorKind::Patch(PatchErrorKind::EmptyDirective("$add"))
+    ));
+}
+
+fn room_patch(id: &str, body: &str) -> MemorySource {
+    overlay(id, json!({}), &[("patches/rooms/hall.json", body)])
+}
+
+#[test]
+fn lazy_nested_sites_are_shape_checked_at_mount_and_expanded_on_request() {
+    let notes = room_patch(
+        "notes",
+        r#"{"notes": {"sign": {"say": "Open|now"}, "$add": {"exit": {"speaker": "arrow", "say": "Out"}}}}"#,
+    );
+    let (result, mut sources) = mount(vec![notes]);
+    let mut content = result.expect("mounts: shorthand waits for the base");
+    assert!(content.value("rooms/hall.json").is_none(), "lazy");
+    content
+        .doc("rooms/hall.json", &mut sources)
+        .expect("composes");
+    let Some(DocWire::File(hall)) = content.value("rooms/hall.json") else {
+        panic!("composed")
+    };
+    assert_eq!(
+        hall["notes"],
+        json!({
+            "sign": {"speaker": "board", "text": ["Open", "now"]},
+            "exit": {"speaker": "arrow", "text": ["Out"]}
+        })
+    );
+    let (report, _) = checked(vec![room_patch(
+        "notes",
+        r#"{"notes": {"$add": {"exit": {"speaker": "arrow", "say": "Out"}}}}"#,
+    )]);
+    assert!(report.errors.is_empty(), "{report}");
+}
+
+#[test]
+fn a_lazy_document_refuses_at_mount_what_needs_no_base() {
+    for (body, pointer) in [
+        (
+            r#"{"notes": {"$replace": {"sign": {"speaker": "x", "say": "y"}}}}"#,
+            "/notes/$replace/sign/say",
+        ),
+        (
+            r#"{"notes": {"sign": {"say": "x", "speaker": 5}}}"#,
+            "/notes/sign/speaker",
+        ),
+        (r#"{"notes": {"$add": {}}}"#, "/notes/$add"),
+    ] {
+        let (result, _) = mount(vec![room_patch("bad", body)]);
+        let report = result.expect_err(body);
+        assert_eq!(only(&report).pointer(), pointer, "{body}: {report}");
+    }
+    // What needs the base waits for the document's composition.
+    let late = r#"{"notes": {"sign": {"say": ""}, "$add": {"exit": {"say": "Out"}}}}"#;
+    let (result, mut sources) = mount(vec![room_patch("late", late)]);
+    let mut content = result.expect("mounts");
+    let report = content.doc("rooms/hall.json", &mut sources).unwrap_err();
+    assert!(
+        matches!(&*only(&report).kind, KitPackErrorKind::Shorthand(_)),
+        "{report}"
+    );
+    let (report, _) = checked(vec![room_patch("late", late)]);
+    assert_eq!(report.errors.len(), 1, "{report}");
+}
+
+#[test]
+fn a_mod_added_member_cannot_use_a_nested_shorthand() {
+    let attic = overlay(
+        "attic",
+        json!({}),
+        &[(
+            "patches/rooms/attic.json",
+            r#"{"name": "attic", "notes": {"n": {"speaker": "x", "say": "y"}}}"#,
+        )],
+    );
+    let (result, _) = mount(vec![attic]);
+    let report = result.expect_err("refused");
+    let error = only(&report);
+    assert!(matches!(
+        &*error.kind,
+        KitPackErrorKind::ShorthandWithoutBase { codec: "say" }
+    ));
+    assert_eq!(error.pointer(), "/notes/n/say");
+}
+
+#[test]
+fn merged_directory_rows_reach_nested_sites() {
+    let chirp = overlay(
+        "chirp",
+        json!({}),
+        &[(
+            "patches/data/scenes/one.json",
+            r#"{"dawn": {"cues": {"a": {"say": "Chirp|chirp"}}}}"#,
+        )],
+    );
+    let (result, _) = mount(vec![chirp]);
+    let content = result.expect("loads");
+    let Some(DocWire::Dir(files)) = content.value("scenes") else {
+        panic!("merged directory")
+    };
+    assert_eq!(
+        files["one.json"]["dawn"]["cues"]["a"]["text"],
+        json!(["Chirp", "chirp"])
+    );
+    let clash = overlay(
+        "clash",
+        json!({}),
+        &[(
+            "patches/data/scenes/one.json",
+            "{\"dawn\": {\"cues\": {\"a\": {\"say\": \"x\", \"text\": []}}}}",
+        )],
+    );
+    let (result, sources) = mount(vec![clash]);
+    let report = result.expect_err("conflict");
+    assert_eq!(only(&report).pointer(), "/dawn/cues/a/text");
+    let rendered = report.render(&sources);
+    assert!(
+        rendered.contains("clash/patches/data/scenes/one.json:1:46"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn a_later_layer_edits_a_row_an_earlier_layer_added_with_a_shorthand() {
+    let first = quest_patch(
+        "first",
+        r#"{"trees": {"1": {"entries": {"$add": {"bye": {"speaker": "cook", "say": "See"}}}}}}"#,
+    );
+    let second = overlay(
+        "second",
+        json!({"load_after": ["first"]}),
+        &[(
+            "patches/data/quests.json",
+            r#"{"trees": {"1": {"entries": {"bye": {"say": "Later|then"}}}}}"#,
+        )],
+    );
+    let (result, _) = mount(vec![first, second]);
+    let content = result.expect("loads");
+    assert_eq!(
+        quests(&content)["trees"][0]["entries"]["bye"]["text"],
+        json!(["Later", "then"])
+    );
+    let ledger = content.ledger().expect("provenance on");
+    let mut text = entry_path("bye");
+    text.push(field("text"));
+    let writer = ledger.last_writer(&text).and_then(|w| content.writer(w));
+    assert_eq!(writer.map(|p| p.as_str()), Some("second"));
+    let wrong = overlay(
+        "wrong",
+        json!({"load_after": ["first"]}),
+        &[(
+            "patches/data/quests.json",
+            r#"{"trees": {"1": {"entries": {"bye": {"say": "x", "text": []}}}}}"#,
+        )],
+    );
+    let first = quest_patch(
+        "first",
+        r#"{"trees": {"1": {"entries": {"$add": {"bye": {"speaker": "cook", "say": "See"}}}}}}"#,
+    );
+    let (result, _) = mount(vec![first, wrong]);
+    let report = result.expect_err("conflict in the second layer");
+    let error = only(&report);
+    assert_eq!(error.pack.as_ref().map(|p| p.as_str()), Some("wrong"));
+    assert_eq!(error.pointer(), "/trees/1/entries/bye/text");
+}

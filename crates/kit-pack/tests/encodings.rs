@@ -11,7 +11,7 @@ use kit_pack::error::PatchErrorKind;
 use kit_pack::key::{Key, KeyTy};
 use kit_pack::node::Node;
 use kit_pack::patch::to_json;
-use kit_pack::ty::{DocSpec, Encoding, Layout, Order, PackSpec, Rows, TableSpec, Ty};
+use kit_pack::ty::{DocSpec, Encoding, Extras, Layout, Order, PackSpec, Rows, TableSpec, Ty};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -41,6 +41,7 @@ fn one_doc(encoding: Encoding, layout: Layout) -> PackSpec {
             root: Ty::Table(Box::new(table_ty(encoding))),
             floats: lenient(),
             layout,
+            extras: Extras::Refuse,
         },
     );
     PackSpec {
@@ -241,6 +242,7 @@ fn merged_directory_diffs_round_trip_and_refuse_a_moved_row() {
         ),
         floats: lenient(),
         layout: Layout::Dir,
+        extras: Extras::Refuse,
     };
     let dir = |a: Value, b: Value| {
         let wire = DocWire::Dir(BTreeMap::from([("a.json".into(), a), ("b.json".into(), b)]));

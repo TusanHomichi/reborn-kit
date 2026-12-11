@@ -10,7 +10,7 @@ use kit_pack::compose::{
 use kit_pack::key::{AtomTy, Key, KeyTy};
 use kit_pack::num::{FloatPolicy, FloatWidth, canon_float};
 use kit_pack::provenance::ConflictKind;
-use kit_pack::ty::PackSpec;
+use kit_pack::ty::{Extras, PackSpec};
 use kit_pack::wire::{Cx, Mode, decode, encode};
 use proptest::prelude::*;
 use serde_json::Value;
@@ -145,7 +145,7 @@ proptest! {
             prop_assert_eq!(canon_float(once, width).to_bits(), once.to_bits());
             if once.is_finite() {
                 let ty = kit_pack::ty::Ty::Float { min: -f64::MAX, max: f64::MAX };
-                let cx = Cx { floats: FloatPolicy::Allow { width }, mode: Mode::Base };
+                let cx = Cx { floats: FloatPolicy::Allow { width }, mode: Mode::Base, extras: Extras::Refuse };
                 let n = decode(&ty, &Value::from(x), &cx).expect("finite floats decode");
                 let text = serde_json::to_string(&encode(&ty, &n)).expect("serialize");
                 let reread: Value = serde_json::from_str(&text).expect("reparse");

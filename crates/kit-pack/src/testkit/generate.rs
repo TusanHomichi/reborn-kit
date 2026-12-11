@@ -60,6 +60,10 @@ pub struct Gen<'a> {
 const CHARS: &[char] = &['a', 'b', 'z', '_', '.', ' ', '9', 'é', '漢'];
 const KEY_HEAD: &[u8] = b"abc0_";
 const KEY_TAIL: &[u8] = b"abc0_.";
+/// Text key bytes: case, path and pointer-escape characters, `:`, a space
+/// and punctuation; a later byte may also be `$`.
+const TEXT_HEAD: &[u8] = b"aZ0/~: !-'.";
+const TEXT_TAIL: &[u8] = b"aZ0/~: !-'.$";
 
 impl Gen<'_> {
     fn int(&mut self, min: i64, max: i64) -> i64 {
@@ -124,6 +128,16 @@ impl Gen<'_> {
                     let set = if i == 0 { KEY_HEAD } else { KEY_TAIL };
                     s.push(char::from(set[self.rng.index(set.len())]));
                 }
+                Atom::Str(s)
+            }
+            AtomTy::Text { max_len } => {
+                let len = 1 + self.rng.below(u64::from((*max_len).min(5)));
+                let s: String = (0..len)
+                    .map(|i| {
+                        let set = if i == 0 { TEXT_HEAD } else { TEXT_TAIL };
+                        char::from(set[self.rng.index(set.len())])
+                    })
+                    .collect();
                 Atom::Str(s)
             }
         }

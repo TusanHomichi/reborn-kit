@@ -15,7 +15,7 @@
 
 use crate::key::Key;
 use crate::source::RelPath;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::error::Error;
 
@@ -65,6 +65,54 @@ pub trait ShorthandCodec: Send + Sync {
     /// The shorthand that turns `base` into `edited`, or `None` when the
     /// change is not expressible (or touches fields outside [`Self::writes`]).
     fn encode(&self, cx: &CodecCx<'_>, base: &Value, edited: &Value) -> Option<Map<String, Value>>;
+
+    /// Expands a shorthand used when adding a new record under `$add`, given
+    /// the codec's `shorthand` keys and any other `plain` fields provided on
+    /// that added row. Returns `None` if this codec only supports editing
+    /// existing records.
+    ///
+    /// The result is the complete added row as a patch writes it (no key
+    /// fields: the key is [`CodecCx::key`]). It must carry every `plain`
+    /// member unchanged and nothing else outside [`Self::writes`]; the
+    /// engine then decodes it like any other added row.
+    ///
+    /// # Errors
+    ///
+    /// The consumer's typed error for shorthand it cannot expand.
+    fn expand_new(
+        &self,
+        _cx: &CodecCx<'_>,
+        _shorthand: &Map<String, Value>,
+        _plain: &Map<String, Value>,
+    ) -> Option<Result<Value, CodecError>> {
+        None
+    }
+
+    /// Draft 2020-12 schema of each patch key, for the codec-aware patch
+    /// schema ([`crate::content::ContentSpec::patch_schema`]). Every key
+    /// accepts any JSON value unless the codec narrows it.
+    fn patch_key_schemas(&self) -> Vec<(&'static str, Value)> {
+        self.keys()
+            .iter()
+            .map(|k| (*k, json!({ "$ref": "#/$defs/any" })))
+            .collect()
+    }
+
+    /// A further Draft 2020-12 constraint on a record patch at this site
+    /// (combinations of keys the codec refuses, say), applied with `allOf`.
+    /// The schema already refuses a shorthand key beside a field the codec
+    /// writes.
+    fn patch_constraints(&self) -> Option<Value> {
+        None
+    }
+
+    /// Draft 2020-12 schema of a row added under `$add` with this codec's
+    /// shorthand, offered beside the complete row schema; `None` when
+    /// [`Self::expand_new`] declines. A row added under `$add` carries no
+    /// key fields in any table encoding.
+    fn add_row_schema(&self) -> Option<Value> {
+        None
+    }
 }
 
 /// Outcome of checking the round-trip law on one `(base, edited)` pair.
