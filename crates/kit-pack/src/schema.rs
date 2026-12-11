@@ -419,7 +419,9 @@ pub fn manifest_schema<Ext: GameExt>() -> Value {
 
 /// The anchored pattern accepting exactly the strings of `charset`'s
 /// characters: one class of its ranges, every character a class treats
-/// specially escaped, so ECMA-262 and other engines read it alike.
+/// specially escaped (`\`, `]`, `[`, `^`, `-`) so that a regex engine
+/// reading character classes the common way reads it as written; the
+/// tests check it with the Rust `jsonschema` crate.
 #[must_use]
 pub fn charset_pattern(charset: &Charset) -> String {
     fn put(out: &mut String, c: char) {

@@ -259,6 +259,142 @@ fn a_table_inside_each_row_is_counted_row_by_row() {
     );
 }
 
+/// A pack that only edits a field inside a row changes no count, so the
+/// count is the pack's that added, deleted or replaced rows, even loading
+/// earlier; over the limit an addition decides, under it a deletion.
+#[test]
+fn a_row_count_is_blamed_on_the_rows_written_not_on_a_later_edit() {
+    let bounded = |min_rows, max_rows| {
+        spec_with(|p| {
+            let items = root_table(p, "items");
+            items.min_rows = min_rows;
+            items.max_rows = max_rows;
+        })
+    };
+    const ROW: &str = r#"{"name": "N", "price": 1}"#;
+    let item = |id: u32| format!(r#"{{"id": {id}, "name": "N", "price": 1}}"#);
+    let cases = [
+        // An addition, then an edit inside a row.
+        (
+            bounded(2, Some(3)),
+            format!(r#"{{"$add": {{"4": {ROW}}}}}"#),
+            r#"{"3": {"price": 2}}"#.to_owned(),
+            "the table has 4 rows, not 2 to 3",
+        ),
+        // Two additions, then a deletion that leaves it over.
+        (
+            bounded(0, Some(3)),
+            format!(r#"{{"$add": {{"4": {ROW}, "5": {ROW}}}}}"#),
+            r#"{"$delete": [2]}"#.to_owned(),
+            "the table has 4 rows, not 0 to 3",
+        ),
+        // Two deletions, then an addition that leaves it under.
+        (
+            bounded(3, None),
+            r#"{"$delete": [1, 2]}"#.to_owned(),
+            format!(r#"{{"$add": {{"4": {ROW}}}}}"#),
+            "the table has 2 rows, fewer than 3",
+        ),
+        // The whole table replaced, then an edit inside a row.
+        (
+            bounded(0, Some(3)),
+            format!(
+                r#"{{"$replace": [{}, {}, {}, {}]}}"#,
+                item(1),
+                item(2),
+                item(3),
+                item(4)
+            ),
+            r#"{"1": {"price": 2}}"#.to_owned(),
+            "the table has 4 rows, not 0 to 3",
+        ),
+    ];
+    for (spec, first, later, message) in cases {
+        let packs = vec![
+            overlay("first", json!({}), &[("patches/data/items.json", &first)]),
+            overlay(
+                "later",
+                json!({"load_after": ["first"]}),
+                &[("patches/data/items.json", &later)],
+            ),
+        ];
+        let r = run(&spec, &LoadOptions::default(), packs);
+        let report = r.result.expect_err(message);
+        assert_eq!(
+            seen(&report, &r.sources),
+            [(
+                message.to_owned(),
+                some("first"),
+                some("first/patches/data/items.json:1:1")
+            )],
+            "{first} then {later}"
+        );
+    }
+}
+
+/// Tables reached through a nullable field, a union variant and list items
+/// are counted too.
+#[test]
+fn tables_behind_nullables_unions_and_lists_are_counted() {
+    let one = || notes_table(Some(1));
+    let page = StructTy::of(vec![("notes", FieldDef::opt(one()))]);
+    let kind = Ty::Union(kit_pack::ty::UnionTy {
+        kind_field: "kind".into(),
+        variants: BTreeMap::from([
+            ("plain".to_owned(), StructTy::of(Vec::new())),
+            (
+                "noted".to_owned(),
+                StructTy::of(vec![("notes", FieldDef::opt(one()))]),
+            ),
+        ]),
+    });
+    let spec = spec_with(|p| {
+        let fields = row_fields(root_table(p, "items"));
+        fields.insert("maybe".into(), FieldDef::opt(Ty::Nullable(Box::new(one()))));
+        fields.insert(
+            "pages".into(),
+            FieldDef::opt(Ty::List {
+                item: Box::new(Ty::Struct(page)),
+                max_items: 4,
+            }),
+        );
+        fields.insert("kind".into(), FieldDef::opt(kind));
+    });
+    let two = r#"{"a": {"text": "x"}, "b": {"text": "y"}}"#;
+    for (field, value, at) in [
+        ("maybe", format!(r#"{{"$replace": {two}}}"#), vec![]),
+        (
+            "pages",
+            format!(r#"[{{"notes": {two}}}]"#),
+            vec![Seg::Index(0), Seg::Field("notes".into())],
+        ),
+        (
+            "kind",
+            format!(r#"{{"$replace": {{"kind": "noted", "notes": {two}}}}}"#),
+            vec![Seg::Field("notes".into())],
+        ),
+    ] {
+        let patch = format!(r#"{{"3": {{"{field}": {value}}}}}"#);
+        let r = run(
+            &spec,
+            &LoadOptions::default(),
+            vec![overlay(
+                "two",
+                json!({}),
+                &[("patches/data/items.json", &patch)],
+            )],
+        );
+        let report = r.result.expect_err("two notes");
+        let mut want = vec![
+            Seg::Doc("items".into()),
+            Seg::Key(kit_pack::key::Key(vec![Atom::Int(3)])),
+            Seg::Field(field.into()),
+        ];
+        want.extend(at);
+        assert_eq!(row_count(&report.errors[0]), (want, 2), "{patch}");
+    }
+}
+
 #[test]
 fn row_bounds_that_cross_are_a_spec_error() {
     let mut pack = pack_spec();
@@ -290,6 +426,10 @@ fn budget_spec(max_bytes: u64) -> ContentSpec {
         };
         let fields = row_fields(root_table(p, "items"));
         fields.insert("notes".into(), FieldDef::opt(notes_table(None)));
+        fields.insert(
+            "motto".into(),
+            FieldDef::opt(Ty::Nullable(Box::new(str_ty(16)))),
+        );
         fields.insert("jots".into(), FieldDef::opt(Ty::Table(Box::new(jots))));
         fields.insert("tags".into(), FieldDef::opt(Ty::Set(Box::new(str_ty(8)))));
         p.budgets.push(Budget {
@@ -303,6 +443,7 @@ fn budget_spec(max_bytes: u64) -> ContentSpec {
                 },
                 BudgetPart::field("items", "tags", 0),
                 BudgetPart::field("items", "jots", 0),
+                BudgetPart::field("items", "motto", 0),
                 BudgetPart::field("dialogue", "text", 2),
             ],
             max_bytes,
@@ -325,7 +466,7 @@ fn a_budget_sums_nested_rows_sets_and_several_tables_and_blames_the_writer() {
         json!({}),
         &[(
             "patches/data/items.json",
-            "{\"2\": {\"notes\": {\"$replace\": {\"a\": {\"text\": \"frayed\"}}}, \"tags\": {\"$replace\": [\"old\"]}, \"jots\": {\"$replace\": {\"x\": [\"ab\"]}}}}",
+            "{\"2\": {\"notes\": {\"$replace\": {\"a\": {\"text\": \"frayed\"}}}, \"tags\": {\"$replace\": [\"old\"]}, \"jots\": {\"$replace\": {\"x\": [\"ab\"]}}, \"motto\": \"go\"}}",
         )],
     );
     let lines = overlay(
@@ -336,7 +477,7 @@ fn a_budget_sums_nested_rows_sets_and_several_tables_and_blames_the_writer() {
             "{\"hello\": {\"text\": [\"Halt.\", \"Who goes?\"]}}",
         )],
     );
-    let max = ROOT_TEXT + 7 + 3 + 2 + 11 - 1;
+    let max = ROOT_TEXT + 7 + 3 + 2 + 2 + 11 - 1;
     let r = run(
         &budget_spec(max),
         &LoadOptions::default(),
@@ -409,6 +550,11 @@ fn a_budget_sums_nested_rows_sets_and_several_tables_and_blames_the_writer() {
                 Seg::Key(kit_pack::key::Key(vec![Atom::Str("x".into())])),
                 Seg::Index(0),
             ],
+            2,
+            Some("notes"),
+        ),
+        (
+            vec![doc("items"), item(2), field("motto")],
             2,
             Some("notes"),
         ),

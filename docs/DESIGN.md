@@ -155,9 +155,12 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   budget, a row count, a rule) is blamed on the pack whose write last
   decided anything at, above or below its path (first, for a dangling
   reference, the pack that deleted its target; for a budget, the largest
-  string a pack wrote) and located where that pack's patch spells the
-  path, else in another patch or the root's files. A finding about a row
-  whose one field a pack wrote is that pack's, at the row in its patch.
+  string a pack wrote; for a row count, the pack that last added,
+  deleted or replaced rows, an addition first when there are too many and
+  a deletion first when too few, never one that only edited inside a row)
+  and located where that pack's patch spells the path, else in another
+  patch or the root's files. A finding about a row whose one field a pack
+  wrote is that pack's, at the row in its patch.
   With provenance off nothing is blamed and the location is still found.
 - **References.** A `Ty::Ref` names a table (its key grammar must match)
   or, in a content spec, a family placed with `each_file`: the key is then

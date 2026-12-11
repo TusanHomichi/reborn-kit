@@ -16,7 +16,7 @@ use crate::key::Atom;
 use crate::key::Key;
 use crate::manifest::PackId;
 use crate::node::Node;
-use crate::provenance::{Conflict, Ledger, Severity};
+use crate::provenance::{Conflict, Ledger, Op, Severity};
 use crate::report::{KitPackError, KitPackErrorKind, locate, pointer_of};
 use crate::ty::named_tables;
 use kit_diag::{Location, SourceMap};
@@ -274,7 +274,19 @@ impl Content {
             _ => None,
         };
         let path = blamed_path(&v);
-        let writer = path.as_deref().and_then(|p| ledger?.last_writer_within(p));
+        let writer = match &v {
+            // Rows a pack added or deleted change a count, not a field
+            // another pack edited inside a row.
+            Violation::RowCount { at, rows, min, .. } => {
+                let prefer = if *rows < *min as usize {
+                    Op::Delete
+                } else {
+                    Op::Add
+                };
+                ledger.and_then(|l| l.last_row_writer(at, prefer))
+            }
+            _ => path.as_deref().and_then(|p| ledger?.last_writer_within(p)),
+        };
         let pack = deleted_by.or_else(|| self.writer(writer?).cloned());
         let state = state.or_else(|| match path.as_deref()?.first()? {
             Seg::Doc(doc) => self.docs.get(doc),

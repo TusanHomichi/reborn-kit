@@ -251,6 +251,30 @@ impl Ledger {
             .map(|r| r.mod_ix)
     }
 
+    /// The mod whose write last changed which rows the table at `table`
+    /// holds: a write at it or above it, or the addition, deletion or
+    /// whole replacement of one of its rows (edits inside a row do not
+    /// count), the latest `prefer` write first.
+    #[must_use]
+    pub fn last_row_writer(&self, table: &[Seg], prefer: Op) -> Option<u32> {
+        let above = (0..=table.len()).filter_map(|n| self.entries.get(&table[..n]));
+        let rows = self
+            .entries
+            .range(table.to_vec()..)
+            .take_while(|(k, _)| k.starts_with(table))
+            .filter(|(k, _)| k.len() == table.len() + 1)
+            .map(|(_, recs)| recs);
+        let writes: Vec<&WriteRec> = above.chain(rows).flatten().collect();
+        let latest = |of: &dyn Fn(&WriteRec) -> bool| {
+            writes
+                .iter()
+                .filter(|r| of(r))
+                .max_by_key(|r| r.seq)
+                .map(|r| r.mod_ix)
+        };
+        latest(&|r| r.op == prefer).or_else(|| latest(&|_| true))
+    }
+
     /// The latest write at `path` or at an ancestor of it, with whether it
     /// is at `path` itself: what decided the value there, if any write did.
     pub(crate) fn decided(&self, path: &[Seg]) -> Option<(bool, &WriteRec)> {
