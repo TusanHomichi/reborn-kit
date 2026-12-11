@@ -8,7 +8,7 @@ use crate::key::KeyTy;
 use crate::num::FloatPolicy;
 use crate::provenance::{Ledger, Off};
 use crate::ty::{
-    DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, StructTy, TableSpec, Ty,
+    DocSpec, Encoding, Extras, FieldDef, Layout, Order, PackSpec, Rows, StructTy, TableSpec, Ty,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,6 +67,7 @@ pub fn spec() -> PackSpec {
         root: Ty::Table(Box::new(table)),
         floats: FloatPolicy::Disallow,
         layout: Layout::File,
+        extras: Extras::Refuse,
     };
     PackSpec {
         docs: BTreeMap::from([("items".to_owned(), doc)]),

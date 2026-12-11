@@ -12,7 +12,7 @@ use kit_pack::key::KeyTy;
 use kit_pack::num::FloatPolicy;
 use kit_pack::schema::{patch_schema, value_schema};
 use kit_pack::ty::{
-    DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, SpecProblem, TableSpec, Ty,
+    DocSpec, Encoding, Extras, FieldDef, Layout, Order, PackSpec, Rows, SpecProblem, TableSpec, Ty,
     validate_spec,
 };
 use serde_json::{Value, json};
@@ -46,6 +46,7 @@ fn shop(price: FieldDef, floats: FloatPolicy) -> PackSpec {
                 root: Ty::Table(Box::new(table)),
                 floats,
                 layout: Layout::File,
+                extras: Extras::Refuse,
             },
         )]),
         budgets: Vec::new(),

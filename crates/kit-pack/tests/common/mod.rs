@@ -1,7 +1,7 @@
 //! Synthetic fixture spec shared by the test crates. Every shape the kit
 //! supports appears here: area-of-effect geometry and phase triggers as
 //! tagged unions, stable, dense, map and directory tables, sets, grids,
-//! ladders, references and budgets. Every record, key, bound and value is
+//! ladders, references, budgets and text keys. Every record, key, bound and value is
 //! invented.
 #![allow(dead_code)]
 
@@ -18,8 +18,8 @@ use kit_pack::num::{FloatPolicy, FloatWidth};
 use kit_pack::provenance::Off;
 use kit_pack::testkit::generate::{Gen, Rng};
 use kit_pack::ty::{
-    Budget, BudgetPart, DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, SlotClass,
-    StructTy, TableSpec, Ty, UnionTy, validate_spec,
+    Budget, BudgetPart, DocSpec, Encoding, Extras, FieldDef, Layout, Order, PackSpec, Rows,
+    SlotClass, StructTy, TableSpec, Ty, UnionTy, validate_spec,
 };
 use proptest::test_runner::Config;
 use serde_json::{Value, json};
@@ -215,6 +215,7 @@ pub fn spec(floats: FloatPolicy) -> PackSpec {
         root,
         floats,
         layout: Layout::File,
+        extras: Extras::Refuse,
     };
     let mut docs = BTreeMap::new();
     docs.insert(
@@ -356,7 +357,34 @@ pub fn spec(floats: FloatPolicy) -> PackSpec {
             ),
             floats,
             layout: Layout::Dir,
+            extras: Extras::Refuse,
         },
+    );
+    // Text keys: names, paths and glyphs outside the identifier grammar.
+    docs.insert(
+        "glyphs".to_owned(),
+        doc(table(
+            Some("glyphs"),
+            KeyTy::text(4),
+            Encoding::MapObject,
+            Rows::Uniform(strukt(vec![
+                ("width", FieldDef::req(int(0, 15))),
+                ("label", FieldDef::opt(s(8))),
+            ])),
+            true,
+            true,
+        )),
+    );
+    docs.insert(
+        "files".to_owned(),
+        doc(table(
+            Some("files"),
+            KeyTy::text(24),
+            keyed("path", Order::Stable),
+            Rows::Uniform(strukt(vec![("size", FieldDef::req(int(0, 9999)))])),
+            true,
+            true,
+        )),
     );
     let spec = PackSpec {
         docs,

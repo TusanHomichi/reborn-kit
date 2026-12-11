@@ -159,6 +159,7 @@ impl V<'_> {
         let cx = crate::wire::Cx {
             floats: self.floats,
             mode: crate::wire::Mode::Base,
+            extras: crate::ty::Extras::Refuse,
         };
         match crate::wire::decode(ty, default, &cx) {
             Ok(node) if crate::wire::encode(ty, &node) == *default => Ok(()),
@@ -170,10 +171,14 @@ impl V<'_> {
         if t.max_rows.is_some_and(|max| max < t.min_rows) {
             return Err(self.fail(SpecProblem::BadRowCount));
         }
+        // A text atom may hold `:`, which joins a composite key's atoms,
+        // so it only keys a table on its own.
+        let composite = t.key.0.len() > 1;
         let key_ok = !t.key.0.is_empty()
             && t.key.0.iter().all(|a| match a {
                 AtomTy::Int { digits } => (1..=15).contains(digits),
                 AtomTy::Str { max_len } => *max_len >= 1,
+                AtomTy::Text { max_len } => *max_len >= 1 && !composite,
             });
         if !key_ok {
             return Err(self.fail(SpecProblem::BadKey));

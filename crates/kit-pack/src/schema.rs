@@ -5,15 +5,17 @@
 //! The patch schema accepts exactly what [`crate::patch::parse`] accepts,
 //! except for the static rules JSON Schema cannot express (see
 //! [`crate::error::ErrorClass::ShapeGap`]); there the schema is looser and
-//! the parser is the authority.
+//! the parser is the authority. [`ContentSpec::patch_schema`] adds the
+//! shorthand keys of the codecs bound in a content spec at their sites.
 
+use crate::content::{Binding, ContentSpec, Here, Sites, by_field, into_rows, records};
 use crate::key::KeyTy;
 use crate::manifest::{
     GameExt, ID_MAX_LEN, ID_PUNCTUATION, PackKind, SUPPORTED_SCHEMA_VERSIONS, WINDOWS_RESERVED,
 };
 use crate::num::FloatPolicy;
 use crate::ty::{
-    Charset, DocSpec, Encoding, FieldDef, Layout, Rows, StructTy, TableSpec, Ty, UnionTy,
+    Charset, DocSpec, Encoding, Extras, FieldDef, Layout, Rows, StructTy, TableSpec, Ty, UnionTy,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -26,6 +28,8 @@ struct S<'a> {
     caps: &'a BTreeSet<String>,
     /// Base data: every field may appear, whatever its access.
     base: bool,
+    /// Base data that keeps undeclared fields ([`Extras::KeepFromRoot`]).
+    extras: bool,
 }
 
 fn obj(props: Map<String, Value>, required: Vec<String>) -> Value {
@@ -110,7 +114,14 @@ impl S<'_> {
             }
             props.insert(name.clone(), field);
         }
-        obj(props, required)
+        let mut out = obj(props, required);
+        if self.extras {
+            // Any other member, as an opaque value, under a name that is
+            // not a directive.
+            out["additionalProperties"] = json!({"$ref": "#/$defs/any"});
+            out["propertyNames"] = json!({"not": {"pattern": "^\\$"}});
+        }
+        out
     }
 
     fn complete_union(&self, u: &UnionTy) -> Value {
@@ -174,8 +185,8 @@ impl S<'_> {
         }
     }
 
-    fn field(&self, f: &FieldDef) -> Value {
-        let p = self.patch(&f.ty);
+    fn field(&self, f: &FieldDef, here: &[Here<'_>]) -> Value {
+        let p = self.patch(&f.ty, here);
         if f.required {
             p
         } else {
@@ -183,22 +194,58 @@ impl S<'_> {
         }
     }
 
-    fn sparse(&self, st: &StructTy) -> Value {
-        let props = st
+    /// A sparse struct patch; `here` are the codec bindings on their way
+    /// through this struct (those whose records it is add their keys).
+    fn sparse(&self, st: &StructTy, here: &[Here<'_>]) -> Value {
+        let mut fields = by_field(here);
+        let mut props: Map<String, Value> = st
             .fields
             .iter()
             .filter(|(_, f)| self.writable(f))
-            .map(|(n, f)| (n.clone(), self.field(f)))
+            .map(|(n, f)| {
+                let sub = fields.remove(n.as_str()).unwrap_or_default();
+                (n.clone(), self.field(f, &sub))
+            })
             .collect();
-        obj(props, Vec::new())
+        let mut exclusive = Map::new();
+        let mut constraints = Vec::new();
+        for binding in records(here) {
+            let codec = binding.codec.as_ref();
+            props.extend(
+                codec
+                    .patch_key_schemas()
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v)),
+            );
+            // A shorthand key beside a field its codec writes is a
+            // shorthand conflict.
+            let written: Map<String, Value> = codec
+                .writes()
+                .iter()
+                .map(|w| ((*w).to_owned(), json!(false)))
+                .collect();
+            for k in codec.keys() {
+                exclusive.insert((*k).to_owned(), json!({ "properties": written }));
+            }
+            constraints.extend(codec.patch_constraints());
+        }
+        let mut out = obj(props, Vec::new());
+        if !exclusive.is_empty() {
+            out["dependentSchemas"] = Value::Object(exclusive);
+        }
+        if !constraints.is_empty() {
+            out["allOf"] = Value::Array(constraints);
+        }
+        out
     }
 
-    /// Schema of a patch.
-    fn patch(&self, ty: &Ty) -> Value {
+    /// Schema of a patch; `here` are the codec bindings on their way
+    /// through this value (empty outside a content spec's sites).
+    fn patch(&self, ty: &Ty, here: &[Here<'_>]) -> Value {
         match ty {
-            Ty::Nullable(inner) => any_of(vec![json!({"type": "null"}), self.patch(inner)]),
+            Ty::Nullable(inner) => any_of(vec![json!({"type": "null"}), self.patch(inner, here)]),
             Ty::Struct(st) => any_of(vec![
-                self.sparse(st),
+                self.sparse(st, here),
                 directive("$replace", self.complete(ty)),
             ]),
             Ty::Union(u) => {
@@ -210,7 +257,7 @@ impl S<'_> {
                 {
                     branches.extend(tagged.iter().cloned());
                 }
-                branches.extend(u.variants.values().map(|v| self.sparse(v)));
+                branches.extend(u.variants.values().map(|v| self.sparse(v, &[])));
                 any_of(branches)
             }
             Ty::Set(item) => {
@@ -236,25 +283,35 @@ impl S<'_> {
                 any_of(vec![cells, directive("$replace", self.complete(ty))])
             }
             Ty::Table(t) => any_of(vec![
-                self.table_patch(t),
+                self.table_patch(t, here),
                 directive("$replace", self.complete(ty)),
             ]),
             _ => self.complete(ty),
         }
     }
 
-    fn table_patch(&self, t: &TableSpec) -> Value {
+    fn table_patch(&self, t: &TableSpec, here: &[Here<'_>]) -> Value {
         let mut props = Map::new();
         let mut out = json!({"type": "object", "additionalProperties": false});
         match &t.rows {
             Rows::Uniform(row) => {
-                out["patternProperties"] = json!({ t.key.name_pattern(): self.patch(row) });
+                let sub = into_rows(here);
+                out["patternProperties"] = json!({ t.key.name_pattern(): self.patch(row, &sub) });
                 if t.add {
+                    // A row added with a shorthand its codec expands
+                    // without a base; rows carry no key fields here, in
+                    // any encoding.
+                    let mut rows = vec![self.complete(row)];
+                    rows.extend(records(&sub).filter_map(|b| b.codec.add_row_schema()));
+                    let added = match rows.len() {
+                        1 => rows.remove(0),
+                        _ => any_of(rows),
+                    };
                     props.insert(
                         "$add".into(),
                         json!({
                             "type": "object", "minProperties": 1, "additionalProperties": false,
-                            "patternProperties": { t.key.name_pattern(): self.complete(row) }
+                            "patternProperties": { t.key.name_pattern(): added }
                         }),
                     );
                 }
@@ -262,7 +319,7 @@ impl S<'_> {
             Rows::BySlot(classes) => {
                 for c in classes {
                     for slot in c.first..=c.last {
-                        props.insert(slot.to_string(), self.patch(&c.row));
+                        props.insert(slot.to_string(), self.patch(&c.row, &[]));
                     }
                 }
             }
@@ -299,22 +356,55 @@ fn wrap(s: &S<'_>, body: Value) -> Value {
     root
 }
 
-/// Schema of one patch file of `doc`, for a mod holding `caps`.
+/// Schema of one patch file of `doc`, for a mod holding `caps`. Shorthand
+/// keys are not part of it: see [`ContentSpec::patch_schema`].
 #[must_use]
 pub fn patch_schema(doc: &DocSpec, caps: &BTreeSet<String>) -> Value {
+    patch_schema_with(doc, caps, &[])
+}
+
+/// [`patch_schema`] with the shorthand keys of `bindings` (codecs bound to
+/// `doc`) at their sites.
+pub(crate) fn patch_schema_with(
+    doc: &DocSpec,
+    caps: &BTreeSet<String>,
+    bindings: &[&Binding],
+) -> Value {
     let s = S {
         floats: doc.floats,
         caps,
         base: false,
+        extras: false,
     };
+    let sites = Sites::new(bindings.iter().copied());
+    let here = sites.root();
     let body = match (doc.layout, &doc.root) {
-        (Layout::Dir, Ty::Table(t)) => s.table_patch(t),
-        (_, root) => s.patch(root),
+        (Layout::Dir, Ty::Table(t)) => s.table_patch(t, &here),
+        (_, root) => s.patch(root, &here),
     };
     wrap(&s, body)
 }
 
+impl ContentSpec {
+    /// Schema of one patch file of spec document `doc` (a family's name
+    /// for its members), for a mod holding `caps`: [`patch_schema`] with
+    /// the keys of the codecs bound to it at their sites. A shorthand
+    /// key beside a field its codec writes is refused, and so is one in a
+    /// complete value, except an `$add` row of a codec that offers
+    /// [`ShorthandCodec::add_row_schema`](crate::codec::ShorthandCodec::add_row_schema).
+    /// `None` for a name the spec does not declare.
+    #[must_use]
+    pub fn patch_schema(&self, doc: &str, caps: &BTreeSet<String>) -> Option<Value> {
+        let spec = self.pack.docs.get(doc)?;
+        let bindings: Vec<&Binding> = self.bindings(doc).collect();
+        Some(patch_schema_with(spec, caps, &bindings))
+    }
+}
+
 /// Schema of `doc`'s base wire form (one file of it, for merged directories).
+/// A document that keeps root extras ([`Extras::KeepFromRoot`]) accepts any
+/// other member of a struct or union value whose name does not start with
+/// `$`; patch schemas never do.
 #[must_use]
 pub fn value_schema(doc: &DocSpec) -> Value {
     let all = BTreeSet::new();
@@ -322,6 +412,7 @@ pub fn value_schema(doc: &DocSpec) -> Value {
         floats: doc.floats,
         caps: &all,
         base: true,
+        extras: doc.extras == Extras::KeepFromRoot,
     };
     wrap(&s, s.complete(&doc.root))
 }

@@ -14,7 +14,7 @@ use kit_pack::manifest::{GameExt, PackKind};
 use kit_pack::num::FloatPolicy;
 use kit_pack::source::MemorySource;
 use kit_pack::ty::{
-    DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, StructTy, TableSpec, Ty,
+    DocSpec, Encoding, Extras, FieldDef, Layout, Order, PackSpec, Rows, StructTy, TableSpec, Ty,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -228,6 +228,7 @@ pub fn pack_spec() -> PackSpec {
         root,
         floats: FloatPolicy::Disallow,
         layout,
+        extras: Extras::Refuse,
     };
     PackSpec {
         docs: BTreeMap::from([

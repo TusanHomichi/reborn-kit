@@ -31,7 +31,7 @@ use kit_pack::schema::{patch_schema, value_schema};
 use kit_pack::source::{DirectorySource, MemorySource, PackSource, RelPath, SourceError};
 use kit_pack::testkit::generate::{Gen, Rng};
 use kit_pack::testkit::infer::{infer, policy_for};
-use kit_pack::ty::{DocSpec, Layout, PackSpec, Ty};
+use kit_pack::ty::{DocSpec, Extras, Layout, PackSpec, Ty};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -158,6 +158,7 @@ fn infer_layout(src: &Wrapped) -> Inferred {
             root: infer(&[&value], floats),
             floats,
             layout: Layout::File,
+            extras: Extras::Refuse,
         };
         let doc = if decode_doc(&typed, &DocWire::File(value.clone())).is_ok() {
             typed
@@ -177,6 +178,7 @@ fn infer_layout(src: &Wrapped) -> Inferred {
             width: FloatWidth::F64,
         },
         layout: Layout::File,
+        extras: Extras::Refuse,
     };
     for dir in &family_dirs {
         pack.docs.insert((*dir).to_owned(), opaque.clone());

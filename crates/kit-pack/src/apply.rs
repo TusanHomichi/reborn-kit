@@ -108,7 +108,9 @@ fn strip(ty: &Ty) -> &Ty {
 /// Restores into `new` every field a patch may not write, from its
 /// counterpart in `old` (same field, same union variant, same table key) at
 /// any depth, and checks that required ones are present. Patches never hold
-/// such fields ([`writable_part`]), so a whole replacement keeps them.
+/// such fields ([`writable_part`]), so a whole replacement keeps them. The
+/// undeclared fields a root document kept ([`crate::ty::Extras`]) are such
+/// fields too.
 pub(crate) fn carry(
     ty: &Ty,
     old: Option<&Node>,
@@ -116,13 +118,15 @@ pub(crate) fn carry(
     caps: &BTreeSet<String>,
 ) -> Result<()> {
     match (strip(ty), new) {
-        (Ty::Struct(st), Node::Struct(fields)) => carry_fields(st, struct_of(old), fields, caps),
+        (Ty::Struct(st), Node::Struct(fields)) => {
+            carry_fields(st, None, struct_of(old), fields, caps)
+        }
         (Ty::Union(u), Node::Struct(fields)) => {
             let Some(variant) = variant_of(u, fields) else {
                 return Ok(());
             };
             let old = struct_of(old).filter(|m| m.get(&u.kind_field) == fields.get(&u.kind_field));
-            carry_fields(variant, old, fields, caps)
+            carry_fields(variant, Some(&u.kind_field), old, fields, caps)
         }
         (Ty::Table(t), Node::Table(table)) => {
             let old = match old {
@@ -155,12 +159,19 @@ fn variant_of<'t>(u: &'t UnionTy, fields: &BTreeMap<String, Node>) -> Option<&'t
     }
 }
 
+/// [`carry`] for the fields of `st` (a union variant when `tag` names its
+/// tag field).
 fn carry_fields(
     st: &StructTy,
+    tag: Option<&String>,
     old: Option<&BTreeMap<String, Node>>,
     fields: &mut BTreeMap<String, Node>,
     caps: &BTreeSet<String>,
 ) -> Result<()> {
+    let undeclared = |name: &String| !st.fields.contains_key(name) && Some(name) != tag;
+    for (name, kept) in old.into_iter().flatten().filter(|(n, _)| undeclared(n)) {
+        fields.insert(name.clone(), kept.clone());
+    }
     for (name, f) in &st.fields {
         let before = old.and_then(|m| m.get(name));
         if f.writable(caps) {
@@ -183,6 +194,7 @@ fn carry_fields(
                             width: crate::num::FloatWidth::F64,
                         },
                         mode: crate::wire::Mode::Base,
+                        extras: crate::ty::Extras::Refuse,
                     };
                     let node = crate::wire::decode(&f.ty, default, &cx)
                         .map_err(|e| e.at(Seg::Field(name.clone())))?;

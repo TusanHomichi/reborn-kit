@@ -1,6 +1,6 @@
 # Design
 
-reborn-kit v0.2: what each crate owns, the decisions behind it, and what is
+reborn-kit v0.3: what each crate owns, the decisions behind it, and what is
 left for the first games to adopt it. The code is the reference; this page is
 the map and the reasons.
 
@@ -35,11 +35,23 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   (keys are positions, append only at the end), id-keyed arrays (keys in
   record fields, base order kept), and map objects (keys as property
   names, composite keys spelled `a:1` as names and `["a", 1]` as values).
-  Rows may depend on the slot (`Rows::BySlot`).
+  Rows may depend on the slot (`Rows::BySlot`). Key atoms are integers,
+  identifiers (`[a-z0-9_][a-z0-9_.]*`) or text (`KeyTy::text`: printable
+  ASCII not starting with `$`, for names, paths and single glyphs). A text
+  atom may hold `:`, so it only keys a table on its own, never in a
+  composite key (`BadKey`).
 - **Fields.** Required or optional, writable, read-only (code-backed or
   derived), or gated by a capability a mod declares and the host provides.
   A declared default fills complete values written by patches; base data
   always spells every required field.
+- **Root extras.** A document declared with `Extras::KeepFromRoot` keeps
+  undeclared members of its root base data (builder metadata) verbatim, as
+  opaque values under its number policy, so an unmodified root round-trips
+  byte for byte. No patch may write one: sparse edits, `$add`, `$replace`
+  and union switches still refuse them (`UnknownField`), and so does every
+  patch schema; only `value_schema` admits them. They ride along with their
+  struct like read-only fields: a `$replace` keeps them, a union variant
+  switch drops them, and a diff that changes one fails.
 - **Provenance** is opt-in. The ledger records who wrote each path; two
   writes by packs that do not order each other are an unordered conflict,
   refused by the default policy, while `requires`/`load_after`/
@@ -188,14 +200,26 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   text). Post-merge findings are spelled in the file an author fixes: by
   position in a dense array, by key fields in an id-keyed array, by name or
   under `$add` in a patch.
-- **Shorthand codecs.** A codec owns a few authoring keys at a site (rows of
-  a table, or the root of a one-file document) and the fields they write.
+- **Shorthand codecs.** A codec owns a few authoring keys at a site and the
+  fields they write. A site is the rows of a named table, the root of a
+  one-file document, or the rows of any table reached from a document root
+  through struct fields and the rows of enclosing tables
+  (`Site::NestedRows`); two codecs on the same records may not share a key.
   The loader expands a shorthand against the record as earlier layers
   composed it, diffs the result into ordinary sparse writes, and merges them
   into the patch, so provenance, conflicts and schemas see plain writes.
-  A plain member writing a codec field in the same edit, an expansion
-  touching undeclared fields, and a shorthand inside `$add`/`$replace` are
-  refused. `round_trip` checks the encode/expand law.
+  A row added under the bound table's `$add` may use a shorthand when the
+  codec offers `expand_new`, which builds the complete row from the
+  shorthand and the row's plain members; the row may differ from those
+  members only in the codec's fields. A plain member writing a codec field
+  in the same edit, an expansion touching undeclared fields, and a
+  shorthand in any other complete value (`$replace`, an enclosing table's
+  `$add`, a mod-added family member) are refused. A lazy document's
+  shorthand waits for its composition; mount refuses only what needs no
+  base. `ContentSpec::patch_schema` adds each codec's keys at its sites,
+  refuses a key beside a field its codec writes, and offers a codec's
+  `add_row_schema` for added rows. `round_trip` checks the encode/expand
+  law.
 - **Saves.** `save_plan` keeps the vanilla save folder for art-only packs
   (assets the game's presentation policy declares harmless, and patches to
   or new members of documents the content spec marks `presentation_only`)

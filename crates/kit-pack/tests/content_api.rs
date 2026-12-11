@@ -16,7 +16,7 @@ use kit_pack::num::FloatPolicy;
 use kit_pack::report::{KitPackErrorKind, Report};
 use kit_pack::source::MemorySource;
 use kit_pack::ty::{
-    DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, StructTy, TableSpec, Ty,
+    DocSpec, Encoding, Extras, FieldDef, Layout, Order, PackSpec, Rows, StructTy, TableSpec, Ty,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -370,6 +370,7 @@ fn town_spec() -> ContentSpec {
                 root: Ty::Struct(town),
                 floats: FloatPolicy::Disallow,
                 layout: Layout::File,
+                extras: Extras::Refuse,
             },
         )]),
         budgets: Vec::new(),

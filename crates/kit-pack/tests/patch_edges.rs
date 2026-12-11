@@ -11,7 +11,7 @@ use kit_pack::compose::{ComposeError, DocPatch, DocWire, Pack, decode_doc, diff_
 use kit_pack::error::{PatchErrorKind, Seg};
 use kit_pack::key::KeyTy;
 use kit_pack::patch::Patch;
-use kit_pack::ty::{DocSpec, FieldDef, Layout, Order, PackSpec, Rows, Ty, validate_spec};
+use kit_pack::ty::{DocSpec, Extras, FieldDef, Layout, Order, PackSpec, Rows, Ty, validate_spec};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +23,7 @@ fn one_doc(root: Ty) -> PackSpec {
                 root,
                 floats: lenient(),
                 layout: Layout::File,
+                extras: Extras::Refuse,
             },
         )]),
         budgets: Vec::new(),

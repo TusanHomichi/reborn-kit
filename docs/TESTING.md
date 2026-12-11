@@ -21,6 +21,18 @@
   references to family members, each at `load`, `doc`, `check` and
   reload where it applies, blamed on the pack that wrote inside the
   failing row or table and located in its patch.
+- **Shorthand codecs** (`nested_codecs.rs`, `codec_schemas.rs`): codecs
+  at nested sites in eager, lazy and merged-directory documents and in
+  rows added under `$add`, every refusal located at the member the author
+  wrote and blamed on its pack; the codec-aware patch schema equals the
+  engine's without codecs and agrees with the loader on shorthands used,
+  misused and misplaced.
+- **Keys and extras** (`text_keys.rs`, `root_extras.rs`): text keys agree
+  byte by byte across the atom check, the parser and both schemas, never
+  join a composite key, and load, patch, diff, conflict and locate with
+  escaped pointers; root extras round-trip, survive a `$replace`, vanish
+  with a variant switch, keep apply∘diff the identity, and are refused by
+  every patch and patch schema.
 - **Lazy documents and families** (`lazy_refs.rs`, `lazy_conflicts.rs`,
   `open_families.rs`, `footprint.rs`): references out of lazy documents
   checked when they compose, unordered conflicts refused at `load` without
@@ -61,8 +73,8 @@
 
 ## Mutation testing [local]
 
-This run is from v0.1 and was not repeated for v0.2; v0.2's changes were
-each checked with the targeted mutants below.
+This run is from v0.1 and was not repeated for v0.2 or v0.3; v0.2's
+changes were each checked with the targeted mutants below.
 
 The mutated scope is the code with the fewest property tests: the loader,
 the pack seams and the settings store (14 files). The patch engine,

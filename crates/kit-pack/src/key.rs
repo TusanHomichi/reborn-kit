@@ -2,9 +2,12 @@
 //! property name and one as a JSON value.
 //!
 //! Integer atoms are `0` or digits without a leading zero, below
-//! `10^digits`. String atoms are `[a-z0-9_][a-z0-9_.]*`. Composite keys join
-//! atoms with `:` in property names (no atom can contain `:`) and are arrays
-//! as values. No key can start with `$`, which is reserved for directives.
+//! `10^digits`. String atoms are `[a-z0-9_][a-z0-9_.]*`. Text atoms are any
+//! printable ASCII (`0x20..=0x7E`) not starting with `$`, for tables keyed by
+//! names, paths or single glyphs; they stand alone, never in a composite
+//! key. Composite keys join atoms with `:` in property names (no atom they
+//! admit can contain `:`) and are arrays as values. No key can start with
+//! `$`, which is reserved for directives.
 
 use crate::error::{Expected, PatchErrorKind};
 use crate::num::{FloatPolicy, read_int};
@@ -53,6 +56,12 @@ pub enum AtomTy {
         /// Maximum length.
         max_len: u8,
     },
+    /// Printable ASCII string of `1..=max_len` bytes, not starting with
+    /// `$`; only as a table's single key atom.
+    Text {
+        /// Maximum length.
+        max_len: u8,
+    },
 }
 
 fn is_head(c: u8) -> bool {
@@ -65,7 +74,7 @@ impl AtomTy {
     pub fn max_int(&self) -> i64 {
         match self {
             Self::Int { digits } => 10_i64.pow(u32::from(*digits)) - 1,
-            Self::Str { .. } => 0,
+            Self::Str { .. } | Self::Text { .. } => 0,
         }
     }
 
@@ -77,6 +86,25 @@ impl AtomTy {
             && b.len() <= usize::from(max_len)
             && is_head(b[0])
             && b[1..].iter().all(|&c| is_head(c) || c == b'.')
+    }
+
+    /// Whether a string is a valid text atom.
+    #[must_use]
+    pub fn text_ok(s: &str, max_len: u8) -> bool {
+        let b = s.as_bytes();
+        !b.is_empty()
+            && b.len() <= usize::from(max_len)
+            && b[0] != b'$'
+            && b.iter().all(|c| (0x20..=0x7E).contains(c))
+    }
+
+    /// Whether `s` is in this string grammar (never for integers).
+    fn str_in(&self, s: &str) -> bool {
+        match self {
+            Self::Int { .. } => false,
+            Self::Str { max_len } => Self::str_ok(s, *max_len),
+            Self::Text { max_len } => Self::text_ok(s, *max_len),
+        }
     }
 
     fn parse_name(&self, s: &str) -> Option<Atom> {
@@ -92,7 +120,7 @@ impl AtomTy {
                 }
                 s.parse::<i64>().ok().map(Atom::Int)
             }
-            Self::Str { max_len } => Self::str_ok(s, *max_len).then(|| Atom::Str(s.to_owned())),
+            Self::Str { .. } | Self::Text { .. } => self.str_in(s).then(|| Atom::Str(s.to_owned())),
         }
     }
 
@@ -103,8 +131,8 @@ impl AtomTy {
     ) -> Result<Atom, PatchErrorKind> {
         match self {
             Self::Int { .. } => read_int(v, 0, self.max_int(), floats).map(Atom::Int),
-            Self::Str { max_len } => match v {
-                Value::String(s) if Self::str_ok(s, *max_len) => Ok(Atom::Str(s.clone())),
+            Self::Str { .. } | Self::Text { .. } => match v {
+                Value::String(s) if self.str_in(s) => Ok(Atom::Str(s.clone())),
                 Value::String(s) => Err(PatchErrorKind::InvalidKey(s.clone())),
                 _ => Err(PatchErrorKind::WrongType(Expected::String)),
             },
@@ -115,13 +143,18 @@ impl AtomTy {
         match self {
             Self::Int { digits } => format!("(0|[1-9][0-9]{{0,{}}})", digits - 1),
             Self::Str { max_len } => format!("[a-z0-9_][a-z0-9_.]{{0,{}}}", max_len - 1),
+            // Printable ASCII, the first character anything but `$`.
+            Self::Text { max_len: 1 } => r"[\x20-\x23\x25-\x7e]".to_owned(),
+            Self::Text { max_len } => {
+                format!(r"[\x20-\x23\x25-\x7e][\x20-\x7e]{{0,{}}}", max_len - 1)
+            }
         }
     }
 
     fn value_schema(&self) -> Value {
         match self {
             Self::Int { .. } => json!({"type": "integer", "minimum": 0, "maximum": self.max_int()}),
-            Self::Str { .. } => {
+            Self::Str { .. } | Self::Text { .. } => {
                 json!({"type": "string", "pattern": format!("^{}$", self.name_regex())})
             }
         }
@@ -132,7 +165,7 @@ impl AtomTy {
     pub fn admits(&self, atom: &Atom) -> bool {
         match (self, atom) {
             (Self::Int { .. }, Atom::Int(i)) => (0..=self.max_int()).contains(i),
-            (Self::Str { max_len }, Atom::Str(s)) => Self::str_ok(s, *max_len),
+            (Self::Str { .. } | Self::Text { .. }, Atom::Str(s)) => self.str_in(s),
             _ => false,
         }
     }
@@ -204,12 +237,27 @@ impl KeyTy {
         Self(vec![AtomTy::Str { max_len }])
     }
 
+    /// Single printable-ASCII text keys of at most `max_len` bytes
+    /// ([`AtomTy::Text`]).
+    #[must_use]
+    pub fn text(max_len: u8) -> Self {
+        Self(vec![AtomTy::Text { max_len }])
+    }
+
     /// Parses a property-name spelling.
     ///
     /// # Errors
     ///
     /// [`PatchErrorKind::InvalidKey`] when the name is outside the grammar.
     pub fn parse_name(&self, s: &str) -> Result<Key, PatchErrorKind> {
+        // A single atom is the whole name: only composite keys split on
+        // `:`, which a text atom may hold.
+        if let [one] = self.0.as_slice() {
+            return one
+                .parse_name(s)
+                .map(|a| Key(vec![a]))
+                .ok_or_else(|| PatchErrorKind::InvalidKey(s.to_owned()));
+        }
         let parts: Vec<&str> = s.split(':').collect();
         if parts.len() != self.0.len() {
             return Err(PatchErrorKind::InvalidKey(s.to_owned()));

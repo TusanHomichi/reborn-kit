@@ -8,7 +8,9 @@
 
 use crate::codec::ShorthandCodec;
 use crate::source::RelPath;
-use crate::ty::{Layout, PackSpec, SpecError, StructTy, Ty, named_tables, validate_spec_with};
+use crate::ty::{
+    Layout, PackSpec, Rows, SpecError, StructTy, Ty, named_tables, validate_spec_with,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -65,6 +67,23 @@ pub enum Site {
     Rows(String),
     /// The root struct of a one-file document or family.
     Root(String),
+    /// Record edits of a table reached from `doc`'s root along `path`
+    /// (through struct fields and enclosing tables' rows).
+    NestedRows {
+        /// Document or family name.
+        doc: String,
+        /// Path from the document root to the target table.
+        path: Vec<SiteStep>,
+    },
+}
+
+/// One step from a document root to a table whose rows carry a shorthand codec.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SiteStep {
+    /// Descend into a struct field.
+    Field(String),
+    /// Descend into each row of an enclosing uniform table.
+    Row,
 }
 
 /// One document's placement and load mode.
@@ -87,10 +106,80 @@ pub struct DocEntry {
 pub(crate) struct Binding {
     /// Document (or family) name.
     pub(crate) doc: String,
-    /// Struct fields from the document root to the table (`Rows` only).
-    pub(crate) fields: Option<Vec<String>>,
+    /// Steps from the document root to the table whose record edits carry
+    /// the codec's keys; `None` for a document root.
+    pub(crate) path: Option<Vec<SiteStep>>,
     /// The codec.
     pub(crate) codec: Arc<dyn ShorthandCodec>,
+}
+
+impl Binding {
+    /// Steps from the document root to the records whose patches carry the
+    /// codec's keys: the bound table's rows, or the root itself.
+    pub(crate) fn record_path(&self) -> Vec<SiteStep> {
+        let mut steps = self.path.clone().unwrap_or_default();
+        if self.path.is_some() {
+            steps.push(SiteStep::Row);
+        }
+        steps
+    }
+}
+
+/// Bindings with their record paths, for a walk from a document root that
+/// the loader's shorthand expansion and the patch schema share.
+pub(crate) struct Sites<'b>(Vec<(Vec<SiteStep>, &'b Binding)>);
+
+impl<'b> Sites<'b> {
+    pub(crate) fn new(bindings: impl IntoIterator<Item = &'b Binding>) -> Self {
+        Self(bindings.into_iter().map(|b| (b.record_path(), b)).collect())
+    }
+
+    /// Every binding, as seen from the document root.
+    pub(crate) fn root(&self) -> Vec<Here<'_>> {
+        self.0
+            .iter()
+            .map(|(rest, binding)| Here { rest, binding })
+            .collect()
+    }
+}
+
+/// A binding still on its way: the steps left from here to its records.
+#[derive(Clone, Copy)]
+pub(crate) struct Here<'b> {
+    pub(crate) rest: &'b [SiteStep],
+    pub(crate) binding: &'b Binding,
+}
+
+/// The bindings whose records are here.
+pub(crate) fn records<'a, 'b>(here: &'a [Here<'b>]) -> impl Iterator<Item = &'b Binding> + 'a {
+    here.iter().filter(|h| h.rest.is_empty()).map(|h| h.binding)
+}
+
+/// Bindings whose next step is a struct field, grouped by that field.
+pub(crate) fn by_field<'b>(here: &[Here<'b>]) -> BTreeMap<&'b str, Vec<Here<'b>>> {
+    let mut out: BTreeMap<&str, Vec<Here<'_>>> = BTreeMap::new();
+    for h in here {
+        if let Some((SiteStep::Field(f), rest)) = h.rest.split_first() {
+            out.entry(f.as_str()).or_default().push(Here {
+                rest,
+                binding: h.binding,
+            });
+        }
+    }
+    out
+}
+
+/// Bindings that step into a table's rows, with the steps after it.
+pub(crate) fn into_rows<'b>(here: &[Here<'b>]) -> Vec<Here<'b>> {
+    here.iter()
+        .filter_map(|h| match h.rest.split_first() {
+            Some((SiteStep::Row, rest)) => Some(Here {
+                rest,
+                binding: h.binding,
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// What a pack path is, in a game's layout.
@@ -123,13 +212,16 @@ pub enum ContentSpecError {
     /// A named table inside a lazy document (post-merge constraints and
     /// references only see eager documents).
     LazyNamedTable(String),
-    /// A codec site names no table or document, or a root that is not a
-    /// one-file struct.
+    /// A codec site names no table or document, a root that is not a
+    /// one-file struct, or a path that does not end at a table of struct rows.
     BadSite(String),
     /// A codec key is also a record field.
     CodecKeyIsField(&'static str),
     /// A codec writes a field the record does not declare.
     CodecWritesUnknown(&'static str),
+    /// Two codecs bound to the same records share a key, so which one reads
+    /// it would depend on binding order.
+    OverlappingCodecKeys(&'static str),
     /// Only a family ([`Placement::EachFile`]) can be opened to new members.
     NotAFamily(String),
     /// A builder call names no placed document.
@@ -385,6 +477,7 @@ impl ContentSpecBuilder {
             .into_iter()
             .map(|(site, codec)| bind(&self.pack, &docs, &site, codec))
             .collect::<Result<Vec<_>, _>>()?;
+        check_overlaps(&codecs)?;
         let eager = PackSpec {
             docs: self
                 .pack
@@ -495,15 +588,19 @@ fn bind(
     codec: Arc<dyn ShorthandCodec>,
 ) -> Result<Binding, ContentSpecError> {
     let bad = |s: &str| ContentSpecError::BadSite(s.to_owned());
-    let (doc, fields, row): (String, Option<Vec<String>>, &StructTy) = match site {
+    let (doc, path, row): (String, Option<Vec<SiteStep>>, &StructTy) = match site {
         Site::Rows(table) => {
             let named = named_tables(pack);
             let loc = named.get(table.as_str()).ok_or_else(|| bad(table))?;
-            let crate::ty::Rows::Uniform(Ty::Struct(row)) = &loc.ty.rows else {
+            let Rows::Uniform(Ty::Struct(row)) = &loc.ty.rows else {
                 return Err(bad(table));
             };
-            let fields = loc.fields.iter().map(|f| (*f).to_owned()).collect();
-            (loc.doc.to_owned(), Some(fields), row)
+            let path = loc
+                .fields
+                .iter()
+                .map(|f| SiteStep::Field((*f).to_owned()))
+                .collect();
+            (loc.doc.to_owned(), Some(path), row)
         }
         Site::Root(doc) => {
             let spec = pack.docs.get(doc).ok_or_else(|| bad(doc))?;
@@ -514,6 +611,12 @@ fn bind(
                 Ty::Struct(st) if one_file => (doc.clone(), None, st),
                 _ => return Err(bad(doc)),
             }
+        }
+        Site::NestedRows { doc, path } => {
+            let at = || ContentSpecError::BadSite(format!("{doc}:{}", spell_path(path)));
+            let spec = pack.docs.get(doc).ok_or_else(at)?;
+            let row = nested_row(&spec.root, path).ok_or_else(at)?;
+            (doc.clone(), Some(path.clone()), row)
         }
     };
     if let Some(k) = codec.keys().iter().find(|k| row.fields.contains_key(**k)) {
@@ -526,5 +629,57 @@ fn bind(
     {
         return Err(ContentSpecError::CodecWritesUnknown(w));
     }
-    Ok(Binding { doc, fields, codec })
+    Ok(Binding { doc, path, codec })
+}
+
+/// The row struct of the table `path` leads to from `root`: each step a
+/// field of a struct or the rows of a uniform table, ending at a table of
+/// struct rows.
+fn nested_row<'a>(root: &'a Ty, path: &[SiteStep]) -> Option<&'a StructTy> {
+    let mut ty = root;
+    for step in path {
+        ty = match (step, ty) {
+            (SiteStep::Field(f), Ty::Struct(st)) => &st.fields.get(f)?.ty,
+            (SiteStep::Row, Ty::Table(t)) => match &t.rows {
+                Rows::Uniform(row) => row,
+                Rows::BySlot(_) => return None,
+            },
+            _ => return None,
+        };
+    }
+    match ty {
+        Ty::Table(t) => match &t.rows {
+            Rows::Uniform(Ty::Struct(row)) => Some(row),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A site path as diagnostics spell it: fields by name, rows as `*`.
+fn spell_path(path: &[SiteStep]) -> String {
+    let steps: Vec<&str> = path
+        .iter()
+        .map(|s| match s {
+            SiteStep::Field(f) => f.as_str(),
+            SiteStep::Row => "*",
+        })
+        .collect();
+    steps.join("/")
+}
+
+/// Refuses two codecs bound to the same records that share a key.
+fn check_overlaps(codecs: &[Binding]) -> Result<(), ContentSpecError> {
+    for (i, a) in codecs.iter().enumerate() {
+        let records = a.record_path();
+        for b in &codecs[i + 1..] {
+            if a.doc != b.doc || b.record_path() != records {
+                continue;
+            }
+            if let Some(k) = a.codec.keys().iter().find(|k| b.codec.keys().contains(k)) {
+                return Err(ContentSpecError::OverlappingCodecKeys(k));
+            }
+        }
+    }
+    Ok(())
 }

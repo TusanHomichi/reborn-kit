@@ -5,7 +5,7 @@ use crate::error::{Expected, PatchError, PatchErrorKind, Result, Seg};
 use crate::key::{Atom, AtomTy, Key};
 use crate::node::{Node, Table};
 use crate::num::{FloatPolicy, SAFE_INT, float_value, read_float, read_int};
-use crate::ty::{Access, Charset, Encoding, FieldDef, StructTy, TableSpec, Ty};
+use crate::ty::{Access, Charset, Encoding, Extras, FieldDef, StructTy, TableSpec, Ty};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +27,9 @@ pub struct Cx<'a> {
     pub floats: FloatPolicy,
     /// Base or patch.
     pub mode: Mode<'a>,
+    /// Undeclared fields in base data; patches refuse them whatever this
+    /// says.
+    pub extras: Extras,
 }
 
 impl Cx<'_> {
@@ -37,6 +40,12 @@ impl Cx<'_> {
             Mode::Base => None,
             Mode::Patch(caps) => f.default.as_ref().filter(|_| f.writable(caps)),
         }
+    }
+
+    /// Whether an undeclared field is kept verbatim (root base data of a
+    /// document that keeps extras) rather than refused.
+    fn keeps_extras(&self) -> bool {
+        matches!(self.mode, Mode::Base) && self.extras == Extras::KeepFromRoot
     }
 
     fn requires(&self, f: &FieldDef) -> bool {
@@ -280,10 +289,14 @@ pub(crate) fn decode_fields(
         if k.starts_with('$') {
             return Err(PatchErrorKind::ReservedKey(k.clone()).into());
         }
-        let f = st
-            .fields
-            .get(k)
-            .ok_or_else(|| PatchErrorKind::UnknownField(k.clone()))?;
+        let Some(f) = st.fields.get(k) else {
+            if !cx.keeps_extras() {
+                return Err(PatchErrorKind::UnknownField(k.clone()).into());
+            }
+            check_any(val, cx.floats).map_err(|e| e.at(Seg::Field(k.clone())))?;
+            out.insert(k.clone(), Node::Any(val.clone()));
+            continue;
+        };
         if let Mode::Patch(caps) = cx.mode
             && !f.writable(caps)
         {
@@ -427,7 +440,10 @@ pub fn encode(ty: &Ty, n: &Node) -> Value {
         (_, Node::Prim(v) | Node::Any(v)) => v.clone(),
         (Ty::Struct(st), Node::Struct(m)) => Value::Object(
             m.iter()
-                .filter_map(|(k, c)| st.fields.get(k).map(|f| (k.clone(), encode(&f.ty, c))))
+                .map(|(k, c)| match st.fields.get(k) {
+                    Some(f) => (k.clone(), encode(&f.ty, c)),
+                    None => (k.clone(), encode(&Ty::Any, c)),
+                })
                 .collect(),
         ),
         (Ty::Union(u), Node::Struct(m)) => Value::Object(

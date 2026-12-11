@@ -23,7 +23,7 @@ use crate::error::{Expected, PatchError, PatchErrorKind, Result, Seg};
 use crate::key::{Atom, Key};
 use crate::node::Node;
 use crate::num::{FloatPolicy, read_int};
-use crate::ty::{Access, FieldDef, StructTy, TableSpec, Ty, UnionTy};
+use crate::ty::{Access, Extras, FieldDef, StructTy, TableSpec, Ty, UnionTy};
 use crate::wire::{Cx, Mode, decode, encode, read_atom};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -88,6 +88,7 @@ impl PCx<'_> {
             &Cx {
                 floats: self.floats,
                 mode: Mode::Patch(self.caps),
+                extras: Extras::Refuse,
             },
         )
     }

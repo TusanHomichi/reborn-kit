@@ -111,15 +111,23 @@ fn key_atom(values: &[&Value]) -> Option<AtomTy> {
     }) {
         return Some(AtomTy::Int { digits: KEY_DIGITS });
     }
-    if values
-        .iter()
-        .all(|v| v.as_str().is_some_and(|s| AtomTy::str_ok(s, KEY_MAX_LEN)))
-    {
+    let strings: Option<Vec<&str>> = values.iter().map(|v| v.as_str()).collect();
+    text_atom(&strings?)
+}
+
+/// The narrowest string grammar every key in `keys` fits: identifiers, or
+/// else printable text.
+fn text_atom(keys: &[&str]) -> Option<AtomTy> {
+    if keys.iter().all(|s| AtomTy::str_ok(s, KEY_MAX_LEN)) {
         return Some(AtomTy::Str {
             max_len: KEY_MAX_LEN,
         });
     }
-    None
+    keys.iter()
+        .all(|s| AtomTy::text_ok(s, KEY_MAX_LEN))
+        .then_some(AtomTy::Text {
+            max_len: KEY_MAX_LEN,
+        })
 }
 
 fn infer_table(arrays: &[&Vec<Value>], floats: FloatPolicy) -> Option<Ty> {
@@ -325,9 +333,15 @@ pub fn infer_map_table(values: &[&Value], floats: FloatPolicy) -> Ty {
         .filter_map(|v| v.as_object())
         .flat_map(|o| o.values())
         .collect();
+    let names: Vec<&str> = values
+        .iter()
+        .filter_map(|v| v.as_object())
+        .flat_map(|o| o.keys().map(String::as_str))
+        .collect();
+    let key = text_atom(&names).map_or_else(|| KeyTy::str(KEY_MAX_LEN), |a| KeyTy(vec![a]));
     Ty::Table(Box::new(TableSpec {
         name: None,
-        key: KeyTy::str(KEY_MAX_LEN),
+        key,
         encoding: Encoding::MapObject,
         rows: Rows::Uniform(infer(&rows, floats)),
         add: true,

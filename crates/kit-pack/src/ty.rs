@@ -307,6 +307,23 @@ pub enum Layout {
     Dir,
 }
 
+/// How a document handles undeclared struct or union fields in a root pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Extras {
+    /// Refuse undeclared fields in both root documents and overlays.
+    #[default]
+    Refuse,
+    /// Preserve undeclared non-`$` fields in root documents verbatim,
+    /// while still refusing any undeclared field in overlays/patches/`$add`/`$replace`.
+    ///
+    /// A kept field follows the document's number policy, like an opaque
+    /// value. It rides along with its struct: a `$replace` of the struct
+    /// keeps it, like a read-only field, and a union variant switch drops
+    /// it with the rest of the old variant. No patch can write it, so a
+    /// diff that changes one fails.
+    KeepFromRoot,
+}
+
 /// One pack document.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DocSpec {
@@ -316,6 +333,17 @@ pub struct DocSpec {
     pub floats: FloatPolicy,
     /// Storage layout.
     pub layout: Layout,
+    /// Undeclared fields in root documents.
+    pub extras: Extras,
+}
+
+impl DocSpec {
+    /// The same document with `extras`.
+    #[must_use]
+    pub fn with_extras(mut self, extras: Extras) -> Self {
+        self.extras = extras;
+        self
+    }
 }
 
 /// A byte budget over strings in eagerly loaded tables: the summed UTF-8
@@ -443,7 +471,8 @@ pub enum SpecProblem {
     BadSetItem,
     /// Grid cell is not a primitive integer type.
     BadGridCell,
-    /// Key grammar or key fields inconsistent with the encoding.
+    /// Key grammar or key fields inconsistent with the encoding, or a text
+    /// atom in a composite key.
     BadKey,
     /// Slot classes overlap, or a slot table is not dense and fixed.
     BadSlots,
