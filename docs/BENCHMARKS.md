@@ -38,18 +38,18 @@ documents (11.4 MiB) and 1 lazy family of 361 documents (10.9 MiB);
 
 | Mods | Cold open + `load` (median of 3, ms) | Files parsed | Lazy documents parsed |
 |---:|---:|---:|---:|
-| 0 | 235.2 | 40 | 0 |
-| 1 | 231.7 | 42 | 0 |
-| 5 | 236.7 | 50 | 0 |
-| 20 | 257.9 | 80 | 0 |
+| 0 | 240.3 | 40 | 0 |
+| 1 | 242.1 | 42 | 0 |
+| 5 | 244.9 | 50 | 0 |
+| 20 | 267.3 | 80 | 0 |
 
-- First lazy document on request: 4.9 ms.
-- `check` (mount plus every lazy document; the offline validator): 757.9 ms.
-- Provenance with 5 mods: 286.8 ms on, 280.5 ms off; 2,952,939
-  allocations (433.3 MiB) on, 2,945,977 (432.0 MiB) off.
-- Hot reload of one patched document (median of 10): 35.0 ms.
+- First lazy document on request: 5.2 ms.
+- `check` (mount plus every lazy document; the offline validator): 746.3 ms.
+- Provenance with 5 mods: 290.1 ms on, 288.8 ms off; 2,955,116
+  allocations (433.3 MiB) on, 2,945,982 (432.0 MiB) off.
+- Hot reload of one patched document (median of 10): 35.2 ms.
 - Schema equivalence: 39 documents and 20 patches accepted by their
-  generated schemas, as by the loader (253.2 ms).
+  generated schemas, as by the loader (270.5 ms).
 
 ### Pack 2 [local]
 
@@ -59,30 +59,32 @@ documents (1.2 MiB) and 1 lazy family of 498 documents (620.5 MiB);
 
 | Mods | Cold open + `load` (median of 3, ms) | Files parsed | Lazy documents parsed |
 |---:|---:|---:|---:|
-| 0 | 48.0 | 24 | 0 |
-| 1 | 42.7 | 26 | 0 |
-| 5 | 54.5 | 34 | 0 |
-| 20 | 72.1 | 64 | 0 |
+| 0 | 41.9 | 24 | 0 |
+| 1 | 42.0 | 26 | 0 |
+| 5 | 49.8 | 34 | 0 |
+| 20 | 66.5 | 64 | 0 |
 
 - First lazy document on request: 4.0 ms.
 - `check` (mount plus every lazy document; the offline validator):
-  13,159.7 ms.
-- Provenance with 5 mods: 63.5 ms on, 57.6 ms off; 528,042 allocations
-  (85.8 MiB) on, 514,058 (82.9 MiB) off.
-- Hot reload of one patched document (median of 10): 4.3 ms.
+  13,682.8 ms.
+- Provenance with 5 mods: 63.0 ms on, 57.8 ms off; 531,041 allocations
+  (85.8 MiB) on, 514,063 (82.9 MiB) off.
+- Hot reload of one patched document (median of 10): 4.6 ms.
 - Schema equivalence: 23 documents and 20 patches accepted by their
-  generated schemas, as by the loader (793.0 ms).
+  generated schemas, as by the loader (810.4 ms).
 
 ## Reading the results [local]
 
 - **Lazy families are never parsed at mount.** The test asserts it on every
   run: the 620 MiB family of pack 2 costs nothing until a document is
-  requested, and `load` took 72 ms with 20 mods in the run above.
+  requested, and `load` took 67 ms with 20 mods in the run above. The
+  mount-time check for unordered conflicts between lazy patches reads
+  only the patches, so it keeps that true.
 - **Every file is parsed exactly once.** "Files parsed" is the root's eager
   documents and its `mod.json`, plus one `mod.json` and one patch per mod;
   the test asserts each parse count is 1.
-- **Provenance is cheap** at these sizes: 0.2% (pack 1) and 2.7% (pack 2)
-  more allocations, and 2 to 10% more time.
+- **Provenance is cheap** at these sizes: 0.3% (pack 1) and 3.3% (pack 2)
+  more allocations, and 0.5 to 9% more time.
 - **`check` is for authoring tools and CI of mod repositories**, not for
   game start: it composes every lazy document.
 - **Hot reload** re-reads one file, recomposes its document, and re-runs
