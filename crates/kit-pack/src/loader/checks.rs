@@ -292,9 +292,9 @@ impl Content {
             Seg::Doc(doc) => self.docs.get(doc),
             _ => None,
         });
-        let at = state
-            .zip(path.as_deref())
-            .and_then(|(state, path)| self.locate_in(state, writer, path, sources));
+        let at = state.zip(path.as_deref()).and_then(|(state, path)| {
+            self.locate_in(state, writer, ledger.is_some(), path, sources)
+        });
         let error = KitPackError::new(KitPackErrorKind::Constraint(v), at);
         match pack {
             Some(p) => error.in_pack(&p),
@@ -302,21 +302,30 @@ impl Content {
         }
     }
 
-    /// Where a path of the document composed from `state` is spelled: in
-    /// the patch of overlay `writer` (by position), else in a
-    /// later-to-earlier patch, else in the root's base files; `None` when
-    /// no file spells the whole path. Grid cells and set elements are
-    /// spelled at their grid or set.
+    /// Where a path of the document composed from `state` is spelled:
+    /// when provenance is on (`blamed_by_ledger`) and no overlay is
+    /// blamed (`writer.is_none()`), in the root's base files alone so an
+    /// unrelated overlay patch is not pointed at; otherwise in the patch
+    /// of overlay `writer` (by position), else in a later-to-earlier
+    /// patch, else in the root's base files; `None` when no file spells
+    /// the whole path. Grid cells and set elements are spelled at their
+    /// grid or set.
     fn locate_in(
         &self,
         state: &DocState,
         writer: Option<u32>,
+        blamed_by_ledger: bool,
         path: &[Seg],
         sources: &SourceMap,
     ) -> Option<Location> {
         let root = &self.spec.pack.docs.get(&state.spec)?.root;
+        let base_only = blamed_by_ledger && writer.is_none();
         let writer = writer.map(|w| w as usize + 1);
-        let mut layers: Vec<_> = state.patches.iter().rev().collect();
+        let mut layers: Vec<_> = if base_only {
+            Vec::new()
+        } else {
+            state.patches.iter().rev().collect()
+        };
         layers.sort_by_key(|p| Some(p.layer) != writer);
         let patched = layers
             .into_iter()

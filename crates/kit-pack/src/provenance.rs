@@ -253,23 +253,72 @@ impl Ledger {
 
     /// The mod whose write last moved the row count of the table at
     /// `table` the way a check found wrong: the latest write of the whole
-    /// table (at it or above it) or `prefer` write of one of its rows (an
-    /// addition when there are too many, a deletion when too few). Edits
-    /// inside a row never count; `None` when no write did, so the count
-    /// comes from the base.
+    /// table (at it or above it), or the latest net `prefer` move on a
+    /// row after that whole-table write whenever one direction outnumbers
+    /// the other (an addition when there are too many rows, a deletion
+    /// when too few; an addition followed by a deletion at the same row
+    /// path cancels, as do equal additions and deletions on different
+    /// rows). Edits inside a row never count; `None` when no net write
+    /// moved the count that way, so the root pack holds it.
     #[must_use]
     pub fn last_row_writer(&self, table: &[Seg], prefer: Op) -> Option<u32> {
         let whole = (0..=table.len())
             .filter_map(|n| self.entries.get(&table[..n]))
-            .flatten();
-        let toward = self
+            .flatten()
+            .max_by_key(|r| r.seq);
+        let after_whole = whole.map_or(0, |w| w.seq);
+        let mut net_added: usize = 0;
+        let mut net_deleted: usize = 0;
+        let mut latest_add: Option<&WriteRec> = None;
+        let mut latest_del: Option<&WriteRec> = None;
+        let rows = self
             .entries
             .range(table.to_vec()..)
             .take_while(|(k, _)| k.starts_with(table))
-            .filter(|(k, _)| k.len() == table.len() + 1)
-            .flat_map(|(_, recs)| recs)
-            .filter(|r| r.op == prefer);
-        whole.chain(toward).max_by_key(|r| r.seq).map(|r| r.mod_ix)
+            .filter(|(k, _)| k.len() == table.len() + 1);
+        for (_, recs) in rows {
+            let mut delta: isize = 0;
+            let mut row_add: Option<&WriteRec> = None;
+            let mut row_del: Option<&WriteRec> = None;
+            for r in recs.iter().filter(|r| r.seq > after_whole) {
+                match r.op {
+                    Op::Add => {
+                        delta += 1;
+                        if row_add.is_none_or(|prev| r.seq > prev.seq) {
+                            row_add = Some(r);
+                        }
+                    }
+                    Op::Delete => {
+                        delta -= 1;
+                        if row_del.is_none_or(|prev| r.seq > prev.seq) {
+                            row_del = Some(r);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if delta > 0 {
+                net_added += 1;
+                if let Some(r) = row_add
+                    && latest_add.is_none_or(|prev| r.seq > prev.seq)
+                {
+                    latest_add = Some(r);
+                }
+            } else if delta < 0 {
+                net_deleted += 1;
+                if let Some(r) = row_del
+                    && latest_del.is_none_or(|prev| r.seq > prev.seq)
+                {
+                    latest_del = Some(r);
+                }
+            }
+        }
+        let row_writer = match prefer {
+            Op::Add if net_added > net_deleted => latest_add,
+            Op::Delete if net_deleted > net_added => latest_del,
+            _ => None,
+        };
+        row_writer.or(whole).map(|r| r.mod_ix)
     }
 
     /// The latest write at `path` or at an ancestor of it, with whether it

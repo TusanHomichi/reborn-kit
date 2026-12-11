@@ -370,28 +370,250 @@ fn a_row_count_is_blamed_on_the_rows_written_not_on_a_later_edit() {
 }
 
 /// A count no pack moved the wrong way is the base's: a pack that deleted
-/// a row from a table already over its limit is not blamed for it.
+/// a row from a table already over its limit, an in-row edit, or equal
+/// row additions and deletions blame no pack and point to the root's base.
 #[test]
 fn a_count_the_base_holds_is_blamed_on_no_pack() {
-    let spec = spec_with(|p| root_table(p, "items").max_rows = Some(1));
-    let alone = run(&spec, &LoadOptions::default(), Vec::new());
+    let bounded = |min_rows, max_rows| {
+        spec_with(|p| {
+            let items = root_table(p, "items");
+            items.min_rows = min_rows;
+            items.max_rows = max_rows;
+        })
+    };
+    const ROW: &str = r#"{"name": "N", "price": 1}"#;
+    let alone = run(&bounded(0, Some(1)), &LoadOptions::default(), Vec::new());
     let trim = overlay(
         "trim",
         json!({}),
         &[("patches/data/items.json", r#"{"$delete": [3]}"#)],
     );
-    let trimmed = run(&spec, &LoadOptions::default(), vec![trim]);
-    for (r, rows) in [(alone, 3), (trimmed, 2)] {
-        let report = r.result.expect_err("over the limit");
-        let (message, pack, _) = seen_one(&report.errors[0], &r.sources);
+    let trimmed = run(&bounded(0, Some(1)), &LoadOptions::default(), vec![trim]);
+    let in_row_edit = overlay(
+        "edit",
+        json!({}),
+        &[("patches/data/items.json", r#"{"3": {"price": 2}}"#)],
+    );
+    let edited = run(
+        &bounded(0, Some(1)),
+        &LoadOptions::default(),
+        vec![in_row_edit],
+    );
+    let add4 = overlay(
+        "a",
+        json!({}),
+        &[(
+            "patches/data/items.json",
+            &format!(r#"{{"$add": {{"4": {ROW}}}}}"#),
+        )],
+    );
+    let del4 = overlay(
+        "b",
+        json!({"load_after": ["a"]}),
+        &[("patches/data/items.json", r#"{"$delete": [4]}"#)],
+    );
+    let same_row_cancel = run(
+        &bounded(0, Some(2)),
+        &LoadOptions::default(),
+        vec![add4.clone(), del4],
+    );
+    let del3 = overlay(
+        "b",
+        json!({"load_after": ["a"]}),
+        &[("patches/data/items.json", r#"{"$delete": [3]}"#)],
+    );
+    let equal_moves_over = run(
+        &bounded(0, Some(2)),
+        &LoadOptions::default(),
+        vec![add4, del3],
+    );
+    let cases = [
+        (alone, "the table has 3 rows, not 0 to 1"),
+        (trimmed, "the table has 2 rows, not 0 to 1"),
+        (edited, "the table has 3 rows, not 0 to 1"),
+        (same_row_cancel, "the table has 3 rows, not 0 to 2"),
+        (equal_moves_over, "the table has 3 rows, not 0 to 2"),
+    ];
+    for (r, msg) in cases {
+        let report = r.result.expect_err(msg);
         assert_eq!(
-            (message.as_str(), pack),
-            (
-                format!("the table has {rows} rows, not 0 to 1").as_str(),
-                None
-            )
+            seen(&report, &r.sources),
+            [(msg.to_owned(), None, some("root/data/items.json:1:1"))]
         );
     }
+
+    let del_first = overlay(
+        "a",
+        json!({}),
+        &[("patches/data/items.json", r#"{"$delete": [3]}"#)],
+    );
+    let add_different = overlay(
+        "b",
+        json!({"load_after": ["a"]}),
+        &[(
+            "patches/data/items.json",
+            &format!(r#"{{"$add": {{"4": {ROW}}}}}"#),
+        )],
+    );
+    let r = run(
+        &bounded(4, None),
+        &LoadOptions::default(),
+        vec![del_first, add_different],
+    );
+    let report = r.result.expect_err("under min");
+    assert_eq!(
+        seen(&report, &r.sources),
+        [(
+            "the table has 3 rows, fewer than 4".to_owned(),
+            None,
+            some("root/data/items.json:1:1")
+        )]
+    );
+}
+
+/// An addition followed by a deletion at the same row path (or equal
+/// additions and deletions on different rows after a table replacement)
+/// neither takes nor steals row-count blame, and a whole-row replacement
+/// keeps the row addition's blame.
+#[test]
+fn undone_row_additions_and_deletions_do_not_steal_row_count_blame() {
+    let bounded = |min_rows, max_rows| {
+        spec_with(|p| {
+            let items = root_table(p, "items");
+            items.min_rows = min_rows;
+            items.max_rows = max_rows;
+        })
+    };
+    const ROW: &str = r#"{"name": "N", "price": 1}"#;
+    let item = |id: u32| format!(r#"{{"id": {id}, "name": "N", "price": 1}}"#);
+    let table = |ids: &[u32]| {
+        let rows: Vec<String> = ids.iter().map(|&id| item(id)).collect();
+        format!(r#"{{"$replace": [{}]}}"#, rows.join(", "))
+    };
+
+    // 1. max_rows = 3: c adds row 5, a adds row 4, b deletes row 4 -> blame c.
+    let c = overlay(
+        "c",
+        json!({}),
+        &[(
+            "patches/data/items.json",
+            &format!(r#"{{"$add": {{"5": {ROW}}}}}"#),
+        )],
+    );
+    let a = overlay(
+        "a",
+        json!({"load_after": ["c"]}),
+        &[(
+            "patches/data/items.json",
+            &format!(r#"{{"$add": {{"4": {ROW}}}}}"#),
+        )],
+    );
+    let b = overlay(
+        "b",
+        json!({"load_after": ["a"]}),
+        &[("patches/data/items.json", r#"{"$delete": [4]}"#)],
+    );
+    let r = run(&bounded(0, Some(3)), &LoadOptions::default(), vec![c, a, b]);
+    assert_eq!(
+        seen(&r.result.expect_err("over max"), &r.sources),
+        [(
+            "the table has 4 rows, not 0 to 3".to_owned(),
+            some("c"),
+            some("c/patches/data/items.json:1:1")
+        )]
+    );
+
+    // 2. min_rows = 3: c deletes row 1, a deletes row 2, b adds row 2 back -> blame c.
+    let c = overlay(
+        "c",
+        json!({}),
+        &[("patches/data/items.json", r#"{"$delete": [1]}"#)],
+    );
+    let a = overlay(
+        "a",
+        json!({"load_after": ["c"]}),
+        &[("patches/data/items.json", r#"{"$delete": [2]}"#)],
+    );
+    let b = overlay(
+        "b",
+        json!({"load_after": ["a"]}),
+        &[(
+            "patches/data/items.json",
+            &format!(r#"{{"$add": {{"2": {ROW}}}}}"#),
+        )],
+    );
+    let r = run(&bounded(3, None), &LoadOptions::default(), vec![c, a, b]);
+    assert_eq!(
+        seen(&r.result.expect_err("under min"), &r.sources),
+        [(
+            "the table has 2 rows, fewer than 3".to_owned(),
+            some("c"),
+            some("c/patches/data/items.json:1:1")
+        )]
+    );
+
+    // 3. max_rows = 3: first replaces table (4 rows), a adds 5, b deletes 1 -> blame first.
+    let first = overlay(
+        "first",
+        json!({}),
+        &[("patches/data/items.json", &table(&[1, 2, 3, 4]))],
+    );
+    let a = overlay(
+        "a",
+        json!({"load_after": ["first"]}),
+        &[(
+            "patches/data/items.json",
+            &format!(r#"{{"$add": {{"5": {ROW}}}}}"#),
+        )],
+    );
+    let b = overlay(
+        "b",
+        json!({"load_after": ["a"]}),
+        &[("patches/data/items.json", r#"{"$delete": [1]}"#)],
+    );
+    let r = run(
+        &bounded(0, Some(3)),
+        &LoadOptions::default(),
+        vec![first, a, b],
+    );
+    assert_eq!(
+        seen(&r.result.expect_err("over max after replace"), &r.sources),
+        [(
+            "the table has 4 rows, not 0 to 3".to_owned(),
+            some("first"),
+            some("first/patches/data/items.json:1:1")
+        )]
+    );
+
+    // 4. max_rows = 3: a adds row 4, b replaces row 4 wholesale -> still blame a.
+    let a = overlay(
+        "a",
+        json!({}),
+        &[(
+            "patches/data/items.json",
+            &format!(r#"{{"$add": {{"4": {ROW}}}}}"#),
+        )],
+    );
+    let b = overlay(
+        "b",
+        json!({"load_after": ["a"]}),
+        &[(
+            "patches/data/items.json",
+            r#"{"4": {"$replace": {"name": "N2", "price": 2}}}"#,
+        )],
+    );
+    let r = run(&bounded(0, Some(3)), &LoadOptions::default(), vec![a, b]);
+    assert_eq!(
+        seen(
+            &r.result.expect_err("over max after row replace"),
+            &r.sources
+        ),
+        [(
+            "the table has 4 rows, not 0 to 3".to_owned(),
+            some("a"),
+            some("a/patches/data/items.json:1:1")
+        )]
+    );
 }
 
 /// Tables reached through a nullable field, a union variant and list items
