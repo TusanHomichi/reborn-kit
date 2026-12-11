@@ -1,8 +1,10 @@
 //! The mount-time footprint is sound: over generated packs and mods (some
-//! ordered, some holding a capability), every conflict the footprint finds
-//! before reading the base, identical writes aside, is one composition
-//! finds too, whenever composition succeeds. So refusing it at mount never
-//! refuses a mod set the composed document would accept.
+//! ordered, some holding a capability, some re-adding what another added),
+//! every conflict the footprint finds before reading the base, identical
+//! writes aside, is one composition finds too, whenever composition
+//! succeeds, and every error it predicts makes composition fail. So
+//! refusing either at mount never refuses a mod set the composed document
+//! would accept.
 
 mod common;
 
@@ -11,6 +13,7 @@ use kit_pack::compose::{
     DocWire, ModInput, Provenance, compose, diff_doc, doc_patch_to_wire, load_order,
     parse_doc_patch,
 };
+use kit_pack::error::{PatchError, PatchErrorKind};
 use kit_pack::footprint::record_doc;
 use kit_pack::provenance::{Conflict, ConflictKind, Ledger};
 use kit_pack::testkit::generate::Gen;
@@ -34,16 +37,25 @@ fn mutation(
         .iter()
         .nth(pick % spec.docs.len())
         .expect("a document");
-    if let Some(p) = diff_doc(doc, &base.docs[name], &x.docs[name], g.caps).expect("diff") {
-        patches.insert(name.clone(), doc_patch_to_wire(doc, &p));
+    match diff_doc(doc, &base.docs[name], &x.docs[name], g.caps) {
+        Ok(Some(p)) => {
+            patches.insert(name.clone(), doc_patch_to_wire(doc, &p));
+        }
+        Ok(None) => {}
+        // A mutation of an earlier mod's result can move a merged-directory
+        // record to another file, which no patch expresses: no such mod.
+        Err(e) if e.kind == PatchErrorKind::HomeMoved => {}
+        Err(e) => panic!("diff: {e:?}"),
     }
     patches
 }
 
-/// The footprint's conflicts for `mods`, in the load order composition uses.
-fn footprint(spec: &PackSpec, mods: &[ModInput]) -> Vec<Conflict> {
+/// The footprint's conflicts and predicted errors for `mods`, in the load
+/// order composition uses.
+fn footprint(spec: &PackSpec, mods: &[ModInput]) -> (Vec<Conflict>, Vec<PatchError>) {
     let (order, reach) = load_order(mods).expect("acyclic");
     let mut ledger = Ledger::new(reach);
+    let mut errors = Vec::new();
     for (pos, &i) in order.iter().enumerate() {
         let m = &mods[i];
         let held = caps(!m.requires.is_empty());
@@ -53,10 +65,10 @@ fn footprint(spec: &PackSpec, mods: &[ModInput]) -> Vec<Conflict> {
                 continue;
             };
             let pos = u32::try_from(pos).expect("few mods");
-            record_doc(doc, name, &parsed, pos, &mut ledger);
+            errors.extend(record_doc(doc, name, &parsed, pos, &mut ledger));
         }
     }
-    ledger.conflicts
+    (ledger.conflicts, errors)
 }
 
 proptest! {
@@ -90,10 +102,12 @@ proptest! {
             ModInput { id: "b".into(), depends: depends(2, "a"), requires: vec![CAP.to_owned()], patches: pb },
             ModInput { id: "c".into(), depends: depends(4, "a"), requires: vec![], patches: pc },
         ];
+        let (conflicts, errors) = footprint(&spec, &mods);
         let Ok(composed) = compose(&spec, &base, &mods, &with, Provenance::On) else {
             return Ok(());
         };
-        for c in footprint(&spec, &mods) {
+        prop_assert!(errors.is_empty(), "{errors:?} predicted, but composition succeeded");
+        for c in conflicts {
             if c.kind == ConflictKind::RedundantIdenticalWrite {
                 continue;
             }

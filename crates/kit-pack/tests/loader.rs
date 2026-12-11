@@ -253,6 +253,51 @@ fn engine_errors_are_located_in_the_file_that_caused_them() {
 }
 
 #[test]
+fn deleting_an_unknown_key_is_located_at_its_delete_element() {
+    let mut sources = SourceMap::new();
+    let root = open(root_source(), &mut sources);
+    let mods = open(
+        overlay(
+            "prune",
+            json!({}),
+            &[
+                ("patches/data/items.json", "{\n  \"$delete\": [3, 77]\n}"),
+                (
+                    "patches/data/dialogue/inn.json",
+                    "{\"$delete\": [\n  \"rest\",\n  \"bye\"]}",
+                ),
+            ],
+        ),
+        &mut sources,
+    );
+    let report = check(
+        &content_spec(),
+        &[&root, &mods],
+        &LoadOptions::default(),
+        &mut sources,
+    );
+    let unknown: Vec<String> = report
+        .errors
+        .iter()
+        .filter(|e| {
+            matches!(
+                &*e.kind,
+                KitPackErrorKind::Patch(PatchErrorKind::UnknownDeleteKey)
+            )
+        })
+        .map(|e| e.pointer())
+        .collect();
+    assert_eq!(unknown, ["/$delete/1", "/$delete/1"], "{report:?}");
+    let rendered = report.render(&sources);
+    for at in [
+        "prune/patches/data/items.json:2:18",
+        "prune/patches/data/dialogue/inn.json:3:3",
+    ] {
+        assert!(rendered.contains(at), "{at} in {rendered}");
+    }
+}
+
+#[test]
 fn every_layout_mistake_is_collected_not_just_the_first() {
     let mut sources = SourceMap::new();
     let root = open(root_source(), &mut sources);

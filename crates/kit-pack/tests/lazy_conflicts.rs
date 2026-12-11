@@ -10,6 +10,7 @@ mod support;
 use kit_diag::SourceMap;
 use kit_pack::compose::Provenance;
 use kit_pack::discovery::{OpenPack, open_pack};
+use kit_pack::error::PatchErrorKind;
 use kit_pack::loader::{Content, FileRole, LoadOptions, Reloaded, check, load};
 use kit_pack::provenance::ConflictKind;
 use kit_pack::report::{KitPackErrorKind, Report};
@@ -22,14 +23,24 @@ use std::sync::Arc;
 use support::*;
 
 const CAVE_FLAGS: &str = r#"{"name": "cave", "palette": 7, "flags": ["dark"], "tiles": [[3]]}"#;
+const CAVE_SPAWNS: &str =
+    r#"{"name": "cave", "palette": 7, "spawns": {"bat": {"x": 1}}, "tiles": [[3]]}"#;
 
 fn mount_with(
     options: &LoadOptions,
     overlays: Vec<MemorySource>,
 ) -> (Result<Content, Report>, Report, SourceMap) {
+    mount_on(CAVE_FLAGS, options, overlays)
+}
+
+fn mount_on(
+    cave: &str,
+    options: &LoadOptions,
+    overlays: Vec<MemorySource>,
+) -> (Result<Content, Report>, Report, SourceMap) {
     let mut sources = SourceMap::new();
     let mut packs = vec![open(
-        root_source().with("maps/cave.json", CAVE_FLAGS),
+        root_source().with("maps/cave.json", cave),
         &mut sources,
     )];
     for o in overlays {
@@ -38,10 +49,7 @@ fn mount_with(
     let refs: Vec<_> = packs.iter().collect();
     let checked = check(&content_spec(), &refs, options, &mut sources);
     let mut fresh = SourceMap::new();
-    let mut again = vec![open(
-        root_source().with("maps/cave.json", CAVE_FLAGS),
-        &mut fresh,
-    )];
+    let mut again = vec![open(root_source().with("maps/cave.json", cave), &mut fresh)];
     for p in &packs[1..] {
         again.push(open_pack(Arc::clone(&p.source), &mut fresh).expect("reopens"));
     }
@@ -136,6 +144,101 @@ fn ordered_or_identical_writes_load_and_compose() {
         let kinds: Vec<_> = content.conflicts().iter().map(|c| c.kind).collect();
         assert_eq!(kinds.len(), 1, "{kinds:?}");
     }
+}
+
+/// `(line, column)` of the first error's location.
+fn line_col(report: &Report, sources: &SourceMap) -> (usize, usize) {
+    let at = report.errors[0].at.as_ref().expect("located");
+    let text = &sources.file(at.file).expect("file").text;
+    kit_diag::line_col(text, at.span.start)
+}
+
+#[test]
+fn deleting_a_row_another_pack_replaced_whole_is_refused_at_load() {
+    let a = cave(
+        "a",
+        json!({}),
+        r#"{"spawns": {"bat": {"$replace": {"x": 2}}}}"#,
+    );
+    let b = cave(
+        "b",
+        json!({}),
+        "{\"spawns\": {\n  \"$delete\": [\"rat\", \"bat\"]}}",
+    );
+    let (loaded, checked, sources) = mount_on(CAVE_SPAWNS, &LoadOptions::default(), vec![a, b]);
+    let report = loaded.expect_err("refused at load");
+    assert_eq!(root_map_parses(&sources), 0, "no lazy base was read");
+    let expected = vec![(
+        ConflictKind::DeleteVsEditHazard,
+        "a".to_owned(),
+        "b".to_owned(),
+        "patches/maps/cave.json".to_owned(),
+    )];
+    assert_eq!(conflicts(&report, &sources), expected, "{report:?}");
+    assert_eq!(report.errors[0].pointer(), "/spawns/$delete/1");
+    assert_eq!(
+        line_col(&report, &sources),
+        (2, 22),
+        "the `$delete` element"
+    );
+    assert_eq!(conflicts(&checked, &sources).len(), 1, "{checked:?}");
+}
+
+#[test]
+fn adding_a_row_twice_is_refused_at_load_ordered_or_not_identical_or_not() {
+    let add = |x: u8| format!("{{\"spawns\": {{\n  \"$add\": {{\"rat\": {{\"x\": {x}}}}}}}}}");
+    for (extra, x) in [
+        (json!({}), 3),
+        (json!({}), 4),
+        (json!({"load_after": ["a"]}), 4),
+    ] {
+        let a = cave("a", json!({}), &add(3));
+        let b = cave("b", extra.clone(), &add(x));
+        let (loaded, checked, sources) = mount_on(CAVE_SPAWNS, &LoadOptions::default(), vec![a, b]);
+        let report = loaded.expect_err("refused at load");
+        assert_eq!(root_map_parses(&sources), 0, "no lazy base was read");
+        assert_eq!(report.errors.len(), 1, "{extra} {x}: {report:?}");
+        let e = &report.errors[0];
+        assert!(
+            matches!(
+                &*e.kind,
+                KitPackErrorKind::Patch(PatchErrorKind::AddExisting { added_by: Some(0) })
+            ),
+            "{extra} {x}: {e:?}"
+        );
+        assert_eq!(e.pack.as_ref().map(|p| p.as_str()), Some("b"));
+        assert_eq!(e.pointer(), "/spawns/$add/rat");
+        assert_eq!(line_col(&report, &sources), (2, 19), "the added row");
+        assert_eq!(
+            checked.errors.len(),
+            1,
+            "check reports it once: {checked:?}"
+        );
+    }
+    // Without provenance nothing is classified, but the addition still fails.
+    let options = LoadOptions {
+        provenance: Provenance::Off,
+        ..LoadOptions::default()
+    };
+    let (a, b) = (cave("a", json!({}), &add(3)), cave("b", json!({}), &add(3)));
+    let (loaded, _, _) = mount_on(CAVE_SPAWNS, &options, vec![a, b]);
+    assert!(loaded.is_err(), "re-adding fails without provenance too");
+}
+
+#[test]
+fn adding_back_a_row_another_pack_deleted_loads() {
+    let a = cave("a", json!({}), r#"{"spawns": {"$delete": ["bat"]}}"#);
+    let b = cave(
+        "b",
+        json!({"load_after": ["a"]}),
+        r#"{"spawns": {"$add": {"bat": {"x": 5}}}}"#,
+    );
+    let (loaded, checked, mut sources) = mount_on(CAVE_SPAWNS, &LoadOptions::default(), vec![a, b]);
+    assert!(checked.errors.is_empty(), "{checked:?}");
+    let mut content = loaded.expect("loads");
+    content
+        .doc("maps/cave.json", &mut sources)
+        .expect("composes");
 }
 
 #[test]

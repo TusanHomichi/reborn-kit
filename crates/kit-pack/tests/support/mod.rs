@@ -1,7 +1,7 @@
 //! A small synthetic game for loader tests: an item table, a merged
 //! dialogue directory with a line shorthand, and a lazy family of maps with
-//! a palette-shift shorthand, an optional chest item and flags. Every name
-//! and value is invented.
+//! a palette-shift shorthand, an optional chest item, flags and a table of
+//! spawn points. Every name and value is invented.
 #![allow(dead_code)]
 
 use kit_diag::SourceMap;
@@ -156,8 +156,20 @@ pub fn pack_spec() -> PackSpec {
         add: true,
         delete: true,
     };
+    let spawns = TableSpec {
+        name: None,
+        key: KeyTy::str(8),
+        encoding: Encoding::MapObject,
+        rows: Rows::Uniform(Ty::Struct(StructTy::of(vec![(
+            "x",
+            FieldDef::req(int(0, 99)),
+        )]))),
+        add: true,
+        delete: true,
+    };
     let map = StructTy::of(vec![
         ("name", FieldDef::req(Ty::Str { max_chars: 16 })),
+        ("spawns", FieldDef::opt(Ty::Table(Box::new(spawns)))),
         ("palette", FieldDef::req(int(0, 255))),
         ("chest", FieldDef::opt(item_ref())),
         (

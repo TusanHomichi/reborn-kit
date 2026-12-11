@@ -251,20 +251,25 @@ impl From<KitPackErrorKind> for KitPackError {
 
 /// The JSON pointer a structured engine path names inside one file: fields
 /// and directives by name, keys by their member name, array positions by
-/// index. Documents and files only select the file; grid cells and set
-/// elements are not members, so the pointer stops at their container.
+/// index. Documents and files only select the file; grid cells, set
+/// elements and the keys a `$delete` list holds are not members, so the
+/// pointer stops at their container (the loader spells a `$delete` key as
+/// its element, reading the file with the table's key grammar).
 #[must_use]
 pub fn pointer_of(path: &[Seg]) -> JsonPointer {
     let mut pointer = JsonPointer::root();
+    let mut deleting = false;
     for seg in path {
         pointer = match seg {
             Seg::Doc(_) | Seg::File(_) => continue,
+            Seg::Key(_) if deleting => break,
             Seg::Field(f) => pointer.child(f.clone()),
             Seg::Key(k) => pointer.child(k.name()),
             Seg::Index(i) => pointer.child(i.to_string()),
             Seg::Directive(d) => pointer.child(*d),
             Seg::Cell(..) | Seg::Elem(_) => break,
         };
+        deleting = *seg == Seg::Directive("$delete");
     }
     pointer
 }
@@ -449,6 +454,9 @@ mod tests {
             pointer_of(&[Seg::Field("tags".into()), Seg::Elem(Atom::Int(3))]).to_string(),
             "/tags"
         );
+        // A deleted key is an element of `$delete`, not a member named by it.
+        let deleted = [Seg::Directive("$delete"), Seg::Key(Key::int(7))];
+        assert_eq!(pointer_of(&deleted).to_string(), "/$delete");
     }
 
     #[test]

@@ -42,13 +42,19 @@ fn setup() -> (kit_pack::ty::PackSpec, kit_pack::compose::Pack) {
 #[test]
 fn deleting_a_key_that_never_existed_fails_closed() {
     let (spec, base) = setup();
+    let r = run(&spec, &base, &[items("a", &[], json!({"$delete": [70]}))]);
+    let Err(ComposeError::Patch { error, .. }) = r else {
+        panic!("expected a patch error: {r:?}");
+    };
+    assert_eq!(error.kind, PatchErrorKind::UnknownDeleteKey);
+    // Like an existing `$add`, the key is reported under its directive.
     assert_eq!(
-        kind_of(run(
-            &spec,
-            &base,
-            &[items("a", &[], json!({"$delete": [70]}))]
-        )),
-        PatchErrorKind::UnknownDeleteKey
+        error.path,
+        [
+            Seg::Doc("items".into()),
+            Seg::Directive("$delete"),
+            Seg::Key(Key::int(70))
+        ]
     );
 }
 
