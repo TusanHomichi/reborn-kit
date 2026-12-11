@@ -60,7 +60,10 @@ pub fn int(min: i64, max: i64) -> Ty {
 }
 
 pub fn s(max_chars: u32) -> Ty {
-    Ty::Str { max_chars }
+    Ty::Str {
+        max_chars,
+        charset: None,
+    }
 }
 
 pub fn strukt(fields: Vec<(&str, FieldDef)>) -> Ty {
@@ -123,6 +126,8 @@ pub fn table(
         rows,
         add,
         delete,
+        min_rows: 0,
+        max_rows: None,
     }))
 }
 

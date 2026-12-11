@@ -80,6 +80,8 @@ fn fixed_spec() -> PackSpec {
         rows: Rows::Uniform(strukt(vec![("v", FieldDef::req(int(0, 9)))])),
         add: false,
         delete: false,
+        min_rows: 0,
+        max_rows: None,
     };
     let doc = DocSpec {
         root: Ty::Table(Box::new(table)),

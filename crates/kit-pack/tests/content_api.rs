@@ -330,20 +330,37 @@ fn town_spec() -> ContentSpec {
             order: Order::Stable,
         },
         rows: Rows::Uniform(Ty::Struct(StructTy::of(vec![
-            ("speaker", FieldDef::req(Ty::Str { max_chars: 16 })),
+            (
+                "speaker",
+                FieldDef::req(Ty::Str {
+                    max_chars: 16,
+                    charset: None,
+                }),
+            ),
             (
                 "text",
                 FieldDef::req(Ty::List {
-                    item: Box::new(Ty::Str { max_chars: 40 }),
+                    item: Box::new(Ty::Str {
+                        max_chars: 40,
+                        charset: None,
+                    }),
                     max_items: 8,
                 }),
             ),
         ]))),
         add: true,
         delete: true,
+        min_rows: 0,
+        max_rows: None,
     };
     let town = StructTy::of(vec![
-        ("name", FieldDef::req(Ty::Str { max_chars: 16 })),
+        (
+            "name",
+            FieldDef::req(Ty::Str {
+                max_chars: 16,
+                charset: None,
+            }),
+        ),
         ("lines", FieldDef::req(Ty::Table(Box::new(lines)))),
     ]);
     let pack = PackSpec {

@@ -59,7 +59,10 @@ fn int(min: i64, max: i64) -> Ty {
 }
 
 fn str_ty(max_chars: u32) -> Ty {
-    Ty::Str { max_chars }
+    Ty::Str {
+        max_chars,
+        charset: None,
+    }
 }
 
 fn list(item: Ty, max_items: u32) -> Ty {
@@ -80,6 +83,8 @@ fn dense(name: &str, row: StructTy, add: bool) -> Ty {
         rows: Rows::Uniform(Ty::Struct(row)),
         add,
         delete: false,
+        min_rows: 0,
+        max_rows: None,
     }))
 }
 

@@ -139,7 +139,13 @@ pub fn pack_spec() -> PackSpec {
             order: Order::Stable,
         },
         rows: Rows::Uniform(Ty::Struct(StructTy::of(vec![
-            ("name", FieldDef::req(Ty::Str { max_chars: 16 })),
+            (
+                "name",
+                FieldDef::req(Ty::Str {
+                    max_chars: 16,
+                    charset: None,
+                }),
+            ),
             ("price", FieldDef::req(int(0, 9999))),
             ("sprite", FieldDef::opt(int(0, 99)).read_only()),
             ("upgrade", FieldDef::opt(item_ref())),
@@ -147,24 +153,37 @@ pub fn pack_spec() -> PackSpec {
         ]))),
         add: true,
         delete: true,
+        min_rows: 0,
+        max_rows: None,
     };
     let dialogue = TableSpec {
         name: Some("dialogue".into()),
         key: KeyTy::str(24),
         encoding: Encoding::MapObject,
         rows: Rows::Uniform(Ty::Struct(StructTy::of(vec![
-            ("speaker", FieldDef::req(Ty::Str { max_chars: 16 })),
+            (
+                "speaker",
+                FieldDef::req(Ty::Str {
+                    max_chars: 16,
+                    charset: None,
+                }),
+            ),
             ("gift", FieldDef::opt(item_ref())),
             (
                 "text",
                 FieldDef::req(Ty::List {
-                    item: Box::new(Ty::Str { max_chars: 40 }),
+                    item: Box::new(Ty::Str {
+                        max_chars: 40,
+                        charset: None,
+                    }),
                     max_items: 8,
                 }),
             ),
         ]))),
         add: true,
         delete: true,
+        min_rows: 0,
+        max_rows: None,
     };
     let spawns = TableSpec {
         name: None,
@@ -176,15 +195,26 @@ pub fn pack_spec() -> PackSpec {
         )]))),
         add: true,
         delete: true,
+        min_rows: 0,
+        max_rows: None,
     };
     let map = StructTy::of(vec![
-        ("name", FieldDef::req(Ty::Str { max_chars: 16 })),
+        (
+            "name",
+            FieldDef::req(Ty::Str {
+                max_chars: 16,
+                charset: None,
+            }),
+        ),
         ("spawns", FieldDef::opt(Ty::Table(Box::new(spawns)))),
         ("palette", FieldDef::req(int(0, 255))),
         ("chest", FieldDef::opt(item_ref())),
         (
             "flags",
-            FieldDef::opt(Ty::Set(Box::new(Ty::Str { max_chars: 8 }))),
+            FieldDef::opt(Ty::Set(Box::new(Ty::Str {
+                max_chars: 8,
+                charset: None,
+            }))),
         ),
         (
             "tiles",

@@ -36,6 +36,8 @@ fn shop(price: FieldDef, floats: FloatPolicy) -> PackSpec {
         ])),
         add: true,
         delete: true,
+        min_rows: 0,
+        max_rows: None,
     };
     PackSpec {
         docs: BTreeMap::from([(

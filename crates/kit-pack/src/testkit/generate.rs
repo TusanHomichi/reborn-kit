@@ -137,7 +137,7 @@ impl Gen<'_> {
             Ty::Bool => Node::Prim(Value::Bool(self.rng.chance(50))),
             Ty::Int { min, max } => Node::Prim(Value::from(self.int(*min, *max))),
             Ty::Float { min, max } => Node::Prim(float_value(self.float(*min, *max))),
-            Ty::Str { max_chars } => Node::Prim(Value::String(self.string(*max_chars))),
+            Ty::Str { max_chars, .. } => Node::Prim(Value::String(self.string(*max_chars))),
             Ty::Enum(vs) => Node::Prim(Value::String(vs[self.rng.index(vs.len())].clone())),
             Ty::Ladder(steps) => Node::Prim(Value::from(steps[self.rng.index(steps.len())])),
             Ty::Ref { key, .. } => Node::Prim(self.key(key).to_json()),

@@ -74,7 +74,7 @@ pub(crate) fn read_atom(item: &Ty, v: &Value, floats: FloatPolicy) -> Result<Ato
     match item {
         Ty::Int { min, max } => read_int(v, *min, *max, floats).map(Atom::Int),
         Ty::Ladder(steps) => read_ladder(steps, v, floats).map(Atom::Int),
-        Ty::Str { max_chars } => match v {
+        Ty::Str { max_chars, .. } => match v {
             Value::String(s) if s.chars().count() <= *max_chars as usize => {
                 Ok(Atom::Str(s.clone()))
             }
@@ -111,7 +111,7 @@ pub fn decode(ty: &Ty, v: &Value, cx: &Cx<'_>) -> Result<Node> {
             }
             FloatPolicy::Disallow => Err(PatchErrorKind::WrongType(Expected::Integer).into()),
         },
-        Ty::Str { max_chars } => match v {
+        Ty::Str { max_chars, .. } => match v {
             Value::String(s) if s.chars().count() <= *max_chars as usize => Ok(prim(v)),
             Value::String(_) => Err(PatchErrorKind::TooLong.into()),
             _ => Err(PatchErrorKind::WrongType(Expected::String).into()),

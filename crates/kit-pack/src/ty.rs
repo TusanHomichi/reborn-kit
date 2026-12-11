@@ -26,10 +26,13 @@ pub enum Ty {
         /// Largest value.
         max: f64,
     },
-    /// String of at most `max_chars` Unicode scalar values.
+    /// String of at most `max_chars` Unicode scalar values, each in
+    /// `charset` when one is given.
     Str {
         /// Character limit.
         max_chars: u32,
+        /// The characters allowed; `None` allows any.
+        charset: Option<Charset>,
     },
     /// One of a closed set of strings.
     Enum(Vec<String>),
@@ -247,6 +250,11 @@ pub struct TableSpec {
     pub add: bool,
     /// Whether `$delete` is allowed.
     pub delete: bool,
+    /// Fewest rows the composed table may hold.
+    pub min_rows: u32,
+    /// Most rows the composed table may hold; `None` for no limit (equal
+    /// to `min_rows` for an exact count).
+    pub max_rows: Option<u32>,
 }
 
 impl TableSpec {
@@ -437,3 +445,78 @@ pub enum SpecProblem {
 mod validate;
 pub use validate::validate_spec;
 pub(crate) use validate::validate_spec_with;
+
+/// The characters a [`Ty::Str`] may hold: inclusive ranges, kept sorted
+/// and merged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Charset(Vec<(char, char)>);
+
+impl Charset {
+    /// Every character of the inclusive `ranges` (a reversed range holds
+    /// none).
+    #[must_use]
+    pub fn ranges(ranges: impl IntoIterator<Item = std::ops::RangeInclusive<char>>) -> Self {
+        Self(Vec::new()).with_ranges(ranges)
+    }
+
+    /// Every character of `chars`.
+    #[must_use]
+    pub fn chars(chars: &str) -> Self {
+        Self::ranges(chars.chars().map(|c| c..=c))
+    }
+
+    /// `self` with the inclusive `ranges` added.
+    #[must_use]
+    pub fn with_ranges(
+        mut self,
+        ranges: impl IntoIterator<Item = std::ops::RangeInclusive<char>>,
+    ) -> Self {
+        self.0.extend(
+            ranges
+                .into_iter()
+                .filter(|r| r.start() <= r.end())
+                .map(|r| (*r.start(), *r.end())),
+        );
+        self.0.sort_unstable();
+        let mut merged: Vec<(char, char)> = Vec::with_capacity(self.0.len());
+        for (lo, hi) in self.0 {
+            match merged.last_mut() {
+                Some(last) if u32::from(lo) <= u32::from(last.1).saturating_add(1) => {
+                    last.1 = last.1.max(hi);
+                }
+                _ => merged.push((lo, hi)),
+            }
+        }
+        Self(merged)
+    }
+
+    /// `self` with every character of `chars` added.
+    #[must_use]
+    pub fn with_chars(self, chars: &str) -> Self {
+        self.with_ranges(chars.chars().map(|c| c..=c))
+    }
+
+    /// The ranges, ascending and disjoint.
+    #[must_use]
+    pub fn as_ranges(&self) -> &[(char, char)] {
+        &self.0
+    }
+
+    /// Whether the set holds no character.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `c` is in the set.
+    #[must_use]
+    pub fn contains(&self, c: char) -> bool {
+        self.0.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
+    }
+
+    /// The first character of `s` outside the set.
+    #[must_use]
+    pub fn first_outside(&self, s: &str) -> Option<char> {
+        s.chars().find(|&c| !self.contains(c))
+    }
+}

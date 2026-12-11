@@ -49,7 +49,10 @@ pub struct Npc {
 const ID: u8 = 32;
 
 fn str_ty(max_chars: u32) -> Ty {
-    Ty::Str { max_chars }
+    Ty::Str {
+        max_chars,
+        charset: None,
+    }
 }
 
 fn reference(table: &str) -> Ty {
@@ -67,6 +70,8 @@ fn by_id(name: &str, row: StructTy) -> Ty {
         rows: Rows::Uniform(Ty::Struct(row)),
         add: true,
         delete: true,
+        min_rows: 0,
+        max_rows: None,
     }))
 }
 

@@ -55,7 +55,7 @@ impl S<'_> {
             Ty::Bool => json!({"type": "boolean"}),
             Ty::Int { min, max } => json!({"type": "integer", "minimum": min, "maximum": max}),
             Ty::Float { min, max } => json!({"type": "number", "minimum": min, "maximum": max}),
-            Ty::Str { max_chars } => json!({"type": "string", "maxLength": max_chars}),
+            Ty::Str { max_chars, .. } => json!({"type": "string", "maxLength": max_chars}),
             Ty::Enum(vs) => json!({ "enum": vs }),
             Ty::Ladder(steps) => json!({ "enum": steps }),
             Ty::Ref { key, .. } => key.value_schema(),

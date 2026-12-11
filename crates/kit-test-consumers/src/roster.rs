@@ -57,6 +57,8 @@ fn table(name: Option<&str>, key: KeyTy, encoding: Encoding, rows: Rows, add: bo
         rows,
         add,
         delete: add,
+        min_rows: 0,
+        max_rows: None,
     }))
 }
 
@@ -101,7 +103,13 @@ pub fn pack_spec() -> PackSpec {
         },
     ]);
     let squad = StructTy::of(vec![
-        ("player_name", FieldDef::req(Ty::Str { max_chars: 16 })),
+        (
+            "player_name",
+            FieldDef::req(Ty::Str {
+                max_chars: 16,
+                charset: None,
+            }),
+        ),
         ("face", FieldDef::opt(Ty::Int { min: 0, max: 199 })),
         (
             "jersey",

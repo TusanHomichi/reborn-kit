@@ -28,6 +28,8 @@ fn table_ty(encoding: Encoding) -> TableSpec {
         rows: Rows::Uniform(row()),
         add: true,
         delete: true,
+        min_rows: 0,
+        max_rows: None,
     }
 }
 
