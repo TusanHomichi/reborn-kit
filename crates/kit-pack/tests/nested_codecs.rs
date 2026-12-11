@@ -719,15 +719,26 @@ fn nullable_spec(lazy: bool) -> ContentSpec {
             max_rows: None,
         }))
     };
-    let sys_struct = Ty::Struct(StructTy::of(vec![(
-        "messages",
+    let sys_struct = || {
+        Ty::Struct(StructTy::of(vec![(
+            "messages",
+            FieldDef::req(table(entry())),
+        )]))
+    };
+    let group_struct = Ty::Struct(StructTy::of(vec![(
+        "entries",
         FieldDef::req(table(entry())),
     )]));
     let root = Ty::Struct(StructTy::of(vec![
         ("title", FieldDef::req(str_ty(16))),
         (
             "system_messages",
-            FieldDef::opt(Ty::Nullable(Box::new(sys_struct))),
+            FieldDef::opt(Ty::Nullable(Box::new(sys_struct()))),
+        ),
+        ("plain_opt", FieldDef::opt(sys_struct())),
+        (
+            "groups",
+            FieldDef::opt(Ty::Nullable(Box::new(table(group_struct)))),
         ),
         (
             "opt_table",
@@ -756,6 +767,8 @@ fn nullable_spec(lazy: bool) -> ContentSpec {
             quests::nested("dialogue", "system_messages/messages"),
             SayEntry,
         )
+        .codec(quests::nested("dialogue", "plain_opt/messages"), SayEntry)
+        .codec(quests::nested("dialogue", "groups/*/entries"), SayEntry)
         .codec(quests::nested("dialogue", "opt_table"), SayEntry)
         .codec(quests::nested("dialogue", "opt_rows"), SayEntry);
     if lazy {
@@ -944,5 +957,94 @@ fn nullable_nested_sites_expand_when_present_and_refuse_when_absent_or_null() {
             KitPackErrorKind::Patch(PatchErrorKind::SparseOnAbsent)
         ));
         assert_eq!(only(&nulled).pointer(), "/system_messages");
+    }
+}
+
+#[test]
+fn absent_or_null_complete_value_shorthands_agree_between_eager_and_lazy() {
+    for lazy in [false, true] {
+        let spec = nullable_spec(lazy);
+        let null_base =
+            r#"{"title": "Main", "system_messages": null, "groups": null, "opt_rows": {}}"#;
+        let omitted_base = r#"{"title": "Main", "opt_rows": {}}"#;
+
+        for base in [null_base, omitted_base] {
+            for (patch, pointer) in [
+                (
+                    r#"{"groups": {"$add": {"g2": {"entries": {"x": {"speaker": "s", "say": "X"}}}}}}"#,
+                    "/groups/$add/g2/entries/x/say",
+                ),
+                (
+                    r#"{"system_messages": {"messages": {"$replace": {"ok": {"speaker": "sys", "say": "Hi"}}}}}"#,
+                    "/system_messages/messages/$replace/ok/say",
+                ),
+                (
+                    r#"{"system_messages": {"messages": {"ok": {"$replace": {"speaker": "sys", "say": "Hi"}}}}}"#,
+                    "/system_messages/messages/ok/$replace/say",
+                ),
+                (
+                    r#"{"system_messages": {"messages": {"a": {"say": "Hi"}, "b": {"$replace": {"speaker": "sys", "say": "Bad"}}}}}"#,
+                    "/system_messages/messages/b/$replace/say",
+                ),
+            ] {
+                let report = load_nullable(&spec, base, &[("m", json!({}), patch)])
+                    .expect_err("complete-value shorthand must fail");
+                let err = only(&report);
+                assert!(
+                    matches!(
+                        &*err.kind,
+                        KitPackErrorKind::ShorthandWithoutBase { codec: "say" }
+                    ),
+                    "lazy={lazy} base={base} patch={patch}: {err:?}"
+                );
+                assert_eq!(
+                    err.pointer(),
+                    pointer,
+                    "lazy={lazy} base={base} patch={patch}"
+                );
+            }
+        }
+
+        // Non-nullable optional container agrees between eager and lazy for nested `$replace`,
+        // sparse shorthands, and bound `$add` shorthands.
+        for (patch, pointer) in [
+            (
+                r#"{"plain_opt": {"messages": {"$replace": {"ok": {"speaker": "sys", "say": "Hi"}}}}}"#,
+                "/plain_opt/messages/$replace/ok/say",
+            ),
+            (
+                r#"{"opt_rows": {"nope": {"$replace": {"speaker": "r", "say": "Hi"}}}}"#,
+                "/opt_rows/nope/$replace/say",
+            ),
+        ] {
+            let report = load_nullable(&spec, omitted_base, &[("m", json!({}), patch)])
+                .expect_err("nested $replace shorthand must fail");
+            let err = only(&report);
+            assert!(
+                matches!(
+                    &*err.kind,
+                    KitPackErrorKind::ShorthandWithoutBase { codec: "say" }
+                ),
+                "lazy={lazy} patch={patch}: {err:?}"
+            );
+            assert_eq!(err.pointer(), pointer, "lazy={lazy} patch={patch}");
+        }
+
+        for patch in [
+            r#"{"plain_opt": {"messages": {"ok": {"say": "Hi"}}}}"#,
+            r#"{"plain_opt": {"messages": {"$add": {"ok": {"speaker": "sys", "say": "Hi"}}}}}"#,
+        ] {
+            let report = load_nullable(&spec, omitted_base, &[("m", json!({}), patch)])
+                .expect_err("absent optional struct refuses sparse/bound-$add shorthand");
+            let err = only(&report);
+            assert!(
+                matches!(
+                    &*err.kind,
+                    KitPackErrorKind::Patch(PatchErrorKind::SparseOnAbsent)
+                ),
+                "lazy={lazy} patch={patch}: {err:?}"
+            );
+            assert_eq!(err.pointer(), "/plain_opt");
+        }
     }
 }

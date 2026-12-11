@@ -405,25 +405,18 @@ pub(crate) fn parse_table(
     Ok(tp)
 }
 
-fn strip(ty: &Ty) -> &Ty {
-    match ty {
-        Ty::Nullable(inner) => inner,
-        other => other,
-    }
-}
-
 /// The canonical wire form of `p` as a patch of `ty`.
 #[must_use]
 pub fn to_json(ty: &Ty, p: &Patch) -> Value {
     match p {
         Patch::Set(n) => encode(ty, n),
-        Patch::Replace(n) => match strip(ty) {
+        Patch::Replace(n) => match ty.unwrap_nullable() {
             Ty::Union(_) => encode(ty, n),
             _ => json!({"$replace": encode(ty, n)}),
         },
         Patch::Unset => json!({"$unset": true}),
         Patch::Fields(m) => {
-            let field_ty = |k: &str| match strip(ty) {
+            let field_ty = |k: &str| match ty.unwrap_nullable() {
                 Ty::Struct(st) => st.fields.get(k).map(|f| &f.ty),
                 Ty::Union(u) => u.field(k).map(|f| &f.ty),
                 _ => None,
@@ -447,7 +440,7 @@ pub fn to_json(ty: &Ty, p: &Patch) -> Value {
         Patch::Cells(cells) => json!({
             "cells": cells.iter().map(|((r, c), v)| json!([r, c, v])).collect::<Vec<_>>()
         }),
-        Patch::Table(tp) => match strip(ty) {
+        Patch::Table(tp) => match ty.unwrap_nullable() {
             Ty::Table(t) => table_to_json(t, tp),
             _ => Value::Null,
         },

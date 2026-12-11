@@ -633,20 +633,13 @@ fn bind(
     Ok(Binding { doc, path, codec })
 }
 
-fn unwrap_nullable(ty: &Ty) -> &Ty {
-    match ty {
-        Ty::Nullable(inner) => inner,
-        other => other,
-    }
-}
-
 /// The row struct of the table `path` leads to from `root`: each step a
 /// field of a struct or the rows of a uniform table (unwrapping nullable
 /// fields, tables, and rows), ending at a table of struct rows.
 fn nested_row<'a>(root: &'a Ty, path: &[SiteStep]) -> Option<&'a StructTy> {
     let mut ty = root;
     for step in path {
-        ty = match (step, unwrap_nullable(ty)) {
+        ty = match (step, ty.unwrap_nullable()) {
             (SiteStep::Field(f), Ty::Struct(st)) => &st.fields.get(f)?.ty,
             (SiteStep::Row, Ty::Table(t)) => match &t.rows {
                 Rows::Uniform(row) => row,
@@ -655,9 +648,9 @@ fn nested_row<'a>(root: &'a Ty, path: &[SiteStep]) -> Option<&'a StructTy> {
             _ => return None,
         };
     }
-    match unwrap_nullable(ty) {
+    match ty.unwrap_nullable() {
         Ty::Table(t) => match &t.rows {
-            Rows::Uniform(row) => match unwrap_nullable(row) {
+            Rows::Uniform(row) => match row.unwrap_nullable() {
                 Ty::Struct(st) => Some(st),
                 _ => None,
             },
