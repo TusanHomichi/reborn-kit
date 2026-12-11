@@ -36,8 +36,10 @@
   loading, atomic saves, backups that never overwrite, and the migration
   chain, including versions outside it and a damaged file behind a symlink.
 - **Diagnostics** (`kit-diag/tests/edges.rs`): every string escape, `\u`
-  escapes and surrogate pairs, and strict decoding of unknown fields and
-  malformed enums.
+  escapes and surrogate pairs, strict decoding of unknown fields and
+  malformed enums, and which serde shapes keep strictness and lenient
+  reports (struct variants do; buffered shapes do not, see
+  [DESIGN.md](DESIGN.md#decisions-taken-while-merging-the-spikes)).
 
 ## Mutation testing [local]
 
@@ -81,3 +83,13 @@ search), so the suite does notice it. The ten survivors left:
 | `write_atomic`: no directory check | Loading already locks a directory at the path; renaming onto one fails with the same kind. |
 | `write_atomic`: removing the temporary file after success too | The rename already moved it; the ignored removal error is the only effect. |
 | `sync_dir` skipped | Skipping a sync that would succeed is unobservable; a failing one is injected and reported as a `SaveWarning` (`file.rs` and `store.rs` unit tests). |
+
+### Targeted mutants
+
+Each fix also reverts its own lines and runs its new tests against the
+reverted code; every such mutant fails them except these equivalent ones:
+
+| Mutant | Why no test kills it |
+|---|---|
+| `diff`: no arm for a nullable written from null | The inner type's diff of a null base falls through to the same whole write. |
+| Resolver `rows`: a plan that is not ready reads its entries instead of the draft | A plan that is not ready carries the draft's entries, so both read the same rows. |

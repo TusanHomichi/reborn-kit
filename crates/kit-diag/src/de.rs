@@ -11,10 +11,16 @@
 //! settings files that were always lenient) records every skipped pointer
 //! instead, so nothing is dropped silently.
 //!
-//! Limit: serde buffers `#[serde(untagged)]`, `#[serde(flatten)]` and
-//! internally tagged enums into its own private content type and replays them
-//! without this deserializer, so strictness and spans stop at such a field.
-//! Kit-facing record types must not use those shapes (see `DESIGN.md`).
+//! Struct variants decode like structs: unknown fields inside an externally
+//! tagged variant, or an adjacently tagged one whose tag comes first, fail
+//! when strict and are reported when lenient.
+//!
+//! Limit: serde buffers `#[serde(untagged)]`, `#[serde(flatten)]`,
+//! internally tagged enums and adjacently tagged content that precedes its
+//! tag into its own private content type and replays them without this
+//! deserializer, so strictness, lenient reports and spans stop at such a
+//! field. Kit-facing record types must not use those shapes (see
+//! `docs/DESIGN.md`, "Decoding and serde shapes").
 
 use crate::json::{JsonKind, JsonNode, Member, Origin};
 use crate::pointer::JsonPointer;

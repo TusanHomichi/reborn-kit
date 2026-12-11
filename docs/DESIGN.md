@@ -230,6 +230,16 @@ comparison baseline. The matrix below is rendered from
   (`allocation-counter`), because the workspace forbids `unsafe`.
 - Unknown members, unknown directives and errors inside `$add` rows are
   located at the member itself.
+- **Decoding and serde shapes.** `kit_diag::decode` is strict and
+  `decode_lenient` reports what it skips, wherever serde hands a value to
+  the decoder: structs, externally tagged enums (struct variants
+  included) and adjacently tagged enums whose tag comes first. serde
+  buffers internally tagged and untagged enums, `#[serde(flatten)]` and
+  adjacently tagged content before its tag into its own content type, and
+  replays them without the decoder: an unknown field there is dropped in
+  either mode, unreported, and a type error loses its location. Kit-facing
+  types (manifests, settings) use none of them, and `kit-diag`'s edge
+  tests pin both behaviours.
 
 ## Left for adopting games (Wave 2b)
 
