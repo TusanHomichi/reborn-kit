@@ -182,17 +182,21 @@ pub fn audit_shareability<Ext: GameExt>(
                 continue;
             };
             let base = base.clone();
-            let (_, node) =
+            let (file, node) =
                 read_json(sources, overlay.source.as_ref(), &path).map_err(KitPackError::file)?;
             let doc = &spec.pack().docs[owner.spec];
-            let wire = match doc.layout {
-                crate::ty::Layout::File => crate::compose::DocWire::File(node.to_value()),
-                crate::ty::Layout::Dir => {
-                    crate::compose::DocWire::Dir([(owner.member.clone(), node.to_value())].into())
-                }
-            };
+            let bindings: Vec<_> = spec.bindings(owner.spec).collect();
+            let mut values =
+                std::collections::BTreeMap::from([(owner.member.clone(), node.to_value())]);
+            if !bindings.is_empty() {
+                crate::loader::shorthand::strip(doc, &bindings, &mut values).map_err(|f| {
+                    let at = crate::report::locate(sources, file, f.pointer);
+                    KitPackError::new(*f.kind, Some(at))
+                })?;
+            }
+            let wire = crate::loader::doc::wire_of(doc.layout, values);
             let patch = parse_doc_patch(doc, &wire, &overlay.manifest.capabilities)
-                .map_err(|e| KitPackError::from(KitPackErrorKind::Patch(e.kind)))?;
+                .map_err(|e| KitPackError::patch(sources, file, &e))?;
             let mut found = Vec::new();
             match &patch {
                 DocPatch::File(p) => walk(p, &base, &mut Vec::new(), &mut found),

@@ -34,7 +34,12 @@ fn whole(ty: &Ty, base: Option<&Node>, x: &Node, caps: &BTreeSet<String>) -> Res
 }
 
 /// The writable part of `x`, checked to reproduce `x` once applied on `base`.
-fn payload(ty: &Ty, base: Option<&Node>, x: &Node, caps: &BTreeSet<String>) -> Result<Node> {
+pub(crate) fn payload(
+    ty: &Ty,
+    base: Option<&Node>,
+    x: &Node,
+    caps: &BTreeSet<String>,
+) -> Result<Node> {
     let part = writable_part(ty, x, caps);
     let mut applied = part.clone();
     if carry(ty, base, &mut applied, caps).is_err() || applied != *x {

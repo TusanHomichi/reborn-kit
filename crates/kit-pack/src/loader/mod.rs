@@ -13,13 +13,13 @@
 
 mod assets;
 mod checks;
-mod doc;
+pub(crate) mod doc;
 mod locate;
 mod mount;
 mod precheck;
 mod reload;
 mod rules;
-mod shorthand;
+pub(crate) mod shorthand;
 
 pub use assets::{AssetConflict, AssetFile};
 pub use reload::Reloaded;

@@ -593,3 +593,151 @@ fn expand_record(
     }
     Ok(())
 }
+
+struct EncodeCx<'a> {
+    doc: &'a str,
+    layer: usize,
+    assets: &'a BTreeMap<RelPath, usize>,
+}
+
+/// Rewrites `wire` (the plain wire patch produced by [`crate::compose::diff_doc`])
+/// in place, encoding record edits through bound codecs whose
+/// [`ShorthandCodec::encode`](crate::codec::ShorthandCodec::encode) accepts
+/// them and round-trips cleanly.
+pub(crate) fn encode_wire(
+    doc: &str,
+    root: &Ty,
+    bindings: &[&Binding],
+    base: &Node,
+    edited: &Node,
+    assets: &BTreeMap<RelPath, usize>,
+    wire: &mut crate::compose::DocWire,
+) {
+    let layer = assets.values().copied().max().unwrap_or(0).max(1);
+    let cx = EncodeCx { doc, layer, assets };
+    let sites = Sites::new(bindings.iter().copied());
+    let here = sites.root();
+    match wire {
+        crate::compose::DocWire::File(value) => {
+            walk_encode(&cx, &here, root, base, edited, None, value);
+        }
+        crate::compose::DocWire::Dir(files) => {
+            for value in files.values_mut() {
+                walk_encode(&cx, &here, root, base, edited, None, value);
+            }
+        }
+    }
+}
+
+fn walk_encode(
+    cx: &EncodeCx<'_>,
+    here: &[Here<'_>],
+    ty: &Ty,
+    base: &Node,
+    edited: &Node,
+    key: Option<&Key>,
+    patch: &mut Value,
+) {
+    if here.is_empty() {
+        return;
+    }
+    let Value::Object(obj) = patch else {
+        return;
+    };
+    if obj.contains_key("$replace") {
+        return;
+    }
+    let ty = ty.unwrap_nullable();
+    match (ty, base, edited) {
+        (Ty::Struct(st), Node::Struct(b_map), Node::Struct(e_map)) => {
+            for (field, sub) in by_field(here) {
+                let (Some(patch_sub), Some(def), Some(b_child), Some(e_child)) = (
+                    obj.get_mut(field),
+                    st.fields.get(field),
+                    b_map.get(field),
+                    e_map.get(field),
+                ) else {
+                    continue;
+                };
+                walk_encode(cx, &sub, &def.ty, b_child, e_child, None, patch_sub);
+            }
+            let site_codecs: Vec<&Binding> = records(here).collect();
+            if site_codecs.is_empty() {
+                return;
+            }
+            let base_val = encode(ty, base);
+            let edited_val = encode(ty, edited);
+            let (Some(b_obj), Some(e_obj)) = (base_val.as_object(), edited_val.as_object()) else {
+                return;
+            };
+            let mut claimed_writes: BTreeSet<&'static str> = BTreeSet::new();
+            for binding in site_codecs {
+                let codec = binding.codec.as_ref();
+                if !codec.writes().iter().any(|w| obj.contains_key(*w))
+                    || codec.writes().iter().any(|w| claimed_writes.contains(*w))
+                {
+                    continue;
+                }
+                let mut proj = b_obj.clone();
+                for &w in codec.writes() {
+                    match e_obj.get(w) {
+                        Some(v) => {
+                            proj.insert(w.to_owned(), v.clone());
+                        }
+                        None => {
+                            proj.remove(w);
+                        }
+                    }
+                }
+                let projected = Value::Object(proj);
+                let codec_cx = CodecCx {
+                    doc: cx.doc,
+                    key,
+                    layer: cx.layer,
+                    assets: cx.assets,
+                };
+                let Some(shorthand) = codec.encode(&codec_cx, &base_val, &projected) else {
+                    continue;
+                };
+                let valid_keys = !shorthand.is_empty()
+                    && shorthand
+                        .keys()
+                        .all(|k| codec.keys().contains(&k.as_str()) && !obj.contains_key(k));
+                if !valid_keys
+                    || !codec
+                        .expand(&codec_cx, &base_val, &shorthand)
+                        .is_ok_and(|expanded| expanded == projected)
+                {
+                    continue;
+                }
+                for &w in codec.writes() {
+                    obj.remove(w);
+                }
+                obj.extend(shorthand);
+                claimed_writes.extend(codec.writes().iter().copied());
+            }
+        }
+        (Ty::Table(t), Node::Table(b_tbl), Node::Table(e_tbl)) => {
+            let sub = into_rows(here);
+            let Rows::Uniform(row_ty) = &t.rows else {
+                return;
+            };
+            if sub.is_empty() {
+                return;
+            }
+            for (name, row_patch) in obj.iter_mut() {
+                if name.starts_with('$') {
+                    continue;
+                }
+                let Ok(k) = t.key.parse_name(name) else {
+                    continue;
+                };
+                let (Some(b_row), Some(e_row)) = (b_tbl.rows.get(&k), e_tbl.rows.get(&k)) else {
+                    continue;
+                };
+                walk_encode(cx, &sub, row_ty, b_row, e_row, Some(&k), row_patch);
+            }
+        }
+        _ => {}
+    }
+}

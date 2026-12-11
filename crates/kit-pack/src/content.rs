@@ -7,10 +7,15 @@
 //! before any pack loads, so the loader never meets a half-valid spec.
 
 use crate::codec::ShorthandCodec;
+use crate::compose::DocWire;
+use crate::error::PatchErrorKind;
+use crate::node::Node;
+use crate::report::{KitPackError, KitPackErrorKind};
 use crate::source::RelPath;
 use crate::ty::{
-    Layout, PackSpec, Rows, SpecError, StructTy, Ty, named_tables, validate_spec_with,
+    DocSpec, Layout, PackSpec, Rows, SpecError, StructTy, Ty, named_tables, validate_spec_with,
 };
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -332,6 +337,104 @@ impl ContentSpec {
 
     pub(crate) fn bindings(&self, spec_doc: &str) -> impl Iterator<Item = &Binding> {
         self.codecs.iter().filter(move |b| b.doc == spec_doc)
+    }
+
+    fn resolve_doc(&self, doc: &str) -> Option<(&str, String, &DocSpec)> {
+        if let Some((name, spec)) = self.pack.docs.get_key_value(doc) {
+            return Some((name.as_str(), name.clone(), spec));
+        }
+        let path = RelPath::parse(doc).ok()?;
+        let owner = self.owner(&path)?;
+        (!matches!(self.docs[owner.spec].placement, Placement::MergedDir { .. }))
+            .then(|| (owner.spec, owner.doc, &self.pack.docs[owner.spec]))
+    }
+
+    /// Sparse patch turning `base` into `edited` (`None` when equal), with
+    /// bound codecs given first crack at encoding edits to their `writes()`
+    /// fields via [`ShorthandCodec::encode`].
+    ///
+    /// `doc` accepts a spec document name (including merged directories), a
+    /// single-file placement path, or a family member path (`maps/010.json`,
+    /// which passes that path as [`CodecCx::doc`](crate::codec::CodecCx::doc)).
+    ///
+    /// # Errors
+    ///
+    /// `doc` is not declared by the spec, or [`crate::compose::diff_doc`]
+    /// cannot express the change.
+    pub fn diff_doc(
+        &self,
+        doc: &str,
+        base: &Node,
+        edited: &Node,
+        caps: &BTreeSet<String>,
+        assets: &BTreeMap<RelPath, usize>,
+    ) -> Result<Option<DocWire>, KitPackError> {
+        let Some((spec_name, cx_doc, doc_spec)) = self.resolve_doc(doc) else {
+            return Err(KitPackError::from(KitPackErrorKind::UnknownDoc {
+                doc: doc.to_owned(),
+            }));
+        };
+        let Some(patch) = crate::compose::diff_doc(doc_spec, base, edited, caps)
+            .map_err(|e| KitPackError::from(KitPackErrorKind::Patch(e.kind)))?
+        else {
+            return Ok(None);
+        };
+        let mut wire = crate::compose::doc_patch_to_wire(doc_spec, &patch);
+        let bindings: Vec<&Binding> = self.bindings(spec_name).collect();
+        if !bindings.is_empty() {
+            crate::loader::shorthand::encode_wire(
+                &cx_doc,
+                &doc_spec.root,
+                &bindings,
+                base,
+                edited,
+                assets,
+                &mut wire,
+            );
+        }
+        Ok(Some(wire))
+    }
+
+    /// Writable wire form of a whole new document added to an open family.
+    ///
+    /// `doc` accepts the open-family spec name or a member path under it.
+    /// Read-only and capability-gated fields matching their declared defaults
+    /// are dropped cleanly; non-default unwritable fields and undeclared
+    /// root extras are refused with
+    /// [`PatchErrorKind::UnwritableChanged`] so
+    /// [`crate::loader::load`] reproduces `added` identically without shorthands.
+    ///
+    /// # Errors
+    ///
+    /// `doc` is unknown (`UnknownDoc`), not an open family (`AddNotAllowed`),
+    /// or `added` cannot be encoded as a mod-added document.
+    pub fn added_doc(
+        &self,
+        doc: &str,
+        added: &Node,
+        caps: &BTreeSet<String>,
+    ) -> Result<Value, KitPackError> {
+        let Some((spec_name, _, doc_spec)) = self.resolve_doc(doc) else {
+            return Err(KitPackError::from(KitPackErrorKind::UnknownDoc {
+                doc: doc.to_owned(),
+            }));
+        };
+        if !self.is_open(spec_name) {
+            return Err(KitPackError::from(KitPackErrorKind::Patch(
+                PatchErrorKind::AddNotAllowed,
+            )));
+        }
+        let part = crate::diff::payload(&doc_spec.root, None, added, caps)
+            .map_err(|e| KitPackError::from(KitPackErrorKind::Patch(e.kind)))?;
+        let wire = crate::wire::encode(&doc_spec.root, &part);
+        let round_tripped = crate::compose::decode_added(doc_spec, &wire, caps)
+            .map_err(|e| KitPackError::from(KitPackErrorKind::Patch(e.kind)))?;
+        if round_tripped != *added {
+            return Err(KitPackError::from(KitPackErrorKind::Patch(
+                PatchErrorKind::UnwritableChanged("$replace".into()),
+            )));
+        }
+        Ok(wire)
     }
 }
 
