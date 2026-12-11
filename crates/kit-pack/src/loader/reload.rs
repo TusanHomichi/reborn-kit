@@ -96,7 +96,10 @@ impl Content {
         self.docs.insert(doc.clone(), state);
         let mut result = self.compose_doc(&doc, sources);
         if result.is_ok() && self.spec.eager.docs.contains_key(&previous.spec) {
-            let errors = self.constraints(sources);
+            // An eager table changed: the post-merge pass and every
+            // composed document referencing into it see it again.
+            let mut errors = self.constraints(sources);
+            errors.extend(self.composed_refs(sources));
             if !errors.is_empty() {
                 result = Err(Report { errors });
             }

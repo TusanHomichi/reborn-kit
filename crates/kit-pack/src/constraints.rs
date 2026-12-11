@@ -10,6 +10,7 @@ use crate::num::{FloatPolicy, FloatWidth};
 use crate::provenance::Ledger;
 use crate::ty::{PackSpec, TableLoc, Ty, named_tables};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// A record that contributes to a budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +68,12 @@ pub struct CheckCx<'a> {
 }
 
 fn table_at<'n>(pack: &'n Pack, loc: &TableLoc<'_>) -> Option<&'n Table> {
-    let mut node = pack.docs.get(loc.doc)?;
+    table_in(pack.docs.get(loc.doc)?, loc)
+}
+
+/// The table `loc` names inside its document's composed root `doc`.
+pub(crate) fn table_in<'n>(doc: &'n Node, loc: &TableLoc<'_>) -> Option<&'n Table> {
+    let mut node = doc;
     for f in &loc.fields {
         node = match node {
             Node::Struct(m) => m.get(*f)?,
@@ -156,36 +162,61 @@ fn collect_refs(ty: &Ty, node: &Node, path: &mut Vec<Seg>, out: &mut Vec<Ref>) {
     }
 }
 
+/// Every reference in document `doc` (root type `root`, composed as
+/// `node`) whose target row is missing from its named table, read from
+/// the documents `docs` finds. A missing target document makes every
+/// reference into it dangle, so callers check only a whole merged state.
+pub(crate) fn dangling_refs<'n>(
+    named: &BTreeMap<&str, TableLoc<'_>>,
+    doc: &str,
+    root: &Ty,
+    node: &Node,
+    docs: &dyn Fn(&str) -> Option<&'n Node>,
+    history: &History,
+    order: &[String],
+) -> Vec<Violation> {
+    let mut refs = Vec::new();
+    collect_refs(root, node, &mut vec![Seg::Doc(doc.to_owned())], &mut refs);
+    refs.into_iter()
+        .filter_map(|r| {
+            let loc = named.get(r.table.as_str())?;
+            let present = docs(loc.doc)
+                .and_then(|d| table_in(d, loc))
+                .is_some_and(|t| t.rows.contains_key(&r.key));
+            if present {
+                return None;
+            }
+            let deleted_by = history
+                .deleted_by(&table_path(loc), &r.key)
+                .and_then(|ix| order.get(ix as usize).cloned());
+            Some(Violation::DanglingRef {
+                at: r.at,
+                table: r.table,
+                key: r.key,
+                deleted_by,
+            })
+        })
+        .collect()
+}
+
 /// Runs every post-merge check.
 #[must_use]
 pub fn check(cx: &CheckCx<'_>) -> Vec<Violation> {
     let named = named_tables(cx.spec);
     let name_of = |ix: u32| cx.order.get(ix as usize).cloned();
     let mut out = Vec::new();
-    let mut refs = Vec::new();
     for (doc_name, doc) in &cx.spec.docs {
         if let Some(node) = cx.pack.docs.get(doc_name) {
-            let mut path = vec![Seg::Doc(doc_name.clone())];
-            collect_refs(&doc.root, node, &mut path, &mut refs);
+            out.extend(dangling_refs(
+                &named,
+                doc_name,
+                &doc.root,
+                node,
+                &|d| cx.pack.docs.get(d),
+                cx.history,
+                cx.order,
+            ));
         }
-    }
-    for r in refs {
-        let Some(loc) = named.get(r.table.as_str()) else {
-            continue;
-        };
-        if table_at(cx.pack, loc).is_some_and(|t| t.rows.contains_key(&r.key)) {
-            continue;
-        }
-        let deleted_by = cx
-            .history
-            .deleted_by(&table_path(loc), &r.key)
-            .and_then(name_of);
-        out.push(Violation::DanglingRef {
-            at: r.at,
-            table: r.table,
-            key: r.key,
-            deleted_by,
-        });
     }
     for b in &cx.spec.budgets {
         let Some(loc) = named.get(b.table.as_str()) else {

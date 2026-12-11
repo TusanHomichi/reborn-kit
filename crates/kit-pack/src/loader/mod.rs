@@ -321,6 +321,10 @@ impl Content {
         if !refused.is_empty() {
             return Err(Report { errors: refused });
         }
+        let dangling = self.outgoing_refs(name, &state, &node, ledger.as_ref(), sources);
+        if !dangling.is_empty() {
+            return Err(Report { errors: dangling });
+        }
         state.composed = Some(node);
         self.docs.insert(name.to_owned(), state);
         self.history.forget_doc(name);
@@ -383,6 +387,7 @@ pub fn load<Ext: GameExt>(
     };
     if content.merged() {
         errors.extend(content.constraints(sources));
+        errors.extend(content.composed_refs(sources));
     }
     if errors.is_empty() {
         Ok(content)
@@ -410,6 +415,7 @@ pub fn check<Ext: GameExt>(
     };
     if content.merged() {
         errors.extend(content.constraints(sources));
+        errors.extend(content.composed_refs(sources));
     }
     let pending: Vec<String> = content
         .docs

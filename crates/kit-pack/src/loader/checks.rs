@@ -1,20 +1,24 @@
 //! What the loader checks once documents composed: conflicts the policy
-//! refuses and post-merge constraints, each located in the file an author
-//! fixes.
+//! refuses, post-merge constraints over the eager documents, and the
+//! references out of every other document into them, each located in the
+//! file an author fixes.
 
 use super::Content;
-use super::doc::{DocState, LayerPatch};
+use super::doc::DocState;
 use super::locate::spell;
 use crate::compose::Pack;
-use crate::constraints::{CheckCx, Violation, check as check_constraints};
+use crate::constraints::{CheckCx, Violation, check as check_constraints, dangling_refs};
 use crate::error::Seg;
 use crate::manifest::PackId;
-use crate::provenance::{Conflict, Severity};
+use crate::node::Node;
+use crate::provenance::{Conflict, Ledger, Severity};
 use crate::report::{KitPackError, KitPackErrorKind, locate, pointer_of};
+use crate::ty::named_tables;
 use kit_diag::{Location, SourceMap};
 
 impl Content {
-    /// Conflicts the policy refuses, located in the later pack's patch.
+    /// Conflicts the policy refuses, located in the later pack's file that
+    /// spells the conflicting path.
     pub(super) fn refused(
         &self,
         state: &DocState,
@@ -26,12 +30,7 @@ impl Content {
             .filter(|c| self.options.policy.severity(c.kind) == Severity::Error)
             .map(|c| {
                 let layer = c.later as usize + 1;
-                let file = state
-                    .patches
-                    .iter()
-                    .find(|p| p.layer == layer)
-                    .and_then(|p| p.files.values().next());
-                let at = file.map(|f| locate(sources, f.file, pointer_of(&c.path)));
+                let at = self.locate_write(state, layer, &c.path, sources);
                 let kind = KitPackErrorKind::Conflict {
                     kind: c.kind,
                     earlier: c.earlier.and_then(|e| self.writer(e)).cloned(),
@@ -39,6 +38,41 @@ impl Content {
                 };
                 KitPackError::new(kind, at).in_pack(&self.layers[layer].id)
             })
+            .collect()
+    }
+
+    /// Where layer `layer` spells a write at `path`: the file of its patch
+    /// (a merged directory has several) that holds the path, else its first
+    /// file. Grid cells and set elements locate to their grid or set.
+    fn locate_write(
+        &self,
+        state: &DocState,
+        layer: usize,
+        path: &[Seg],
+        sources: &SourceMap,
+    ) -> Option<Location> {
+        let patch = state.patches.iter().find(|p| p.layer == layer)?;
+        let cut = path
+            .iter()
+            .position(|s| matches!(s, Seg::Cell(..) | Seg::Elem(_)))
+            .unwrap_or(path.len());
+        let root = self.spec.pack.docs.get(&state.spec).map(|d| &d.root);
+        let spelled = root.and_then(|root| {
+            patch
+                .files
+                .values()
+                .find_map(|f| spell(root, &path[..cut], &f.value).map(|p| (f.file, p)))
+        });
+        let (file, pointer) =
+            spelled.or_else(|| Some((patch.files.values().next()?.file, pointer_of(path))))?;
+        Some(locate(sources, file, pointer))
+    }
+
+    /// Mod ids by overlay position.
+    fn order(&self) -> Vec<String> {
+        self.layers[1..]
+            .iter()
+            .map(|l| l.id.as_str().to_owned())
             .collect()
     }
 
@@ -51,10 +85,7 @@ impl Content {
                 pack.docs.insert(name.clone(), node);
             }
         }
-        let order: Vec<String> = self.layers[1..]
-            .iter()
-            .map(|l| l.id.as_str().to_owned())
-            .collect();
+        let order = self.order();
         let violations = check_constraints(&CheckCx {
             spec: &self.spec.eager,
             pack: &pack,
@@ -70,41 +101,110 @@ impl Content {
         violations
             .into_iter()
             .map(|v| {
-                let pack = match &v {
-                    Violation::DanglingRef { deleted_by, .. } => deleted_by.as_ref(),
-                    Violation::BudgetExceeded { contributors, .. } => {
-                        contributors.iter().find_map(|c| c.writer.as_ref())
-                    }
-                };
-                let pack = pack.and_then(|p| PackId::new(p).ok());
-                let at = match &v {
-                    Violation::DanglingRef { at, .. } => self.locate_path(at, sources),
+                let state = match &v {
+                    Violation::DanglingRef { at, .. } => match at.first() {
+                        Some(Seg::Doc(doc)) => self.docs.get(doc),
+                        _ => None,
+                    },
                     Violation::BudgetExceeded { .. } => None,
                 };
-                let error = KitPackError::new(KitPackErrorKind::Constraint(v), at);
-                match pack {
-                    Some(p) => error.in_pack(&p),
-                    None => error,
-                }
+                self.violation_error(v, state, self.ledger.as_ref(), sources)
             })
             .collect()
     }
 
-    /// Where a composed-document path is spelled: in the patch of the pack
-    /// that last wrote it, else in a later-to-earlier patch, else in the
-    /// root's base files; `None` when no file spells the whole path.
-    fn locate_path(&self, path: &[Seg], sources: &SourceMap) -> Option<Location> {
-        let Some(Seg::Doc(doc)) = path.first() else {
-            return None;
+    /// References out of document `name` (a lazy document or a family
+    /// member, which the post-merge pass does not see), composed as `node`
+    /// from `state` with writes in `ledger`, into the eager tables. Eager
+    /// documents are final after mount, so the check is exact; it waits
+    /// until every eager document composed, as the post-merge pass does.
+    pub(super) fn outgoing_refs(
+        &self,
+        name: &str,
+        state: &DocState,
+        node: &Node,
+        ledger: Option<&Ledger>,
+        sources: &SourceMap,
+    ) -> Vec<KitPackError> {
+        if self.spec.eager.docs.contains_key(&state.spec) || !self.merged() {
+            return Vec::new();
+        }
+        let Some(spec) = self.spec.pack.docs.get(&state.spec) else {
+            return Vec::new();
         };
-        let state = self.docs.get(doc)?;
+        let named = named_tables(&self.spec.eager);
+        let order = self.order();
+        let docs = |d: &str| self.docs.get(d).and_then(|s| s.composed.as_ref());
+        dangling_refs(&named, name, &spec.root, node, &docs, &self.history, &order)
+            .into_iter()
+            .map(|v| self.violation_error(v, Some(state), ledger, sources))
+            .collect()
+    }
+
+    /// [`Self::outgoing_refs`] of every document composed so far that the
+    /// post-merge pass does not see (a family loaded eagerly composes at
+    /// mount, possibly before the tables it references).
+    pub(super) fn composed_refs(&self, sources: &SourceMap) -> Vec<KitPackError> {
+        self.docs
+            .iter()
+            .filter_map(|(name, state)| Some((name, state, state.composed.as_ref()?)))
+            .flat_map(|(name, state, node)| {
+                self.outgoing_refs(name, state, node, self.ledger.as_ref(), sources)
+            })
+            .collect()
+    }
+
+    /// A violation as a located error, blamed on the pack that deleted the
+    /// target or, failing that, on the pack that wrote the reference.
+    fn violation_error(
+        &self,
+        v: Violation,
+        state: Option<&DocState>,
+        ledger: Option<&Ledger>,
+        sources: &SourceMap,
+    ) -> KitPackError {
+        let pack = match &v {
+            Violation::DanglingRef { deleted_by, at, .. } => deleted_by
+                .as_ref()
+                .and_then(|p| PackId::new(p).ok())
+                .or_else(|| {
+                    let writer = ledger?.last_writer(at)?;
+                    self.writer(writer).cloned()
+                }),
+            Violation::BudgetExceeded { contributors, .. } => contributors
+                .iter()
+                .find_map(|c| c.writer.as_ref())
+                .and_then(|p| PackId::new(p).ok()),
+        };
+        let at = match (&v, state) {
+            (Violation::DanglingRef { at, .. }, Some(state)) => {
+                self.locate_in(state, ledger, at, sources)
+            }
+            _ => None,
+        };
+        let error = KitPackError::new(KitPackErrorKind::Constraint(v), at);
+        match pack {
+            Some(p) => error.in_pack(&p),
+            None => error,
+        }
+    }
+
+    /// Where a path of the document composed from `state` is spelled: in
+    /// the patch of the pack that last wrote it (per `ledger`), else in a
+    /// later-to-earlier patch, else in the root's base files; `None` when
+    /// no file spells the whole path.
+    fn locate_in(
+        &self,
+        state: &DocState,
+        ledger: Option<&Ledger>,
+        path: &[Seg],
+        sources: &SourceMap,
+    ) -> Option<Location> {
         let root = &self.spec.pack.docs.get(&state.spec)?.root;
-        let writer = self
-            .ledger
-            .as_ref()
+        let writer = ledger
             .and_then(|l| l.last_writer(path))
             .map(|w| w as usize + 1);
-        let mut layers: Vec<&LayerPatch> = state.patches.iter().rev().collect();
+        let mut layers: Vec<_> = state.patches.iter().rev().collect();
         layers.sort_by_key(|p| Some(p.layer) != writer);
         let patched = layers
             .into_iter()
