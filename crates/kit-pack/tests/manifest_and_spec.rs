@@ -1,12 +1,16 @@
-//! `mod.json` decoding with typed, located failures, and content specs that
-//! refuse inconsistencies before any pack loads.
+//! `mod.json` decoding with typed, located failures, its wire shape and
+//! schema, and content specs that refuse inconsistencies before any pack
+//! loads.
 
 mod support;
 
 use kit_diag::{FileId, SourceMap};
 use kit_pack::content::{ContentSpec, ContentSpecError, Site};
-use kit_pack::manifest::{GameExt, PackIdError, PackManifest, RelationKind, RelationProblem};
+use kit_pack::manifest::{
+    GameExt, PackId, PackIdError, PackManifest, RelationKind, RelationProblem,
+};
 use kit_pack::report::{KitPackError, KitPackErrorKind, Report};
+use kit_pack::schema::{manifest_schema, pack_id_schema};
 use serde_json::{Value, json};
 use support::*;
 
@@ -257,4 +261,122 @@ fn content_specs_refuse_inconsistencies() {
         .unwrap_err();
     assert_eq!(err, ContentSpecError::BadSite("dialogue".into()));
     assert!(full(ContentSpec::builder(pack_spec())).build().is_ok());
+}
+
+fn validator(schema: &Value) -> jsonschema::Validator {
+    jsonschema::draft202012::new(schema).expect("schema compiles")
+}
+
+/// Serializing gives the wire shape: it validates against the generated
+/// schema and decodes back to the same manifest.
+#[test]
+fn a_manifest_serializes_to_what_its_schema_accepts_and_decodes_back() {
+    let schema = validator(&manifest_schema::<TestExt>());
+    let full = json!({
+        "schema_version": 1,
+        "id": "rebalance",
+        "name": "Rebalance",
+        "version": "2.1.0-beta.1+build.7",
+        "kind": "overlay",
+        "authors": ["someone"],
+        "description": "Prices and drops.",
+        "capabilities": ["code-fields"],
+        "requires": {"lib": "^1.2"},
+        "load_after": ["ui", "art"],
+        "load_before": ["late"],
+        "conflicts": {"other": ">=2, <3"},
+        "game": {"testgame": {"new_start": true}},
+    });
+    for text in [base(), full, with("kind", json!("total_conversion"))] {
+        let manifest = decode(&text).expect("decodes");
+        let wire = serde_json::to_value(&manifest).expect("serializes");
+        assert!(schema.is_valid(&wire), "{wire}");
+        assert_eq!(decode(&wire).expect("decodes back"), manifest, "{wire}");
+    }
+}
+
+/// The schema refuses what the decoder refuses, where JSON Schema can say
+/// it; version ranges are text only the decoder checks.
+#[test]
+fn the_manifest_schema_refuses_what_the_decoder_refuses() {
+    let schema = validator(&manifest_schema::<TestExt>());
+    for bad in [
+        with("id", json!("Tweaks")),
+        with("id", json!("con.mod")),
+        with("kind", json!("addon")),
+        with("version", json!("1.2")),
+        with("schema_version", json!(2)),
+        with("extra", json!(1)),
+        with("load_after", json!(["-x"])),
+        with("requires", json!({"Lib": "^1"})),
+        with("game", json!({"othergame": {}})),
+        with("game", json!({"testgame": {"new_strat": true}})),
+    ] {
+        assert!(decode(&bad).is_err(), "decoder accepts {bad}");
+        assert!(!schema.is_valid(&bad), "schema accepts {bad}");
+    }
+    assert!(decode(&with("requires", json!({"lib": "^^1"}))).is_err());
+}
+
+#[test]
+fn the_id_and_version_patterns_agree_with_the_parsers() {
+    let ids = validator(&pack_id_schema());
+    let long = "a".repeat(64);
+    let longer = "a".repeat(65);
+    for raw in [
+        "a",
+        "0",
+        "my-mod",
+        "my_mod.v2",
+        "con",
+        "con.x",
+        "conx",
+        "lpt9",
+        "lpt10",
+        "",
+        "-a",
+        ".a",
+        "_a",
+        "A",
+        "a+b",
+        "a~b",
+        "é",
+        "a b",
+        &long,
+        &longer,
+    ] {
+        assert_eq!(
+            ids.is_valid(&json!(raw)),
+            PackId::new(raw).is_ok(),
+            "{raw:?}"
+        );
+    }
+    let schema = manifest_schema::<TestExt>();
+    let versions = validator(&schema["properties"]["version"]);
+    for raw in [
+        "1.0.0",
+        "0.0.0",
+        "10.20.30",
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-0.3.7",
+        "1.0.0-x-y-z.--",
+        "1.0.0+build.1",
+        "1.0.0-rc.1+build.1",
+        "1",
+        "1.0",
+        "01.0.0",
+        "1.0.0-01",
+        "1.0.0-",
+        "1.0.0+",
+        "v1.0.0",
+        " 1.0.0",
+        "1.0.0-a..b",
+    ] {
+        assert_eq!(
+            versions.is_valid(&json!(raw)),
+            semver::Version::parse(raw).is_ok(),
+            "{raw:?}"
+        );
+    }
 }

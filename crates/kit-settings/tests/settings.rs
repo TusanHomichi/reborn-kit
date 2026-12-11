@@ -6,9 +6,10 @@ use kit_pack::manifest::PackId;
 use kit_pack::resolver::ModEntry;
 use kit_settings::{
     Chain, Damage, GameSettings, LockReason, MigrationContext, ModSettings, Notice, Persistence,
-    SaveError, SaveOutcome, Settings, Store, emit_load_notice, load,
+    SaveError, SaveOutcome, Settings, Store, emit_load_notice, load, settings_schema,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -68,6 +69,14 @@ impl GameSettings for Toy {
                     Toy { volume: v2.volume },
                 ))
             })
+    }
+
+    fn schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {"volume": {"type": "integer", "minimum": 0, "maximum": 255}},
+            "additionalProperties": false,
+        })
     }
 }
 
@@ -694,4 +703,49 @@ fn a_legacy_file_in_a_read_only_folder_fails_on_its_backup() {
     );
     assert_eq!(fs::read(&path).expect("read"), v2);
     assert_eq!(listing(&locked), ["settings.json"]);
+}
+
+/// The schema accepts what a save writes and refuses what the current
+/// version cannot decode; an older version is the migration chain's, so the
+/// schema names only the current one.
+#[test]
+fn the_settings_schema_accepts_saved_files_and_refuses_what_decoding_refuses() {
+    let schema = jsonschema::draft202012::new(&settings_schema::<Toy>()).expect("compiles");
+    let saved = Settings::new(
+        ModSettings {
+            root: Some(PackId::new("total").expect("id")),
+            entries: vec![ModEntry {
+                id: PackId::new("a").expect("id"),
+                enabled: false,
+            }],
+        },
+        Toy { volume: 7 },
+    );
+    let wire = serde_json::to_value(&saved).expect("serializes");
+    assert!(schema.is_valid(&wire), "{wire}");
+    assert!(schema.is_valid(&json!({"format_version": 3})));
+    let mut older = wire.clone();
+    older["format_version"] = json!(2);
+    assert!(!schema.is_valid(&older));
+    let edits: [(&str, Value); 5] = [
+        ("/extra", json!(1)),
+        ("/mods/entries/0/id", json!("Not An Id")),
+        ("/mods/entries/0/also", json!(true)),
+        ("/mods/root", json!("con")),
+        ("/game/volume", json!("loud")),
+    ];
+    for (pointer, value) in edits {
+        let mut bad = wire.clone();
+        let (parent, key) = pointer.rsplit_once('/').expect("pointer");
+        bad.pointer_mut(if parent.is_empty() { "" } else { parent })
+            .expect("parent")
+            .as_object_mut()
+            .expect("object")
+            .insert(key.to_owned(), value);
+        assert!(!schema.is_valid(&bad), "schema accepts {bad}");
+        assert!(
+            serde_json::from_value::<Settings<Toy>>(bad.clone()).is_err(),
+            "decoder accepts {bad}"
+        );
+    }
 }

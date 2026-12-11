@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The test game's manifest extension.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestExt {
     #[serde(default)]
@@ -33,6 +33,13 @@ impl GameExt for TestExt {
     const NAMESPACE: &'static str = "testgame";
     fn affects_saves(&self) -> bool {
         self.new_start
+    }
+    fn schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {"new_start": {"type": "boolean"}},
+            "additionalProperties": false,
+        })
     }
 }
 

@@ -31,7 +31,15 @@ pub const SUPPORTED_SCHEMA_VERSIONS: RangeInclusive<u32> = 1..=1;
 #[serde(try_from = "String")]
 pub struct PackId(String);
 
-const WINDOWS_RESERVED: &[&str] = &[
+/// Longest id, in bytes (ids are ASCII).
+pub(crate) const ID_MAX_LEN: usize = 64;
+
+/// What an id may hold besides lowercase letters and digits, never first.
+pub(crate) const ID_PUNCTUATION: &[u8] = b"._-";
+
+/// Reserved Windows device names an id's stem (before its first `.`) may
+/// not be.
+pub(crate) const WINDOWS_RESERVED: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
@@ -67,11 +75,12 @@ impl PackId {
     ///
     /// The first rule `raw` breaks.
     pub fn new(raw: &str) -> Result<Self, PackIdError> {
-        if raw.is_empty() || raw.len() > 64 {
+        if raw.is_empty() || raw.len() > ID_MAX_LEN {
             return Err(PackIdError::Length);
         }
-        let ok_char = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b);
-        let first_ok = raw.as_bytes()[0].is_ascii_alphanumeric();
+        let ok_char =
+            |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || ID_PUNCTUATION.contains(&b);
+        let first_ok = !ID_PUNCTUATION.contains(&raw.as_bytes()[0]);
         if !first_ok || !raw.bytes().all(ok_char) {
             return Err(PackIdError::Character);
         }
@@ -206,6 +215,14 @@ pub trait GameExt: DeserializeOwned + Default {
     fn affects_saves(&self) -> bool {
         false
     }
+
+    /// The Draft 2020-12 schema of the extension block, embedded by
+    /// [`crate::schema::manifest_schema`] under `game.<NAMESPACE>`. The
+    /// default accepts any value; the decoder is the authority either way.
+    #[must_use]
+    fn schema() -> serde_json::Value {
+        serde_json::json!({})
+    }
 }
 
 /// The kit-owned fields as written. Ids and versions stay text here and are
@@ -258,6 +275,50 @@ pub struct PackManifest<Ext> {
     pub relations: Relations,
     /// The game's extension block (default when absent).
     pub game: Ext,
+}
+
+/// The wire shape [`PackManifest::from_node`] reads: relations as top-level
+/// members, versions as text, the extension under `game.<NAMESPACE>`, and
+/// empty optional members left out.
+impl<Ext: GameExt + serde::Serialize> serde::Serialize for PackManifest<Ext> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let reqs = |m: &BTreeMap<PackId, VersionReq>| -> BTreeMap<String, String> {
+            m.iter()
+                .map(|(id, r)| (id.as_str().to_owned(), r.to_string()))
+                .collect()
+        };
+        let r = &self.relations;
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("schema_version", &self.schema_version)?;
+        m.serialize_entry("id", &self.id)?;
+        m.serialize_entry("name", &self.name)?;
+        m.serialize_entry("version", &self.version.to_string())?;
+        m.serialize_entry("kind", &self.kind)?;
+        if !self.authors.is_empty() {
+            m.serialize_entry("authors", &self.authors)?;
+        }
+        if let Some(d) = &self.description {
+            m.serialize_entry("description", d)?;
+        }
+        if !self.capabilities.is_empty() {
+            m.serialize_entry("capabilities", &self.capabilities)?;
+        }
+        if !r.requires.is_empty() {
+            m.serialize_entry("requires", &reqs(&r.requires))?;
+        }
+        if !r.load_after.is_empty() {
+            m.serialize_entry("load_after", &r.load_after)?;
+        }
+        if !r.load_before.is_empty() {
+            m.serialize_entry("load_before", &r.load_before)?;
+        }
+        if !r.conflicts.is_empty() {
+            m.serialize_entry("conflicts", &reqs(&r.conflicts))?;
+        }
+        m.serialize_entry("game", &BTreeMap::from([(Ext::NAMESPACE, &self.game)]))?;
+        m.end()
+    }
 }
 
 impl<Ext: GameExt> PackManifest<Ext> {

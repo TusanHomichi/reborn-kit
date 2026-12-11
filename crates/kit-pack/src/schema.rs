@@ -1,5 +1,6 @@
-//! Draft 2020-12 JSON Schemas for patches, generated from the same type
-//! model the parser uses, so editors and the engine cannot drift apart.
+//! Draft 2020-12 JSON Schemas for patches, `mod.json` and pack ids,
+//! generated from the same type model and rules the parser uses, so editors
+//! and the engine cannot drift apart.
 //!
 //! The patch schema accepts exactly what [`crate::patch::parse`] accepts,
 //! except for the static rules JSON Schema cannot express (see
@@ -7,6 +8,9 @@
 //! the parser is the authority.
 
 use crate::key::KeyTy;
+use crate::manifest::{
+    GameExt, ID_MAX_LEN, ID_PUNCTUATION, PackKind, SUPPORTED_SCHEMA_VERSIONS, WINDOWS_RESERVED,
+};
 use crate::num::FloatPolicy;
 use crate::ty::{DocSpec, Encoding, FieldDef, Layout, Rows, StructTy, TableSpec, Ty, UnionTy};
 use serde_json::{Map, Value, json};
@@ -312,4 +316,95 @@ pub fn value_schema(doc: &DocSpec) -> Value {
         base: true,
     };
     wrap(&s, s.complete(&doc.root))
+}
+
+/// A pack id, as [`PackId::new`](crate::manifest::PackId::new) accepts it.
+#[must_use]
+pub fn pack_id_schema() -> Value {
+    let punctuation: String = ID_PUNCTUATION
+        .iter()
+        .map(|&b| {
+            let c = char::from(b);
+            if "]\\^-".contains(c) {
+                format!("\\{c}")
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    json!({
+        "type": "string",
+        "pattern": format!("^[a-z0-9][a-z0-9{punctuation}]{{0,{}}}$", ID_MAX_LEN - 1),
+        "not": {"pattern": format!("^({})(\\.|$)", WINDOWS_RESERVED.join("|"))},
+    })
+}
+
+/// One saved mod-list entry ([`crate::resolver::ModEntry`]).
+#[must_use]
+pub fn mod_entry_schema() -> Value {
+    let mut props = Map::new();
+    props.insert("id".into(), pack_id_schema());
+    props.insert("enabled".into(), json!({"type": "boolean"}));
+    obj(props, vec!["id".into(), "enabled".into()])
+}
+
+/// A SemVer 2.0 version (the grammar's own expression); looser than the
+/// parser only for numbers past 64 bits.
+const SEMVER: &str = r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$";
+
+/// `mod.json` for a game whose extension is `Ext`: what
+/// [`PackManifest::from_node`](crate::manifest::PackManifest::from_node)
+/// reads. Version ranges are text the parser checks; the extension block is
+/// [`GameExt::schema`].
+#[must_use]
+pub fn manifest_schema<Ext: GameExt>() -> Value {
+    let id = pack_id_schema();
+    // Not `uniqueItems`: the decoder reads these lists as sets, so a
+    // repeated id is accepted, and the schema must not refuse a file the
+    // parser reads.
+    let ids = json!({"type": "array", "items": id});
+    let reqs =
+        json!({"type": "object", "propertyNames": id, "additionalProperties": {"type": "string"}});
+    let strings = json!({"type": "array", "items": {"type": "string"}});
+    let mut game = Map::new();
+    game.insert(Ext::NAMESPACE.to_owned(), Ext::schema());
+    let kinds = [
+        PackKind::Base,
+        PackKind::Sandbox,
+        PackKind::TotalConversion,
+        PackKind::Overlay,
+    ]
+    .map(PackKind::as_str);
+    let mut props = Map::new();
+    props.insert(
+        "schema_version".into(),
+        json!({
+            "type": "integer",
+            "minimum": SUPPORTED_SCHEMA_VERSIONS.start(),
+            "maximum": SUPPORTED_SCHEMA_VERSIONS.end(),
+        }),
+    );
+    props.insert("id".into(), id.clone());
+    props.insert("name".into(), json!({"type": "string"}));
+    props.insert(
+        "version".into(),
+        json!({"type": "string", "pattern": SEMVER}),
+    );
+    props.insert("kind".into(), json!({"enum": kinds}));
+    props.insert("authors".into(), strings.clone());
+    props.insert("description".into(), json!({"type": ["string", "null"]}));
+    props.insert("capabilities".into(), strings);
+    props.insert("requires".into(), reqs.clone());
+    props.insert("load_after".into(), ids.clone());
+    props.insert("load_before".into(), ids);
+    props.insert("conflicts".into(), reqs);
+    props.insert("game".into(), obj(game, Vec::new()));
+    let mut schema = obj(
+        props,
+        ["schema_version", "id", "name", "version", "kind"]
+            .map(String::from)
+            .to_vec(),
+    );
+    schema["$schema"] = json!(DRAFT_2020_12);
+    schema
 }

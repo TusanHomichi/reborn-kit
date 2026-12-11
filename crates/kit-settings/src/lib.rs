@@ -13,6 +13,8 @@
 //! - [`Store`] / [`SettingsStore`] hold the session's settings; only a
 //!   [`Writable`] store can save, checked at compile time.
 //! - [`Chain`] builds a game's migrations one typed step at a time.
+//! - [`settings_schema`] is the file's Draft 2020-12 JSON Schema at the
+//!   current version, for editors.
 
 mod file;
 mod load;
@@ -58,6 +60,41 @@ pub trait GameSettings: Serialize + DeserializeOwned + Default + Clone + 'static
 
     /// Every supported layout, oldest first, ending at the unified one.
     fn migrations() -> Chain<Settings<Self>>;
+
+    /// The Draft 2020-12 schema of the `game` block, embedded by
+    /// [`settings_schema`]. The default accepts any value; [`load`] is the
+    /// authority either way.
+    #[must_use]
+    fn schema() -> serde_json::Value {
+        serde_json::json!({})
+    }
+}
+
+/// The unified file at the current version of `G`'s chain: the mod list
+/// with the kit's id rules, and the game block as [`GameSettings::schema`]
+/// describes it.
+#[must_use]
+pub fn settings_schema<G: GameSettings>() -> serde_json::Value {
+    use kit_pack::schema::{DRAFT_2020_12, mod_entry_schema, pack_id_schema};
+    use serde_json::json;
+    json!({
+        "$schema": DRAFT_2020_12,
+        "type": "object",
+        "properties": {
+            VERSION_KEY: {"const": G::migrations().current()},
+            "mods": {
+                "type": "object",
+                "properties": {
+                    "root": {"anyOf": [{"type": "null"}, pack_id_schema()]},
+                    "entries": {"type": "array", "items": mod_entry_schema()},
+                },
+                "additionalProperties": false,
+            },
+            "game": G::schema(),
+        },
+        "required": [VERSION_KEY],
+        "additionalProperties": false,
+    })
 }
 
 /// The unified file.
