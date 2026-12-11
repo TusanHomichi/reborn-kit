@@ -82,6 +82,10 @@ pub enum Expected {
 }
 
 /// Why a decode, parse, apply, or diff step failed.
+///
+/// New kinds may come in a minor release, so a match outside this crate
+/// needs a wildcard arm; one naming every kind does not compile:
+#[doc = concat!("```compile_fail,E0004\n", include_str!("non_exhaustive/patch_error_kind.rs"), "```")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PatchErrorKind {

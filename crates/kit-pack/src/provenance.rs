@@ -50,6 +50,10 @@ impl Recorder for Off {
 }
 
 /// How two mods' writes to overlapping paths relate.
+///
+/// New kinds may come in a minor release, so a match outside this crate
+/// needs a wildcard arm; one naming every kind does not compile:
+#[doc = concat!("```compile_fail,E0004\n", include_str!("non_exhaustive/conflict_kind.rs"), "```")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum ConflictKind {
