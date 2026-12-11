@@ -303,12 +303,14 @@ impl Content {
         let spec = &self.spec.pack.docs[&state.spec];
         let bindings: Vec<_> = self.spec.bindings(&state.spec).collect();
         let caps: Vec<BTreeSet<String>> = self.layers.iter().map(|l| l.caps.clone()).collect();
+        let ids: Vec<PackId> = self.layers.iter().map(|l| l.id.clone()).collect();
         let assets = |layer: usize| self.assets_at(layer);
         let cx = ComposeCx {
             name,
             spec,
             bindings,
             caps: &caps,
+            ids: &ids,
             assets: &assets,
             sources,
         };

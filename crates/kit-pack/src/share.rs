@@ -3,14 +3,16 @@
 //!
 //! - A `Base` pack is never shareable; only overlays are audited.
 //! - `assets/<path>` that is byte for byte the root's file is a leak and
-//!   always refused.
+//!   always refused, and so is a new family member (`patches/<path>` with
+//!   no root file there) whose JSON value equals another member the root
+//!   ships: a copy of root data under a new name.
 //! - Content derived from the root (a replaced root asset, a whole
 //!   replacement of a non-empty root list or table, a resized root grid) is
 //!   refused by the strict export unless the author passes the explicit
 //!   derived-content opt-in, and is a note in the plain audit.
 
 use crate::compose::{DocPatch, parse_doc_patch};
-use crate::content::{ASSETS_DIR, ContentSpec, PATCHES_DIR};
+use crate::content::{ASSETS_DIR, ContentSpec, PATCHES_DIR, Placement};
 use crate::discovery::OpenPack;
 use crate::error::Seg;
 use crate::loader::Content;
@@ -29,6 +31,14 @@ pub enum ShareNotice {
     IdenticalRootAsset {
         /// Asset path.
         path: RelPath,
+    },
+    /// `patches/<path>` adds a family member whose JSON value equals root
+    /// member `of` (a leak; refused).
+    CopiedRootMember {
+        /// The added member.
+        path: RelPath,
+        /// The root member it copies.
+        of: RelPath,
     },
     /// `assets/<path>` replaces a root file.
     ReplacedRootAsset {
@@ -62,7 +72,10 @@ impl ShareNotice {
     /// Whether this notice always blocks sharing (an unmodified root copy).
     #[must_use]
     pub const fn is_leak(&self) -> bool {
-        matches!(self, Self::IdenticalRootAsset { .. })
+        matches!(
+            self,
+            Self::IdenticalRootAsset { .. } | Self::CopiedRootMember { .. }
+        )
     }
 
     /// Whether this notice marks content derived from the root, which the
@@ -74,7 +87,9 @@ impl ShareNotice {
 
     fn file(&self) -> &RelPath {
         match self {
-            Self::IdenticalRootAsset { path } | Self::ReplacedRootAsset { path } => path,
+            Self::IdenticalRootAsset { path }
+            | Self::ReplacedRootAsset { path }
+            | Self::CopiedRootMember { path, .. } => path,
             Self::WholeRootList { file, .. }
             | Self::WholeRootTable { file, .. }
             | Self::ResizedRootGrid { file, .. } => file,
@@ -157,6 +172,12 @@ pub fn audit_shareability<Ext: GameExt>(
             let Some(owner) = spec.owner(&target) else {
                 continue;
             };
+            if root.source.read(&target).is_err() && is_family(spec, owner.spec) {
+                if let Some(of) = copied_member(spec, owner.spec, overlay, root, &path, sources)? {
+                    notices.push(ShareNotice::CopiedRootMember { path: target, of });
+                }
+                continue;
+            }
             let Ok(base) = root_content.doc(&owner.doc, sources) else {
                 continue;
             };
@@ -229,6 +250,42 @@ pub fn ensure_shareable<Ext: GameExt>(
         notices: blocking,
         errors,
     })
+}
+
+fn is_family(spec: &ContentSpec, doc: &str) -> bool {
+    spec.docs()
+        .get(doc)
+        .is_some_and(|e| matches!(e.placement, Placement::EachFile { .. }))
+}
+
+/// The root member of family `family` whose JSON value equals the member
+/// `overlay` adds at `path`, if any.
+fn copied_member<Ext>(
+    spec: &ContentSpec,
+    family: &str,
+    overlay: &OpenPack<Ext>,
+    root: &OpenPack<Ext>,
+    path: &RelPath,
+    sources: &mut SourceMap,
+) -> Result<Option<RelPath>, KitPackError> {
+    let (_, added) =
+        read_json(sources, overlay.source.as_ref(), path).map_err(KitPackError::file)?;
+    let added = added.to_value();
+    let files = root
+        .source
+        .list()
+        .map_err(|e| KitPackError::from(KitPackErrorKind::Source(e)))?;
+    for member in files {
+        if spec.owner(&member).is_none_or(|o| o.spec != family) {
+            continue;
+        }
+        let (_, node) =
+            read_json(sources, root.source.as_ref(), &member).map_err(KitPackError::file)?;
+        if node.to_value() == added {
+            return Ok(Some(member));
+        }
+    }
+    Ok(None)
 }
 
 type NoticeOf = fn(RelPath, Vec<Seg>) -> ShareNotice;

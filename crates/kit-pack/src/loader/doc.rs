@@ -8,6 +8,7 @@ use crate::apply::{ApplyCx, History};
 use crate::compose::{DocPatch, DocWire, apply_doc, decode_added, decode_doc, parse_doc_patch};
 use crate::content::{Binding, Load};
 use crate::error::{PatchError, PatchErrorKind, SegRef};
+use crate::manifest::PackId;
 use crate::node::Node;
 use crate::provenance::{Conflict, Op, Recorder};
 use crate::report::{KitPackError, KitPackErrorKind, locate};
@@ -105,6 +106,16 @@ impl DocState {
         }
     }
 
+    /// The layer that first added this document, when overlay `layer` adds
+    /// it too without ordering itself after that one: the root has no such
+    /// file, so `layer`'s file is read as a whole new document, and a
+    /// patch there is most likely missing its load order.
+    pub(crate) fn unordered_adder(&self, layer: usize) -> Option<usize> {
+        let first = self.patches.first()?;
+        let adds = self.patches.iter().any(|p| p.layer == layer && p.adds);
+        (self.base.is_empty() && adds && first.layer != layer).then_some(first.layer)
+    }
+
     /// What overlay `layer`'s files are to this document.
     pub(crate) fn role(&self, layer: usize) -> super::FileRole {
         let adds = self.patches.iter().any(|p| p.layer == layer && p.adds);
@@ -153,6 +164,8 @@ pub(crate) struct ComposeCx<'a> {
     pub(crate) bindings: Vec<&'a Binding>,
     /// Capabilities each layer holds (index = layer).
     pub(crate) caps: &'a [BTreeSet<String>],
+    /// Pack ids (index = layer).
+    pub(crate) ids: &'a [PackId],
     /// Asset layering as each layer saw it (index = layer).
     pub(crate) assets: &'a dyn Fn(usize) -> BTreeMap<RelPath, usize>,
     pub(crate) sources: &'a SourceMap,
@@ -185,7 +198,7 @@ pub(crate) fn compose<R: Recorder>(
                 layer: 0,
             });
         };
-        add_layer(cx, first, rec).map_err(failed(first.layer))?
+        add_layer(cx, state, first, rec).map_err(failed(first.layer))?
     } else {
         let Some(wire) = state.base_wire(cx.spec.layout) else {
             return Err(Failed {
@@ -206,7 +219,7 @@ pub(crate) fn compose<R: Recorder>(
     };
     for layer in layers {
         if layer.adds {
-            node = add_layer(cx, layer, rec).map_err(failed(layer.layer))?;
+            node = add_layer(cx, state, layer, rec).map_err(failed(layer.layer))?;
         } else {
             apply_layer(cx, layer, &mut node, history, rec, conflicts)
                 .map_err(failed(layer.layer))?;
@@ -220,14 +233,17 @@ pub(crate) fn compose<R: Recorder>(
 /// ordering itself after the first is an unordered conflict.
 fn add_layer<R: Recorder>(
     cx: &ComposeCx<'_>,
+    state: &DocState,
     layer: &LayerPatch,
     rec: &mut R,
 ) -> Result<Node, KitPackError> {
+    let adder = state.unordered_adder(layer.layer).map(|l| &cx.ids[l]);
     let node = added(
         cx.spec,
         &cx.bindings,
         layer,
         &cx.caps[layer.layer],
+        adder,
         cx.sources,
     )?;
     if R::ENABLED {
@@ -239,8 +255,30 @@ fn add_layer<R: Recorder>(
 
 /// A mod-added family member: the layer's one file decoded whole as a
 /// value the mod writes ([`decode_added`]), with no record for a
-/// shorthand to expand against.
+/// shorthand to expand against. When `adder` (see
+/// [`DocState::unordered_adder`]) added it first, a failure says the file
+/// was read as a new member for want of a load order.
 pub(crate) fn added(
+    spec: &DocSpec,
+    bindings: &[&Binding],
+    layer: &LayerPatch,
+    caps: &BTreeSet<String>,
+    adder: Option<&PackId>,
+    sources: &SourceMap,
+) -> Result<Node, KitPackError> {
+    whole_member(spec, bindings, layer, caps, sources).map_err(|e| match adder {
+        Some(added_by) => KitPackError {
+            kind: Box::new(KitPackErrorKind::UnorderedMemberPatch {
+                added_by: added_by.clone(),
+                cause: e.kind,
+            }),
+            ..e
+        },
+        None => e,
+    })
+}
+
+fn whole_member(
     spec: &DocSpec,
     bindings: &[&Binding],
     layer: &LayerPatch,

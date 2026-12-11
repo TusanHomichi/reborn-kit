@@ -71,7 +71,7 @@ fn mount_parses_each_file_once_and_leaves_lazy_documents_unread() {
     assert!(content.get("maps/cave.json").is_none());
     assert_eq!(
         file_value(content.value("items"))[1],
-        json!({"id": 2, "name": "Rope", "price": 6})
+        json!({"id": 2, "name": "Rope", "price": 6, "bundle": [3]})
     );
     content
         .doc("maps/cave.json", &mut sources)

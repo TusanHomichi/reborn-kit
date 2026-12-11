@@ -44,7 +44,9 @@ impl Content {
         for layer in &state.patches {
             let caps = &self.layers[layer.layer].caps;
             let result = if layer.adds {
-                doc::added(spec, &bindings, layer, caps, sources).map(Checked::Added)
+                let adder = state.unordered_adder(layer.layer);
+                let adder = adder.map(|l| &self.layers[l].id);
+                doc::added(spec, &bindings, layer, caps, adder, sources).map(Checked::Added)
             } else {
                 doc::shape_check(spec, &bindings, layer, caps, sources).map(Checked::Patch)
             };

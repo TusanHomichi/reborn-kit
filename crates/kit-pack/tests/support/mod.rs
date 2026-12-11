@@ -1,4 +1,5 @@
-//! A small synthetic game for loader tests: an item table, a merged
+//! A small synthetic game for loader tests: an item table (with bundles of
+//! other items), a merged
 //! dialogue directory with a line shorthand, and a lazy family of maps with
 //! a palette-shift shorthand, an optional chest item, flags and a table of
 //! spawn points. Every name and value is invented.
@@ -134,6 +135,7 @@ pub fn pack_spec() -> PackSpec {
             ("price", FieldDef::req(int(0, 9999))),
             ("sprite", FieldDef::opt(int(0, 99)).read_only()),
             ("upgrade", FieldDef::opt(item_ref())),
+            ("bundle", FieldDef::opt(Ty::Set(Box::new(item_ref())))),
         ]))),
         add: true,
         delete: true,
@@ -246,7 +248,7 @@ pub fn root_source() -> MemorySource {
             "data/items.json",
             r#"[
   {"id": 1, "name": "Herb", "price": 10, "sprite": 3},
-  {"id": 2, "name": "Rope", "price": 4},
+  {"id": 2, "name": "Rope", "price": 4, "bundle": [3]},
   {"id": 3, "name": "Kit", "price": 20, "upgrade": 1}
 ]"#,
         )

@@ -9,6 +9,7 @@ use super::locate::spell;
 use crate::compose::Pack;
 use crate::constraints::{CheckCx, Violation, check as check_constraints, dangling_refs};
 use crate::error::Seg;
+use crate::key::Key;
 use crate::manifest::PackId;
 use crate::node::Node;
 use crate::provenance::{Conflict, Ledger, Severity};
@@ -164,11 +165,16 @@ impl Content {
         sources: &SourceMap,
     ) -> KitPackError {
         let pack = match &v {
-            Violation::DanglingRef { deleted_by, at, .. } => deleted_by
+            Violation::DanglingRef {
+                deleted_by,
+                at,
+                key,
+                ..
+            } => deleted_by
                 .as_ref()
                 .and_then(|p| PackId::new(p).ok())
                 .or_else(|| {
-                    let writer = ledger?.last_writer(at)?;
+                    let writer = ledger?.last_writer(&written_at(at, key))?;
                     self.writer(writer).cloned()
                 }),
             Violation::BudgetExceeded { contributors, .. } => contributors
@@ -177,8 +183,8 @@ impl Content {
                 .and_then(|p| PackId::new(p).ok()),
         };
         let at = match (&v, state) {
-            (Violation::DanglingRef { at, .. }, Some(state)) => {
-                self.locate_in(state, ledger, at, sources)
+            (Violation::DanglingRef { at, key, .. }, Some(state)) => {
+                self.locate_in(state, ledger, &written_at(at, key), sources)
             }
             _ => None,
         };
@@ -192,7 +198,8 @@ impl Content {
     /// Where a path of the document composed from `state` is spelled: in
     /// the patch of the pack that last wrote it (per `ledger`), else in a
     /// later-to-earlier patch, else in the root's base files; `None` when
-    /// no file spells the whole path.
+    /// no file spells the whole path. Grid cells and set elements are
+    /// spelled at their grid or set.
     fn locate_in(
         &self,
         state: &DocState,
@@ -213,9 +220,13 @@ impl Content {
             .base
             .values()
             .filter_map(|b| Some((b.file?, b.value.as_ref()?)));
+        let cut = path
+            .iter()
+            .position(|s| matches!(s, Seg::Cell(..) | Seg::Elem(_)))
+            .unwrap_or(path.len());
         let (file, pointer) = patched
             .chain(base)
-            .find_map(|(file, value)| spell(root, path, value).map(|p| (file, p)))?;
+            .find_map(|(file, value)| spell(root, &path[..cut], value).map(|p| (file, p)))?;
         Some(locate(sources, file, pointer))
     }
 
@@ -232,4 +243,16 @@ impl Content {
                 None => self.spec.docs.get(name).is_none_or(|e| !e.required),
             })
     }
+}
+
+/// The path a reference at `at` to `key` was written at: a set holds its
+/// references as elements, each added by its own write, so a one-atom key
+/// names its element under `at`. A scalar reference has no element writes
+/// beneath it, so the extra segment finds the same writer there.
+fn written_at(at: &[Seg], key: &Key) -> Vec<Seg> {
+    let mut path = at.to_vec();
+    if let [atom] = key.0.as_slice() {
+        path.push(Seg::Elem(atom.clone()));
+    }
+    path
 }

@@ -136,6 +136,15 @@ pub enum KitPackErrorKind {
         /// The codec.
         codec: &'static str,
     },
+    /// A file that patches a member of an open family another pack added,
+    /// from a pack that does not order itself after that one: it is read
+    /// as a whole new member instead, and failed as one (`cause`).
+    UnorderedMemberPatch {
+        /// The pack that adds the member first.
+        added_by: PackId,
+        /// Why the file failed as a whole member.
+        cause: Box<KitPackErrorKind>,
+    },
     /// A consumer shorthand codec rejected its input (typed error inside;
     /// downcast to the consumer's error type).
     Shorthand(Arc<dyn std::error::Error + Send + Sync>),
@@ -349,6 +358,12 @@ impl fmt::Display for KitPackErrorKind {
             Self::ShorthandWithoutBase { codec } => write!(
                 f,
                 "shorthand `{codec}` needs an existing record; write complete values in full"
+            ),
+            Self::UnorderedMemberPatch { added_by, cause } => write!(
+                f,
+                "`{added_by}` adds this member and this pack does not load after it, so the \
+                 file is read as a whole new member ({cause}); declare `requires` or \
+                 `load_after` on `{added_by}` to patch it"
             ),
             Self::Shorthand(e) => write!(f, "{e}"),
             Self::Conflict {

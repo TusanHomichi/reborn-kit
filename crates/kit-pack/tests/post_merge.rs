@@ -122,6 +122,46 @@ fn dangling_references_are_located_where_each_file_spells_them() {
 }
 
 #[test]
+fn a_dangling_reference_added_to_a_set_is_blamed_on_the_pack_that_added_it() {
+    // A later pack adds a valid element to the same set: the dangling one
+    // is still the earlier pack's, and located in its file.
+    let bundler = overlay(
+        "bundler",
+        json!({}),
+        &[(
+            "patches/data/items.json",
+            "{\n  \"2\": {\"bundle\": {\"$add\": [99]}}\n}",
+        )],
+    );
+    let later = overlay(
+        "later",
+        json!({"load_after": ["bundler"]}),
+        &[(
+            "patches/data/items.json",
+            r#"{"2": {"bundle": {"$add": [1]}}}"#,
+        )],
+    );
+    let (result, sources) = load_with(vec![bundler, later]);
+    let report = result.expect_err("refused");
+    let [error] = report.errors.as_slice() else {
+        panic!("one dangling reference: {report:?}")
+    };
+    assert!(
+        matches!(&*error.kind, KitPackErrorKind::Constraint(Violation::DanglingRef { key, .. }) if key.as_int() == Some(99)),
+        "{error:?}"
+    );
+    assert_eq!(error.pack.as_ref().map(|p| p.as_str()), Some("bundler"));
+    assert_eq!(error.pointer(), "/2/bundle");
+    assert!(
+        report
+            .render(&sources)
+            .contains("bundler/patches/data/items.json:2:19"),
+        "{}",
+        report.render(&sources)
+    );
+}
+
+#[test]
 fn check_reports_eager_and_lazy_errors_once_each() {
     let files = [
         ("patches/data/items.json", r#"{"2": {"price": "x"}}"#),

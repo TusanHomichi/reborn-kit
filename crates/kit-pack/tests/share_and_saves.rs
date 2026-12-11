@@ -208,3 +208,56 @@ fn a_root_copy_is_refused_as_a_leak_not_as_derived_content() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn an_added_member_copying_a_root_member_is_refused_as_a_leak() {
+    let mut sources = SourceMap::new();
+    let root = open(root_source(), &mut sources);
+    let spec = open_content_spec();
+    let mut content = load(&spec, &[&root], &LoadOptions::default(), &mut sources).expect("root");
+    let copy = |body: &str| {
+        overlay(
+            "copy",
+            json!({}),
+            &[
+                ("patches/maps/den.json", body),
+                ("assets/new.png", "own art"),
+            ],
+        )
+    };
+    // Reformatting does not make a copy one's own.
+    let cave = "{\"name\": \"cave\",\n \"palette\": 7, \"tiles\": [[3]]}";
+    let pack = open(copy(cave), &mut sources);
+    let Err(ShareError::Refused { notices, .. }) = ensure_shareable(
+        &spec,
+        &pack,
+        &root,
+        &mut content,
+        Derived::Allow,
+        &mut sources,
+    ) else {
+        panic!("a copied root member is refused even with the derived opt-in")
+    };
+    let path = |p: &str| RelPath::parse(p).expect("path");
+    assert_eq!(
+        notices,
+        [ShareNotice::CopiedRootMember {
+            path: path("maps/den.json"),
+            of: path("maps/cave.json"),
+        }]
+    );
+    let own = open(
+        copy(r#"{"name": "den", "palette": 7, "tiles": [[3]]}"#),
+        &mut sources,
+    );
+    let notes = ensure_shareable(
+        &spec,
+        &own,
+        &root,
+        &mut content,
+        Derived::Refuse,
+        &mut sources,
+    )
+    .expect("an added member of its own is shareable");
+    assert!(notes.is_empty(), "{notes:?}");
+}
