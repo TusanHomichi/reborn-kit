@@ -260,8 +260,8 @@ fn a_table_inside_each_row_is_counted_row_by_row() {
 }
 
 /// A pack that only edits a field inside a row changes no count, so the
-/// count is the pack's that added, deleted or replaced rows, even loading
-/// earlier; over the limit an addition decides, under it a deletion.
+/// count is the pack's that last wrote the whole table or, over the limit,
+/// added a row (under it, deleted one), even loading earlier.
 #[test]
 fn a_row_count_is_blamed_on_the_rows_written_not_on_a_later_edit() {
     let bounded = |min_rows, max_rows| {
@@ -269,10 +269,16 @@ fn a_row_count_is_blamed_on_the_rows_written_not_on_a_later_edit() {
             let items = root_table(p, "items");
             items.min_rows = min_rows;
             items.max_rows = max_rows;
+            row_fields(items).insert("notes".into(), FieldDef::opt(notes_table(None)));
         })
     };
     const ROW: &str = r#"{"name": "N", "price": 1}"#;
     let item = |id: u32| format!(r#"{{"id": {id}, "name": "N", "price": 1}}"#);
+    let table = |ids: &[u32]| {
+        let rows: Vec<String> = ids.iter().map(|&id| item(id)).collect();
+        format!(r#"{{"$replace": [{}]}}"#, rows.join(", "))
+    };
+    // (spec, first's patch, later's patch, message, the pack blamed)
     let cases = [
         // An addition, then an edit inside a row.
         (
@@ -280,6 +286,16 @@ fn a_row_count_is_blamed_on_the_rows_written_not_on_a_later_edit() {
             format!(r#"{{"$add": {{"4": {ROW}}}}}"#),
             r#"{"3": {"price": 2}}"#.to_owned(),
             "the table has 4 rows, not 2 to 3",
+            "first",
+        ),
+        // An addition, then an addition to a table inside the added row.
+        (
+            bounded(0, Some(3)),
+            r#"{"$add": {"4": {"name": "N", "price": 1, "notes": {"a": {"text": "x"}}}}}"#
+                .to_owned(),
+            r#"{"4": {"notes": {"$add": {"b": {"text": "y"}}}}}"#.to_owned(),
+            "the table has 4 rows, not 0 to 3",
+            "first",
         ),
         // Two additions, then a deletion that leaves it over.
         (
@@ -287,6 +303,7 @@ fn a_row_count_is_blamed_on_the_rows_written_not_on_a_later_edit() {
             format!(r#"{{"$add": {{"4": {ROW}, "5": {ROW}}}}}"#),
             r#"{"$delete": [2]}"#.to_owned(),
             "the table has 4 rows, not 0 to 3",
+            "first",
         ),
         // Two deletions, then an addition that leaves it under.
         (
@@ -294,22 +311,42 @@ fn a_row_count_is_blamed_on_the_rows_written_not_on_a_later_edit() {
             r#"{"$delete": [1, 2]}"#.to_owned(),
             format!(r#"{{"$add": {{"4": {ROW}}}}}"#),
             "the table has 2 rows, fewer than 3",
+            "first",
         ),
         // The whole table replaced, then an edit inside a row.
         (
             bounded(0, Some(3)),
-            format!(
-                r#"{{"$replace": [{}, {}, {}, {}]}}"#,
-                item(1),
-                item(2),
-                item(3),
-                item(4)
-            ),
+            table(&[1, 2, 3, 4]),
             r#"{"1": {"price": 2}}"#.to_owned(),
             "the table has 4 rows, not 0 to 3",
+            "first",
+        ),
+        // The whole table replaced, then a deletion that leaves it over.
+        (
+            bounded(0, Some(3)),
+            table(&[1, 2, 3, 4, 5]),
+            r#"{"$delete": [5]}"#.to_owned(),
+            "the table has 4 rows, not 0 to 3",
+            "first",
+        ),
+        // An addition within bounds, then a replacement over them.
+        (
+            bounded(0, Some(4)),
+            format!(r#"{{"$add": {{"4": {ROW}}}}}"#),
+            table(&[1, 2, 3, 4, 5]),
+            "the table has 5 rows, not 0 to 4",
+            "later",
+        ),
+        // A deletion within bounds, then a replacement under them.
+        (
+            bounded(2, None),
+            r#"{"$delete": [3]}"#.to_owned(),
+            table(&[1]),
+            "the table has 1 row, fewer than 2",
+            "later",
         ),
     ];
-    for (spec, first, later, message) in cases {
+    for (spec, first, later, message, blamed) in cases {
         let packs = vec![
             overlay("first", json!({}), &[("patches/data/items.json", &first)]),
             overlay(
@@ -324,10 +361,35 @@ fn a_row_count_is_blamed_on_the_rows_written_not_on_a_later_edit() {
             seen(&report, &r.sources),
             [(
                 message.to_owned(),
-                some("first"),
-                some("first/patches/data/items.json:1:1")
+                some(blamed),
+                Some(format!("{blamed}/patches/data/items.json:1:1"))
             )],
             "{first} then {later}"
+        );
+    }
+}
+
+/// A count no pack moved the wrong way is the base's: a pack that deleted
+/// a row from a table already over its limit is not blamed for it.
+#[test]
+fn a_count_the_base_holds_is_blamed_on_no_pack() {
+    let spec = spec_with(|p| root_table(p, "items").max_rows = Some(1));
+    let alone = run(&spec, &LoadOptions::default(), Vec::new());
+    let trim = overlay(
+        "trim",
+        json!({}),
+        &[("patches/data/items.json", r#"{"$delete": [3]}"#)],
+    );
+    let trimmed = run(&spec, &LoadOptions::default(), vec![trim]);
+    for (r, rows) in [(alone, 3), (trimmed, 2)] {
+        let report = r.result.expect_err("over the limit");
+        let (message, pack, _) = seen_one(&report.errors[0], &r.sources);
+        assert_eq!(
+            (message.as_str(), pack),
+            (
+                format!("the table has {rows} rows, not 0 to 1").as_str(),
+                None
+            )
         );
     }
 }
