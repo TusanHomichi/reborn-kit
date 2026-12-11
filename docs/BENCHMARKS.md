@@ -78,8 +78,10 @@ documents (1.2 MiB) and 1 lazy family of 498 documents (620.5 MiB);
 - **Lazy families are never parsed at mount.** The test asserts it on every
   run: the 620 MiB family of pack 2 costs nothing until a document is
   requested, and `load` took 67 ms with 20 mods in the run above. The
-  mount-time check for unordered conflicts between lazy patches reads
-  only the patches, so it keeps that true.
+  synthetic mods patch eager documents only, so this run does not exercise
+  the mount-time conflict check between lazy patches; that it reads no
+  lazy base is asserted by `tests/lazy_conflicts.rs` (zero parses of the
+  lazy base at `load`, whether the patches conflict or not).
 - **Every file is parsed exactly once.** "Files parsed" is the root's eager
   documents and its `mod.json`, plus one `mod.json` and one patch per mod;
   the test asserts each parse count is 1.
