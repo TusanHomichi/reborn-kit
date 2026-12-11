@@ -11,7 +11,8 @@
 //!   settings migrated from one lenient legacy layout.
 //! - [`roster`]: a sports-roster game: slot-typed rows, composite keys,
 //!   byte budgets, rating ladders, post-merge references, read-only fields,
-//!   and a single-file playbook container format.
+//!   a name character set, a bounded nested table, its own load rule, and
+//!   a single-file playbook container format.
 
 pub mod cartridge;
 pub mod native;

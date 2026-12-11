@@ -47,7 +47,9 @@
   and fails to compile as a wildcard-free match outside it.
 - **Consumers** (`kit-test-consumers`): three differently shaped games use
   only the public API, so a seam that leaks one game's shape fails to
-  compile or to test for another.
+  compile or to test for another. The roster game also states a name
+  character set, a route-count bound and its own load rule, each checked
+  through a pack that breaks it.
 - **Settings** (`kit-settings/tests/settings.rs`, `edges.rs`): fail-closed
   loading, atomic saves, backups that never overwrite, and the migration
   chain, including versions outside it and a damaged file behind a symlink.

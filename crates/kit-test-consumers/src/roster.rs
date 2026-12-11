@@ -3,17 +3,22 @@
 //! byte budget shared by every player name, ratings on a closed ladder,
 //! honors referencing squads (checked after every pack applies), a
 //! read-only code-backed field, nested play tables that merge deeply, and
-//! packs shipped as single-file `.playbook` containers.
+//! packs shipped as single-file `.playbook` containers. Names keep to the
+//! league's letters, a play runs a bounded number of routes, and the
+//! game's own rule ([`SquadSlots`]) keeps every squad on a roster slot.
 
 use kit_pack::content::ContentSpec;
-use kit_pack::key::{AtomTy, KeyTy};
+use kit_pack::error::Seg;
+use kit_pack::key::{Atom, AtomTy, Key, KeyTy};
+use kit_pack::loader::{Finding, LoadOptions, Rule, RuleCx};
 use kit_pack::manifest::GameExt;
+use kit_pack::node::Node;
 use kit_pack::num::FloatPolicy;
 use kit_pack::source::SourceErrorKind;
 use kit_pack::source::{ContainerFormat, MemorySource, PackSource, RelPath, SourceError};
 use kit_pack::ty::{
-    Budget, BudgetPart, DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows, SlotClass,
-    StructTy, TableSpec, Ty,
+    Budget, BudgetPart, Charset, DocSpec, Encoding, FieldDef, Layout, Order, PackSpec, Rows,
+    SlotClass, StructTy, TableSpec, Ty,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -49,8 +54,23 @@ pub fn squad_key() -> KeyTy {
 /// Bytes every player name shares (one terminator per name).
 pub const NAME_BUDGET: u64 = 64;
 
-fn table(name: Option<&str>, key: KeyTy, encoding: Encoding, rows: Rows, add: bool) -> Ty {
-    Ty::Table(Box::new(TableSpec {
+/// Routes one play runs at most.
+pub const MAX_ROUTES: u32 = 4;
+
+/// The characters a player name may use: letters, spaces, `.`, `'`, `-`.
+#[must_use]
+pub fn name_charset() -> Charset {
+    Charset::ranges(['A'..='Z', 'a'..='z']).with_chars(" .'-")
+}
+
+fn table_spec(
+    name: Option<&str>,
+    key: KeyTy,
+    encoding: Encoding,
+    rows: Rows,
+    add: bool,
+) -> TableSpec {
+    TableSpec {
         name: name.map(str::to_owned),
         key,
         encoding,
@@ -59,7 +79,11 @@ fn table(name: Option<&str>, key: KeyTy, encoding: Encoding, rows: Rows, add: bo
         delete: add,
         min_rows: 0,
         max_rows: None,
-    }))
+    }
+}
+
+fn table(name: Option<&str>, key: KeyTy, encoding: Encoding, rows: Rows, add: bool) -> Ty {
+    Ty::Table(Box::new(table_spec(name, key, encoding, rows, add)))
 }
 
 fn dense() -> Encoding {
@@ -107,7 +131,7 @@ pub fn pack_spec() -> PackSpec {
             "player_name",
             FieldDef::req(Ty::Str {
                 max_chars: 16,
-                charset: None,
+                charset: Some(name_charset()),
             }),
         ),
         ("face", FieldDef::opt(Ty::Int { min: 0, max: 199 })),
@@ -134,13 +158,16 @@ pub fn pack_spec() -> PackSpec {
         ),
         (
             "routes",
-            FieldDef::req(table(
-                None,
-                KeyTy::str(8),
-                Encoding::MapObject,
-                Rows::Uniform(Ty::Struct(route)),
-                true,
-            )),
+            FieldDef::req(Ty::Table(Box::new(TableSpec {
+                max_rows: Some(MAX_ROUTES),
+                ..table_spec(
+                    None,
+                    KeyTy::str(8),
+                    Encoding::MapObject,
+                    Rows::Uniform(Ty::Struct(route)),
+                    true,
+                )
+            }))),
         ),
     ]);
     let doc = |root, layout| DocSpec {
@@ -220,6 +247,44 @@ pub fn content_spec() -> ContentSpec {
         .file("plays", "league/plays.json")
         .build()
         .expect("the roster spec is valid")
+}
+
+/// The game's own rule: a squad's slot (the second part of its key) is a
+/// slot the roster has. The roster's table cannot gain slots, so a squad
+/// keyed past it would field a player no position exists for.
+#[derive(Debug, Clone, Copy)]
+pub struct SquadSlots;
+
+impl Rule for SquadSlots {
+    fn check(&self, cx: &RuleCx<'_>) -> Vec<Finding> {
+        let (Some(Node::Table(roster)), "squads", Node::Table(squads)) =
+            (cx.eager("roster"), cx.spec, cx.node)
+        else {
+            return Vec::new();
+        };
+        squads
+            .rows
+            .keys()
+            .filter_map(|key| match key.0.as_slice() {
+                [_, Atom::Int(slot)] if !roster.rows.contains_key(&Key(vec![Atom::Int(*slot)])) => {
+                    Some(Finding {
+                        at: vec![Seg::Key(key.clone())],
+                        message: format!("the roster has no slot {slot}"),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// How the game loads its packs: the default options with its own rule.
+#[must_use]
+pub fn load_options() -> LoadOptions {
+    LoadOptions {
+        rules: vec![Arc::new(SquadSlots)],
+        ..LoadOptions::default()
+    }
 }
 
 /// Why a `.playbook` container cannot be read.
