@@ -8,8 +8,8 @@
 
 use crate::codec::ShorthandCodec;
 use crate::source::RelPath;
-use crate::ty::{Layout, PackSpec, SpecError, StructTy, Ty, named_tables, validate_spec};
-use std::collections::BTreeMap;
+use crate::ty::{Layout, PackSpec, SpecError, StructTy, Ty, named_tables, validate_spec_with};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -134,6 +134,9 @@ pub enum ContentSpecError {
     NotAFamily(String),
     /// A builder call names no placed document.
     UnknownDoc(String),
+    /// A family shares its name with a named table, so a reference to the
+    /// name could mean either.
+    AmbiguousRefTarget(String),
 }
 
 impl fmt::Display for ContentSpecError {
@@ -343,10 +346,21 @@ impl ContentSpecBuilder {
     ///
     /// The first inconsistency found.
     pub fn build(self) -> Result<ContentSpec, ContentSpecError> {
-        validate_spec(&self.pack).map_err(ContentSpecError::Spec)?;
         let mut docs = BTreeMap::new();
         for (name, entry) in self.docs {
             docs.insert(name, entry.map_err(ContentSpecError::BadPath)?);
+        }
+        let families: BTreeSet<String> = docs
+            .iter()
+            .filter(|(_, e)| matches!(e.placement, Placement::EachFile { .. }))
+            .map(|(n, _)| n.clone())
+            .collect();
+        validate_spec_with(&self.pack, &families).map_err(ContentSpecError::Spec)?;
+        if let Some(name) = named_tables(&self.pack)
+            .keys()
+            .find(|t| families.contains(**t))
+        {
+            return Err(ContentSpecError::AmbiguousRefTarget((*name).to_owned()));
         }
         for name in self.open {
             match docs.get_mut(&name).map(|e| &mut e.placement) {

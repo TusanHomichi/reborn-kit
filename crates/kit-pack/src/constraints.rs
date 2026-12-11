@@ -163,12 +163,18 @@ fn collect_refs(ty: &Ty, node: &Node, path: &mut Vec<Seg>, out: &mut Vec<Ref>) {
     }
 }
 
+/// Whether family `.0` has member `.1`; `None` when `.0` is no family.
+pub(crate) type Members<'a> = &'a dyn Fn(&str, &Key) -> Option<bool>;
+
 /// Every reference in document `doc` (root type `root`, composed as
-/// `node`) whose target row is missing from its named table, read from
-/// the documents `docs` finds. A missing target document makes every
-/// reference into it dangle, so callers check only a whole merged state.
+/// `node`) whose target is missing: a row of its named table, read from
+/// the documents `docs` finds, or a member of the family `members` knows.
+/// A missing target document makes every reference into it dangle, so
+/// callers check only a whole merged state.
+#[allow(clippy::too_many_arguments, reason = "the parts of one check context")]
 pub(crate) fn dangling_refs<'n>(
     named: &BTreeMap<&str, TableLoc<'_>>,
+    members: Members<'_>,
     doc: &str,
     root: &Ty,
     node: &Node,
@@ -180,15 +186,19 @@ pub(crate) fn dangling_refs<'n>(
     collect_refs(root, node, &mut vec![Seg::Doc(doc.to_owned())], &mut refs);
     refs.into_iter()
         .filter_map(|r| {
-            let loc = named.get(r.table.as_str())?;
-            let present = docs(loc.doc)
-                .and_then(|d| table_in(d, loc))
-                .is_some_and(|t| t.rows.contains_key(&r.key));
+            let loc = named.get(r.table.as_str());
+            let present = match loc {
+                Some(loc) => docs(loc.doc)
+                    .and_then(|d| table_in(d, loc))
+                    .is_some_and(|t| t.rows.contains_key(&r.key)),
+                // The spec admits only tables and families as targets.
+                None => members(&r.table, &r.key)?,
+            };
             if present {
                 return None;
             }
-            let deleted_by = history
-                .deleted_by(&table_path(loc), &r.key)
+            let deleted_by = loc
+                .and_then(|loc| history.deleted_by(&table_path(loc), &r.key))
                 .and_then(|ix| order.get(ix as usize).cloned());
             Some(Violation::DanglingRef {
                 at: r.at,
@@ -200,9 +210,16 @@ pub(crate) fn dangling_refs<'n>(
         .collect()
 }
 
-/// Runs every post-merge check.
+/// Runs every post-merge check of a pack spec: references into tables and
+/// budgets. References into content-spec families are the loader's, which
+/// knows their members.
 #[must_use]
 pub fn check(cx: &CheckCx<'_>) -> Vec<Violation> {
+    check_with(cx, &|_, _| None)
+}
+
+/// [`check`], resolving family references with `members`.
+pub(crate) fn check_with(cx: &CheckCx<'_>, members: Members<'_>) -> Vec<Violation> {
     let named = named_tables(cx.spec);
     let name_of = |ix: u32| cx.order.get(ix as usize).cloned();
     let mut out = Vec::new();
@@ -210,6 +227,7 @@ pub fn check(cx: &CheckCx<'_>) -> Vec<Violation> {
         if let Some(node) = cx.pack.docs.get(doc_name) {
             out.extend(dangling_refs(
                 &named,
+                members,
                 doc_name,
                 &doc.root,
                 node,

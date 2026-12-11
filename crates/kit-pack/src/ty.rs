@@ -436,3 +436,4 @@ pub enum SpecProblem {
 
 mod validate;
 pub use validate::validate_spec;
+pub(crate) use validate::validate_spec_with;

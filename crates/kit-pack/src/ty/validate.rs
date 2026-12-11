@@ -13,6 +13,8 @@ struct V<'a> {
     floats: FloatPolicy,
     at: Vec<String>,
     tables: &'a BTreeSet<(String, KeyTy)>,
+    /// Document families a reference may name (placed by a content spec).
+    families: &'a BTreeSet<String>,
 }
 
 impl V<'_> {
@@ -65,7 +67,9 @@ impl V<'_> {
                 Ok(())
             }
             Ty::Ref { table, key } => {
-                if !self.tables.contains(&(table.clone(), key.clone())) {
+                let member = self.families.contains(table)
+                    && matches!(key.0.as_slice(), [AtomTy::Str { .. }]);
+                if !member && !self.tables.contains(&(table.clone(), key.clone())) {
                     return Err(self.fail(SpecProblem::BadTableName));
                 }
                 Ok(())
@@ -219,12 +223,22 @@ impl V<'_> {
     }
 }
 
-/// Validates a spec.
+/// Validates a spec: every reference names a table with its key grammar.
 ///
 /// # Errors
 ///
 /// The first rule the spec breaks.
 pub fn validate_spec(spec: &PackSpec) -> Result<(), SpecError> {
+    validate_spec_with(spec, &BTreeSet::new())
+}
+
+/// [`validate_spec`], where a reference may also name one of `families`
+/// (the content spec's [`Placement::EachFile`](crate::content::Placement)
+/// documents) with a single string key: the member's file stem.
+pub(crate) fn validate_spec_with(
+    spec: &PackSpec,
+    families: &BTreeSet<String>,
+) -> Result<(), SpecError> {
     let named = named_tables(spec);
     let mut seen = BTreeSet::new();
     let mut count = 0;
@@ -252,6 +266,7 @@ pub fn validate_spec(spec: &PackSpec) -> Result<(), SpecError> {
             floats: doc.floats,
             at: vec![name.clone()],
             tables: &tables,
+            families,
         };
         v.check(&doc.root)?;
         seen.insert(name);

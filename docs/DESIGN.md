@@ -121,6 +121,16 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   recomposes one document transactionally after a file changes, and picks
   up a patch file that appeared after mount: a pending lazy document's new
   patch is shape- and conflict-checked and listed, without composing it.
+- **References.** A `Ty::Ref` names a table (its key grammar must match)
+  or, in a content spec, a family placed with `each_file`: the key is then
+  one string, the member's file stem (`maps/<key>.json`). A family member
+  exists when a root file or an overlay's added member supplies it; the
+  check reads the mounted file listing, never composes a member. A family
+  named like a table is refused (`AmbiguousRefTarget`), and the engine's
+  own `validate_spec`, which knows no placements, refuses family targets.
+  Family references are checked wherever table references are: at `load`
+  from eager documents, when a lazy document composes, in `check`, and on
+  reload.
 - **What fails at `load`, and what later.** `load` refuses everything it
   can find without reading a lazy document's base: shape errors in every
   patch and new member, and writes from packs that do not order each other

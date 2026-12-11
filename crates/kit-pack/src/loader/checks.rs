@@ -7,8 +7,10 @@ use super::Content;
 use super::doc::DocState;
 use super::locate::spell;
 use crate::compose::Pack;
-use crate::constraints::{CheckCx, Violation, check as check_constraints, dangling_refs};
+use crate::constraints::{CheckCx, Violation, check_with, dangling_refs};
+use crate::content::Placement;
 use crate::error::Seg;
+use crate::key::Atom;
 use crate::key::Key;
 use crate::manifest::PackId;
 use crate::node::Node;
@@ -87,13 +89,17 @@ impl Content {
             }
         }
         let order = self.order();
-        let violations = check_constraints(&CheckCx {
-            spec: &self.spec.eager,
-            pack: &pack,
-            history: &self.history,
-            ledger: self.ledger.as_ref(),
-            order: &order,
-        });
+        let members = |family: &str, key: &Key| self.has_member(family, key);
+        let violations = check_with(
+            &CheckCx {
+                spec: &self.spec.eager,
+                pack: &pack,
+                history: &self.history,
+                ledger: self.ledger.as_ref(),
+                order: &order,
+            },
+            &members,
+        );
         for (name, node) in pack.docs {
             if let Some(d) = self.docs.get_mut(&name) {
                 d.composed = Some(node);
@@ -136,10 +142,35 @@ impl Content {
         let named = named_tables(&self.spec.eager);
         let order = self.order();
         let docs = |d: &str| self.docs.get(d).and_then(|s| s.composed.as_ref());
-        dangling_refs(&named, name, &spec.root, node, &docs, &self.history, &order)
-            .into_iter()
-            .map(|v| self.violation_error(v, Some(state), ledger, sources))
-            .collect()
+        let members = |family: &str, key: &Key| self.has_member(family, key);
+        dangling_refs(
+            &named,
+            &members,
+            name,
+            &spec.root,
+            node,
+            &docs,
+            &self.history,
+            &order,
+        )
+        .into_iter()
+        .map(|v| self.violation_error(v, Some(state), ledger, sources))
+        .collect()
+    }
+
+    /// Whether family `family` has the member a reference spells `key` (its
+    /// file stem), read from the files mounted (root members and members
+    /// overlays added), never by composing one; `None` when `family` is no
+    /// family.
+    fn has_member(&self, family: &str, key: &Key) -> Option<bool> {
+        let Placement::EachFile { dir, ext, .. } = &self.spec.docs.get(family)?.placement else {
+            return None;
+        };
+        let [Atom::Str(stem)] = key.0.as_slice() else {
+            return Some(false);
+        };
+        // Placements never overlap, so the file has no other owner.
+        Some(self.docs.contains_key(&format!("{dir}/{stem}.{ext}")))
     }
 
     /// [`Self::outgoing_refs`] of every document composed so far that the
