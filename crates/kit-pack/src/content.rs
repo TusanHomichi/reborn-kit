@@ -20,6 +20,7 @@ pub const ASSETS_DIR: &str = "assets";
 
 /// Which files hold a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Placement {
     /// One file at this pack path ([`Layout::File`]).
     File(RelPath),
@@ -39,11 +40,15 @@ pub enum Placement {
         dir: RelPath,
         /// File extension without the dot.
         ext: String,
+        /// Whether overlays may add members the root does not have
+        /// ([`ContentSpecBuilder::open_family`]); closed by default.
+        open: bool,
     },
 }
 
 /// When a document's base files are parsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Load {
     /// At mount; post-merge constraints see it.
     Eager,
@@ -54,6 +59,7 @@ pub enum Load {
 
 /// Where a shorthand codec applies.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Site {
     /// Record edits of the named table (codec keys sit beside row fields).
     Rows(String),
@@ -120,6 +126,8 @@ pub enum ContentSpecError {
     CodecKeyIsField(&'static str),
     /// A codec writes a field the record does not declare.
     CodecWritesUnknown(&'static str),
+    /// Only a family ([`Placement::EachFile`]) can be opened to new members.
+    NotAFamily(String),
 }
 
 impl fmt::Display for ContentSpecError {
@@ -156,6 +164,7 @@ pub struct ContentSpecBuilder {
     docs: BTreeMap<String, Result<DocEntry, String>>,
     sites: Vec<(Site, Arc<dyn ShorthandCodec>)>,
     extra_dirs: Vec<Result<RelPath, String>>,
+    open: Vec<String>,
 }
 
 impl ContentSpec {
@@ -167,6 +176,7 @@ impl ContentSpec {
             docs: BTreeMap::new(),
             sites: Vec::new(),
             extra_dirs: Vec::new(),
+            open: Vec::new(),
         }
     }
 
@@ -201,11 +211,19 @@ impl ContentSpec {
                 Placement::File(p) => (p == path).then(|| owner(name.clone(), String::new())),
                 Placement::MergedDir { dir, ext } => in_dir(path, dir, ext)
                     .map(|member| owner(name.clone(), member.as_str().to_owned())),
-                Placement::EachFile { dir, ext } => {
+                Placement::EachFile { dir, ext, .. } => {
                     in_dir(path, dir, ext).map(|_| owner(path.as_str().to_owned(), String::new()))
                 }
             }
         })
+    }
+
+    /// Whether `spec_doc` is a family overlays may add members to.
+    #[must_use]
+    pub fn is_open(&self, spec_doc: &str) -> bool {
+        self.docs
+            .get(spec_doc)
+            .is_some_and(|e| matches!(e.placement, Placement::EachFile { open: true, .. }))
     }
 
     pub(crate) fn bindings(&self, spec_doc: &str) -> impl Iterator<Item = &Binding> {
@@ -253,7 +271,18 @@ impl ContentSpecBuilder {
         self.place(doc, dir, |dir| Placement::EachFile {
             dir,
             ext: ext.to_owned(),
+            open: false,
         })
+    }
+
+    /// Lets overlays add members to family `doc`: a file under
+    /// `patches/<dir>/` with no root file of that name is a new document,
+    /// decoded whole as a mod-written value (see `docs/DESIGN.md`). Families
+    /// are closed unless opened.
+    #[must_use]
+    pub fn open_family(mut self, doc: &str) -> Self {
+        self.open.push(doc.to_owned());
+        self
     }
 
     /// Loads `doc` on first request instead of at mount.
@@ -300,6 +329,12 @@ impl ContentSpecBuilder {
         for (name, entry) in self.docs {
             docs.insert(name, entry.map_err(ContentSpecError::BadPath)?);
         }
+        for name in self.open {
+            match docs.get_mut(&name).map(|e| &mut e.placement) {
+                Some(Placement::EachFile { open, .. }) => *open = true,
+                _ => return Err(ContentSpecError::NotAFamily(name)),
+            }
+        }
         let extra_dirs = self
             .extra_dirs
             .into_iter()
@@ -338,7 +373,9 @@ impl ContentSpecBuilder {
 fn dir_of(p: &Placement) -> (&RelPath, Option<&str>) {
     match p {
         Placement::File(f) => (f, None),
-        Placement::MergedDir { dir, ext } | Placement::EachFile { dir, ext } => (dir, Some(ext)),
+        Placement::MergedDir { dir, ext } | Placement::EachFile { dir, ext, .. } => {
+            (dir, Some(ext))
+        }
     }
 }
 

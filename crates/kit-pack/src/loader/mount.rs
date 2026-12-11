@@ -1,8 +1,8 @@
 //! Mounting: classify every pack file once, compose the eager documents
 //! and shape-check the lazy ones' patches.
 
-use super::doc::{self, BaseFile, DocState, PatchFile};
-use super::{AssetSource, Content, FileRole, Layer, LoadOptions, PackFile, PackFiles, unknown_one};
+use super::doc::{BaseFile, DocState, PatchFile};
+use super::{AssetSource, Content, FileRole, Layer, LoadOptions, PackFile, PackFiles};
 use crate::apply::History;
 use crate::compose::Provenance;
 use crate::content::{ASSETS_DIR, ContentSpec, Load, PATCHES_DIR, Placement};
@@ -45,8 +45,9 @@ pub(super) fn mount<Ext: GameExt>(
         asset_layers: BTreeMap::new(),
         packs: Vec::new(),
         history: History::default(),
-        ledger: (options.provenance == Provenance::On).then(|| Ledger::new(reach)),
+        ledger: (options.provenance == Provenance::On).then(|| Ledger::new(reach.clone())),
         conflicts: Vec::new(),
+        reach,
     };
     for (layer, pack) in packs.iter().enumerate() {
         let id = &pack.manifest.id;
@@ -106,15 +107,10 @@ fn mount_docs(
                 }
             }
             Load::Lazy => {
-                let state = &content.docs[&name];
-                let spec = &content.spec.pack.docs[&state.spec];
-                let bindings: Vec<_> = content.spec.bindings(&state.spec).collect();
-                for layer in &state.patches {
-                    let caps = &content.layers[layer.layer].caps;
-                    if let Err(e) = doc::shape_check(spec, &bindings, layer, caps, sources) {
-                        errors.push(e.in_pack(&content.layers[layer.layer].id));
-                        failed.insert(name.clone());
-                    }
+                let refused = content.precheck(&name, &content.docs[&name], sources);
+                if !refused.is_empty() {
+                    errors.extend(refused);
+                    failed.insert(name);
                 }
             }
         }
@@ -237,17 +233,21 @@ impl Mount<'_> {
             return Ok(used(path.clone(), FileRole::Doc));
         }
         if let Some(target) = path.strip_dir(PATCHES_DIR) {
-            let owner = self.content.spec.owner(&target);
-            let Some(owner) = owner.filter(|o| self.content.docs.contains_key(&o.doc)) else {
+            let content = &mut *self.content;
+            let owner = content
+                .spec
+                .owner(&target)
+                .filter(|o| content.docs.contains_key(&o.doc) || content.spec.is_open(o.spec));
+            let Some(owner) = owner else {
                 return Err(KitPackErrorKind::UnknownPatchTarget { path: target }.into());
             };
             let (file, node) =
                 read_json(self.sources, pack.source.as_ref(), path).map_err(KitPackError::file)?;
-            let state = self
-                .content
+            let load = content.spec.docs[owner.spec].load;
+            let state = content
                 .docs
-                .get_mut(&owner.doc)
-                .ok_or_else(|| unknown_one(&owner.doc))?;
+                .entry(owner.doc)
+                .or_insert_with(|| DocState::new(owner.spec, load));
             state.layer_mut(layer).files.insert(
                 owner.member,
                 PatchFile {
@@ -255,7 +255,9 @@ impl Mount<'_> {
                     value: node.to_value(),
                 },
             );
-            return Ok(used(target, FileRole::Patch));
+            state.classify(&content.reach);
+            let role = state.role(layer);
+            return Ok(used(target, role));
         }
         if let Some(target) = path.strip_dir(ASSETS_DIR) {
             if let Some(owner) = self.content.spec.owner(&target) {

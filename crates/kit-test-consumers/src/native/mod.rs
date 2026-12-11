@@ -1,8 +1,8 @@
 //! A game authored as JSON from the start: string ids, factions referenced
 //! by characters and characters by dialogue (checked after every pack
 //! applies), dialogue split across files merged into one table, maps
-//! loaded one file at a time, and one [`mount`] that both the game and the
-//! offline checker call.
+//! loaded one file at a time (mods may add new ones), and one [`mount`]
+//! that both the game and the offline checker call.
 
 pub mod settings;
 
@@ -131,6 +131,7 @@ pub fn content_spec() -> ContentSpec {
         .merged_dir("dialogue", "data/dialogue", "json")
         .each_file("maps", "maps", "json")
         .lazy("maps")
+        .open_family("maps")
         .build()
         .expect("the native spec is valid")
 }

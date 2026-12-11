@@ -1,12 +1,12 @@
 //! A small synthetic game for loader tests: an item table, a merged
 //! dialogue directory with a line shorthand, and a lazy family of maps with
-//! a palette-shift shorthand and an optional chest item. Every name and
-//! value is invented.
+//! a palette-shift shorthand, an optional chest item and flags. Every name
+//! and value is invented.
 #![allow(dead_code)]
 
 use kit_diag::SourceMap;
 use kit_pack::codec::{CodecCx, CodecError, ShorthandCodec};
-use kit_pack::content::{ContentSpec, Site};
+use kit_pack::content::{ContentSpec, ContentSpecBuilder, Site};
 use kit_pack::discovery::{OpenPack, open_pack};
 use kit_pack::key::KeyTy;
 use kit_pack::manifest::GameExt;
@@ -161,6 +161,10 @@ pub fn pack_spec() -> PackSpec {
         ("palette", FieldDef::req(int(0, 255))),
         ("chest", FieldDef::opt(item_ref())),
         (
+            "flags",
+            FieldDef::opt(Ty::Set(Box::new(Ty::Str { max_chars: 8 }))),
+        ),
+        (
             "tiles",
             FieldDef::req(Ty::Grid {
                 cell: Box::new(int(0, 15)),
@@ -189,7 +193,7 @@ pub fn pack_spec() -> PackSpec {
     }
 }
 
-pub fn content_spec() -> ContentSpec {
+fn builder() -> ContentSpecBuilder {
     ContentSpec::builder(pack_spec())
         .file("items", "data/items.json")
         .merged_dir("dialogue", "data/dialogue", "json")
@@ -198,6 +202,17 @@ pub fn content_spec() -> ContentSpec {
         .codec(Site::Rows("dialogue".into()), Lines)
         .codec(Site::Root("maps".into()), Shift)
         .extra_dir("scripts")
+}
+
+/// The test game's layout: the map family is closed.
+pub fn content_spec() -> ContentSpec {
+    builder().build().expect("valid content spec")
+}
+
+/// The same layout with the map family open to new members.
+pub fn open_content_spec() -> ContentSpec {
+    builder()
+        .open_family("maps")
         .build()
         .expect("valid content spec")
 }

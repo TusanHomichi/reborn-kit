@@ -228,6 +228,15 @@ impl Ledger {
             .map(|r| r.mod_ix)
     }
 
+    /// The latest write at `path` or at an ancestor of it, with whether it
+    /// is at `path` itself: what decided the value there, if any write did.
+    pub(crate) fn decided(&self, path: &[Seg]) -> Option<(bool, &WriteRec)> {
+        (0..=path.len())
+            .filter_map(|n| Some((n == path.len(), self.entries.get(&path[..n])?)))
+            .flat_map(|(exact, recs)| recs.iter().map(move |r| (exact, r)))
+            .max_by_key(|(_, r)| r.seq)
+    }
+
     fn classify(
         &self,
         later: u32,

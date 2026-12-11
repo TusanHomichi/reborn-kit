@@ -15,6 +15,7 @@ mod checks;
 mod doc;
 mod locate;
 mod mount;
+mod precheck;
 mod reload;
 mod shorthand;
 
@@ -63,11 +64,16 @@ impl Default for LoadOptions {
 
 /// What a pack file was used for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FileRole {
     /// A document file in the root.
     Doc,
     /// A document patch (overlay `patches/`).
     Patch,
+    /// A whole new member of an open family (overlay `patches/`, where the
+    /// root has no file of that name and no earlier pack this one orders
+    /// itself after supplied one).
+    Added,
     /// An asset (root file outside documents, or overlay `assets/`).
     Asset,
     /// A file in one of the game's extra directories (overlay only).
@@ -128,6 +134,8 @@ pub struct Content {
     pub(crate) history: History,
     pub(crate) ledger: Option<Ledger>,
     pub(crate) conflicts: Vec<Conflict>,
+    /// `reach[later][earlier]` over overlay positions (see the ledger).
+    pub(crate) reach: Vec<Vec<bool>>,
 }
 
 impl std::fmt::Debug for Content {
