@@ -229,6 +229,9 @@ pub(crate) fn writable_part(ty: &Ty, n: &Node, caps: &BTreeSet<String>) -> Node 
             Some(variant) => fields(variant, m, Some(&u.kind_field)),
             None => n.clone(),
         },
+        (Ty::List { item, .. }, Node::List(items)) => {
+            Node::List(items.iter().map(|x| writable_part(item, x, caps)).collect())
+        }
         (Ty::Table(t), Node::Table(table)) => {
             let mut out = table.clone();
             for (key, row) in &mut out.rows {

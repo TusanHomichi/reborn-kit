@@ -486,3 +486,330 @@ fn a_merged_directory_keeps_extras_in_every_file() {
     let node = decode_doc(&scenes, &wire).expect("decodes");
     assert_eq!(encode_doc(&scenes, &node), wire);
 }
+
+fn list_doc(extras: Extras) -> DocSpec {
+    let item = Ty::Struct(StructTy::of(vec![(
+        "a",
+        FieldDef::req(Ty::Int { min: 0, max: 99 }),
+    )]));
+    let list_ty = Ty::List {
+        item: Box::new(item),
+        max_items: 8,
+    };
+    let nested_list = Ty::List {
+        item: Box::new(list_ty.clone()),
+        max_items: 4,
+    };
+    let rows = Ty::Table(Box::new(TableSpec {
+        name: Some("rows".into()),
+        key: KeyTy::int(2),
+        encoding: Encoding::KeyedArray {
+            key_fields: vec!["id".into()],
+            order: Order::Stable,
+        },
+        rows: Rows::Uniform(Ty::Struct(StructTy::of(vec![(
+            "items",
+            FieldDef::req(list_ty.clone()),
+        )]))),
+        add: true,
+        delete: true,
+        min_rows: 0,
+        max_rows: None,
+    }));
+    DocSpec {
+        root: Ty::Struct(StructTy::of(vec![
+            ("title", FieldDef::req(str_ty())),
+            ("items", FieldDef::req(list_ty.clone())),
+            (
+                "extra_items",
+                FieldDef::opt(Ty::Nullable(Box::new(list_ty))),
+            ),
+            ("nested", FieldDef::opt(nested_list)),
+            ("rows", FieldDef::req(rows)),
+        ])),
+        floats: FloatPolicy::Disallow,
+        layout: Layout::File,
+        extras: Extras::Refuse,
+    }
+    .with_extras(extras)
+}
+
+fn list_root_value() -> Value {
+    json!({
+        "title": "t",
+        "items": [{"a": 1, "_x": "keep"}, {"a": 2}],
+        "extra_items": null,
+        "nested": [[{"a": 3, "_n": "nest"}]],
+        "rows": [
+            {"id": 1, "_row": "r1", "items": [{"a": 10, "_x": "in_row"}]},
+            {"id": 2, "items": [{"a": 20}]}
+        ]
+    })
+}
+
+#[test]
+fn lists_of_structs_keep_extras_until_replaced_and_preserve_diff_law() {
+    let doc = list_doc(Extras::KeepFromRoot);
+    let base_wire = list_root_value();
+    let base = decoded(&doc, &base_wire).expect("decodes");
+    assert_eq!(file(&doc, &base), base_wire);
+
+    let value = jsonschema::draft202012::new(&value_schema(&doc)).expect("compiles");
+    let patch =
+        jsonschema::draft202012::new(&patch_schema(&doc, &BTreeSet::new())).expect("compiles");
+    assert!(value.is_valid(&base_wire));
+
+    // A sparse edit elsewhere keeps every list extra; replacing a list drops them.
+    for body in [
+        json!({"title": "t2"}),
+        json!({"items": [{"a": 7}, {"a": 2}]}),
+        json!({"extra_items": [{"a": 1}]}),
+        json!({"nested": [[{"a": 4}]]}),
+    ] {
+        assert!(patch.is_valid(&body), "{body}");
+        let x = patched(&doc, &base, body.clone()).expect("applies");
+        law(&doc, &base, &x).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+    }
+
+    let kept_title = patched(&doc, &base, json!({"title": "t2"})).expect("applies");
+    assert_eq!(file(&doc, &kept_title)["items"], base_wire["items"]);
+    let replaced_items =
+        patched(&doc, &base, json!({"items": [{"a": 7}, {"a": 2}]})).expect("applies");
+    assert_eq!(
+        file(&doc, &replaced_items)["items"],
+        json!([{"a": 7}, {"a": 2}])
+    );
+
+    // Every patch form refuses extras inside a replaced list.
+    for bad in [
+        json!({"items": [{"a": 7, "_x": "keep"}, {"a": 2}]}),
+        json!({"extra_items": [{"a": 1, "_x": "keep"}]}),
+        json!({"nested": [[{"a": 4, "_n": "nest"}]]}),
+    ] {
+        assert!(!patch.is_valid(&bad), "{bad}");
+        let res = patched(&doc, &base, bad.clone());
+        assert!(
+            matches!(res, Err(PatchErrorKind::UnknownField(_))),
+            "{bad}: {res:?}"
+        );
+    }
+
+    // `diff` refuses any change whose replaced list still carries extras,
+    // rather than emitting an unparseable patch.
+    for edit in [
+        |v: &mut Value| v["items"][0]["a"] = json!(5),
+        |v: &mut Value| v["extra_items"] = json!([{"a": 1, "_x": "keep"}]),
+        |v: &mut Value| v["nested"][0][0]["a"] = json!(9),
+        |v: &mut Value| {
+            let arr = v["rows"].as_array().expect("rows");
+            v["rows"] = json!([arr[1].clone(), arr[0].clone()]);
+        },
+    ] {
+        let mut v = base_wire.clone();
+        edit(&mut v);
+        let x = decoded(&doc, &v).expect("decodes");
+        let err = law(&doc, &base, &x).expect_err("cannot emit extras inside Set/$replace");
+        assert_eq!(err, PatchErrorKind::UnwritableChanged("$replace".into()));
+    }
+
+    // Reordering a stable table while dropping the list's item extra still
+    // keeps the row's own `_row` extra and satisfies the diff/apply law.
+    let mut reordered = base_wire.clone();
+    let arr = reordered["rows"].as_array().expect("rows");
+    let mut first_row = arr[0].clone();
+    first_row["items"] = json!([{"a": 10}]);
+    reordered["rows"] = json!([arr[1].clone(), first_row]);
+    let x = decoded(&doc, &reordered).expect("decodes");
+    law(&doc, &base, &x).expect("diff/apply succeeds once list extras drop");
+}
+
+struct ReListTitle;
+
+impl ShorthandCodec for ReListTitle {
+    fn name(&self) -> &'static str {
+        "relist_title"
+    }
+    fn keys(&self) -> &'static [&'static str] {
+        &["retitle"]
+    }
+    fn writes(&self) -> &'static [&'static str] {
+        &["title"]
+    }
+    fn expand(
+        &self,
+        _: &CodecCx<'_>,
+        base: &Value,
+        shorthand: &Map<String, Value>,
+    ) -> Result<Value, CodecError> {
+        let text = shorthand["retitle"].as_str().ok_or("a string")?;
+        let mut out = base.clone();
+        out["title"] = json!(text);
+        match text {
+            "!drop" => {
+                out["items"][0].as_object_mut().expect("item").remove("_x");
+            }
+            "!mutate" => {
+                out["items"][0]["_x"] = json!("other");
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+    fn encode(&self, _: &CodecCx<'_>, _: &Value, _: &Value) -> Option<Map<String, Value>> {
+        None
+    }
+}
+
+struct SetItems;
+
+impl ShorthandCodec for SetItems {
+    fn name(&self) -> &'static str {
+        "set_items"
+    }
+    fn keys(&self) -> &'static [&'static str] {
+        &["set_items"]
+    }
+    fn writes(&self) -> &'static [&'static str] {
+        &["items"]
+    }
+    fn expand(
+        &self,
+        _: &CodecCx<'_>,
+        base: &Value,
+        shorthand: &Map<String, Value>,
+    ) -> Result<Value, CodecError> {
+        let mode = shorthand["set_items"].as_str().ok_or("a string")?;
+        let mut out = base.clone();
+        match mode {
+            "clean" => {
+                out["items"] = json!([{"a": 5}, {"a": 2}]);
+            }
+            "keep_extra" => {
+                out["items"] = json!([{"a": 5, "_x": "keep"}, {"a": 2}]);
+            }
+            "add_extra" => {
+                out["items"] = json!([{"a": 1, "_x": "keep"}, {"a": 2}, {"a": 9, "_x": "new"}]);
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+    fn encode(&self, _: &CodecCx<'_>, _: &Value, _: &Value) -> Option<Map<String, Value>> {
+        None
+    }
+}
+
+fn load_list_codec(
+    body: &str,
+) -> Result<(Value, SourceMap), (kit_pack::report::Report, SourceMap)> {
+    let item = Ty::Struct(StructTy::of(vec![(
+        "a",
+        FieldDef::req(Ty::Int { min: 0, max: 99 }),
+    )]));
+    let doc = DocSpec {
+        root: Ty::Struct(StructTy::of(vec![
+            ("title", FieldDef::req(str_ty())),
+            (
+                "items",
+                FieldDef::req(Ty::List {
+                    item: Box::new(item),
+                    max_items: 8,
+                }),
+            ),
+        ])),
+        floats: FloatPolicy::Disallow,
+        layout: Layout::File,
+        extras: Extras::Refuse,
+    }
+    .with_extras(Extras::KeepFromRoot);
+    let spec = ContentSpec::builder(kit_pack::ty::PackSpec {
+        docs: BTreeMap::from([("list".into(), doc)]),
+        budgets: Vec::new(),
+    })
+    .file("list", "data/list.json")
+    .codec(Site::Root("list".into()), ReListTitle)
+    .codec(Site::Root("list".into()), SetItems)
+    .build()
+    .expect("spec");
+
+    let mut sources = SourceMap::new();
+    let root = open(
+        MemorySource::new("root")
+            .with("mod.json", manifest("base", "base", json!({})))
+            .with(
+                "data/list.json",
+                json!({"title": "t", "items": [{"a": 1, "_x": "keep"}, {"a": 2}]}).to_string(),
+            ),
+        &mut sources,
+    );
+    let edit = open(
+        overlay("edit", json!({}), &[("patches/data/list.json", body)]),
+        &mut sources,
+    );
+    match load(
+        &spec,
+        &[&root, &edit],
+        &LoadOptions::default(),
+        &mut sources,
+    ) {
+        Ok(content) => match content.value("list") {
+            Some(DocWire::File(v)) => Ok((v, sources)),
+            other => panic!("one file: {other:?}"),
+        },
+        Err(report) => Err((report, sources)),
+    }
+}
+
+#[test]
+fn codecs_on_documents_with_list_extras() {
+    // Untouched list keeps item extras.
+    let (ok, _) = load_list_codec(r#"{"retitle": "next"}"#).expect("loads");
+    assert_eq!(
+        ok,
+        json!({"title": "next", "items": [{"a": 1, "_x": "keep"}, {"a": 2}]})
+    );
+
+    // Dropping or mutating an item's extra outside `writes()` fails as ShorthandOutsideWrites.
+    for text in ["!drop", "!mutate"] {
+        let body = json!({"retitle": text}).to_string();
+        let (report, _) = load_list_codec(&body).expect_err(text);
+        let [error] = report.errors.as_slice() else {
+            panic!("one error: {report}")
+        };
+        assert!(
+            matches!(
+                &*error.kind,
+                KitPackErrorKind::ShorthandOutsideWrites { codec: "relist_title", field }
+                    if field == "items"
+            ),
+            "{text}: {error:?}"
+        );
+        assert_eq!(error.pointer(), "/retitle");
+    }
+
+    // A codec declaring `items` can replace the list cleanly (dropping old extras).
+    let (clean, _) = load_list_codec(r#"{"set_items": "clean"}"#).expect("loads");
+    assert_eq!(clean, json!({"title": "t", "items": [{"a": 5}, {"a": 2}]}));
+
+    // A codec returning extras inside its replaced list is refused at its own shorthand key.
+    for mode in ["keep_extra", "add_extra"] {
+        let body = format!("{{\n  \"set_items\": \"{mode}\"\n}}");
+        let (report, sources) = load_list_codec(&body).expect_err(mode);
+        let [error] = report.errors.as_slice() else {
+            panic!("one error: {report}")
+        };
+        assert!(
+            matches!(
+                &*error.kind,
+                KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(_))
+            ),
+            "{mode}: {error:?}"
+        );
+        assert_eq!(error.pointer(), "/set_items");
+        let rendered = report.render(&sources);
+        assert!(
+            rendered.contains("edit/patches/data/list.json:2:16"),
+            "{rendered}"
+        );
+    }
+}

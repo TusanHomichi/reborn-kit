@@ -30,9 +30,10 @@
 - **Keys and extras** (`text_keys.rs`, `root_extras.rs`): text keys agree
   byte by byte across the atom check, the parser and both schemas, never
   join a composite key, and load, patch, diff, conflict and locate with
-  escaped pointers; root extras round-trip, survive a `$replace`, vanish
-  with a variant switch, keep apply∘diff the identity, and are refused by
-  every patch and patch schema.
+  escaped pointers; root extras round-trip, survive a `$replace`, drop on
+  variant switches and whole-replaced lists, keep apply∘diff the identity
+  where expressible, and are refused by patches, patch schemas and
+  code-written replacements.
 - **Lazy documents and families** (`lazy_refs.rs`, `lazy_conflicts.rs`,
   `open_families.rs`, `footprint.rs`): references out of lazy documents
   checked when they compose, unordered conflicts refused at `load` without

@@ -50,8 +50,9 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   byte for byte. No patch may write one: sparse edits, `$add`, `$replace`
   and union switches still refuse them (`UnknownField`), and so does every
   patch schema; only `value_schema` admits them. They ride along with their
-  struct like read-only fields: a `$replace` keeps them, a union variant
-  switch drops them, and a diff that changes one fails.
+  struct on sparse edits and `$replace`, drop on a union variant switch or a
+  replaced `Ty::List`, and a diff that changes one or leaves extras inside a
+  whole replacement fails.
 - **Provenance** is opt-in. The ledger records who wrote each path; two
   writes by packs that do not order each other are an unordered conflict,
   refused by the default policy, while `requires`/`load_after`/

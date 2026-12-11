@@ -519,16 +519,31 @@ fn expand_record(
     let node = decode(ty, &expanded, &wire_cx)
         .map_err(|e| (first.clone(), KitPackErrorKind::Patch(e.kind)))?;
     let change = diff(ty, current, &node, cx.caps).map_err(|e| {
-        let kind = match e.kind {
-            // A field of the record outside the declared ones (an extra the
-            // root document kept) changed or vanished.
-            PatchErrorKind::UnknownField(field) if e.path.is_empty() => {
+        let kind = match e.path.first() {
+            Some(Seg::Field(field)) if !codec.writes().contains(&field.as_str()) => {
                 KitPackErrorKind::ShorthandOutsideWrites {
                     codec: codec.name(),
-                    field,
+                    field: field.clone(),
                 }
             }
-            kind => KitPackErrorKind::Patch(kind),
+            None => match e.kind {
+                // A field of the record outside the declared ones (an extra the
+                // root document kept) changed or vanished.
+                PatchErrorKind::UnknownField(field) => KitPackErrorKind::ShorthandOutsideWrites {
+                    codec: codec.name(),
+                    field,
+                },
+                PatchErrorKind::UnwritableChanged(field)
+                    if !codec.writes().contains(&field.as_str()) =>
+                {
+                    KitPackErrorKind::ShorthandOutsideWrites {
+                        codec: codec.name(),
+                        field,
+                    }
+                }
+                kind => KitPackErrorKind::Patch(kind),
+            },
+            _ => KitPackErrorKind::Patch(e.kind),
         };
         (first.clone(), kind)
     })?;

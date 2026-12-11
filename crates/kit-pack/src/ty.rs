@@ -317,10 +317,12 @@ pub enum Extras {
     /// while still refusing any undeclared field in overlays/patches/`$add`/`$replace`.
     ///
     /// A kept field follows the document's number policy, like an opaque
-    /// value. It rides along with its struct: a `$replace` of the struct
-    /// keeps it, like a read-only field, and a union variant switch drops
-    /// it with the rest of the old variant. No patch can write it, so a
-    /// diff that changes one fails.
+    /// value. It rides along with its struct on sparse edits and `$replace`
+    /// (where values carry identity by field or table key), and drops when a
+    /// whole value without item identity is replaced (a union variant switch
+    /// or replacing a `Ty::List`). No patch or shorthand expansion may write an
+    /// extra, so a diff that changes one or whose replacement value still
+    /// holds extras fails.
     KeepFromRoot,
 }
 
