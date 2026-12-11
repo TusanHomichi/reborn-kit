@@ -1,6 +1,6 @@
 # Design
 
-reborn-kit v0.1: what each crate owns, the decisions behind it, and what is
+reborn-kit v0.2: what each crate owns, the decisions behind it, and what is
 left for the first games to adopt it. The code is the reference; this page is
 the map and the reasons.
 
@@ -57,7 +57,9 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   one key edited and deleted, edited and added, or added and deleted in the
   same patch (`EditAndDelete`, `EditAndAdd`, `AddAndDelete`).
   `tests/schema_equiv.rs` fuzzes both sides, asserts that every
-  disagreement is one of these, and provokes each one directly.
+  disagreement is one of these, and provokes each one directly. A
+  string's character set is no gap: the schema carries it as one anchored
+  class with every character a class treats specially escaped.
 
 ## Packs
 
@@ -69,11 +71,20 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   loads before it), `capabilities`, and one namespaced block
   `"game": {"<namespace>": {...}}` decoded into the game's `GameExt`.
   Unknown fields are refused anywhere, with a closest-match hint. A legacy
-  `pack.json` is named as such, never guessed at.
+  `pack.json` is named as such, never guessed at. A manifest serializes
+  back to `mod.json` (empty optional members left out), and
+  `manifest_schema` generates its JSON Schema from the grammars the
+  decoder uses, with the game's block from `GameExt::schema`.
 - **Sources.** `PackSource` (directory, memory, or a game's container via
   `ContainerFormat`) is the only file access. Symlinks are refused; hidden
   entries are skipped. Discovery reports every `mods/` entry as a pack, an
-  invalid candidate, or an ignored entry with its reason.
+  invalid candidate, or an ignored entry with its reason. `discover`
+  scans several places in one pass (`ScanPath`: folders like `mods/`, and
+  single packs a game keeps elsewhere): a pack reached from two places is
+  one candidate, and a place that cannot be read is an invalid row, never
+  an error that hides the rest. A saved entry is an id, never a path, so
+  moving a pack between places keeps its entry; the places are the game's
+  to keep (the native test consumer keeps them in its settings block).
 - **Content spec.** Each document is placed in one file, a merged
   directory (one table split across files; the same key in two files, of
   the base or of one pack's patch, is an error, so no pack moves a row to
@@ -121,6 +132,33 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   recomposes one document transactionally after a file changes, and picks
   up a patch file that appeared after mount: a pending lazy document's new
   patch is shape- and conflict-checked and listed, without composing it.
+- **What a spec states beyond types.** A string may name its character
+  set (`Charset`): the decoder refuses another character at its token
+  (`OutsideCharset`). A table may bound its rows (`min_rows`, `max_rows`,
+  equal for an exact count): every composed table, nested ones in each
+  row included, is counted when its document composes, at `load` for
+  eager documents and at `doc`, `check` and reload for the rest. A count
+  belongs to the composed table, not to one file, so schemas leave it
+  out. A byte budget (`Budget`) sums strings across its parts: each part
+  names a table and a path of fields from a row, walking through nested
+  tables, lists and sets, and adds a per-string overhead. Its tables are
+  named, and named tables live in eager documents (`LazyNamedTable`), so
+  every budget is checked once every eager document composed.
+- **A game's own rules.** `LoadOptions::rules` holds the checks a spec
+  cannot state (`Rule`). A rule reads one composed document (`RuleCx`),
+  with the eager documents to check it against, and returns findings at
+  paths inside it. Rules run on the eager documents once all of them
+  composed, and on every other document each time it composes after
+  that: at `load`, `doc`, `check` and reload, which also runs them again
+  on composed documents when an eager document changes.
+- **Blame.** Every finding after composition (a dangling reference, a
+  budget, a row count, a rule) is blamed on the pack whose write last
+  decided anything at, above or below its path (first, for a dangling
+  reference, the pack that deleted its target; for a budget, the largest
+  string a pack wrote) and located where that pack's patch spells the
+  path, else in another patch or the root's files. A finding about a row
+  whose one field a pack wrote is that pack's, at the row in its patch.
+  With provenance off nothing is blamed and the location is still found.
 - **References.** A `Ty::Ref` names a table (its key grammar must match)
   or, in a content spec, a family placed with `each_file`: the key is then
   one string, the member's file stem (`maps/<key>.json`). A family member
@@ -186,9 +224,14 @@ entries keep their slots and their rules are ignored.
   restores it), and a pack requiring it is missing it as `invalid`. A
   broken copy of a valid pack does not shadow it. Saves follow what loads
   ([`save_plan`](#packs)), so a broken total conversion's saves are never
-  opened under the base. Strategy B (minimal displacement) is exact up to 16
-packs and heuristic above; strategy A (lexicographic Kahn) is the
-comparison baseline. The matrix below is rendered from
+  opened under the base.
+- **A missing root is one error.** A default root that is not among the
+  roots is `UnknownRoot` alone; `NoRoot` means none was named and no
+  total conversion is enabled.
+
+Strategy B (minimal displacement) is exact up to 16 packs and heuristic
+above; strategy A (lexicographic Kahn) is the comparison baseline. The
+matrix below is rendered from
 `crates/kit-pack/tests/matrix/mod.rs` and checked by
 `tests/resolver_matrix.rs`; regenerate it with
 `cargo run -p kit-pack --example resolver_matrix`.
@@ -239,6 +282,15 @@ comparison baseline. The matrix below is rendered from
   game's history one typed step at a time; a gap or a mismatched step does
   not compile. Lenient decoding is allowed only for legacy writers that
   were lenient, and the dropped keys are reported.
+- **Migrations keep what they cannot resolve.** The native test
+  consumer's v1 migration keeps a listed name that no discovered pack
+  has: an id stays the root override or an enabled entry, for the
+  resolver to report (`UnknownRoot`, a stale entry) or to match once the
+  pack is back, and a path becomes an extra place to scan. Only a blank
+  name, a repeat or a discovered root out of place is refused.
+- **Schema.** `settings_schema` generates the file's JSON Schema: the
+  shared mod list from the kit, the game block from
+  `GameSettings::schema`.
 - **Fail closed.** `load` never writes. The decision table (missing,
   damaged, legacy, current, newer-readable, newer-unreadable, unreadable)
   is documented on `kit_settings::load`. Damaged files are moved aside
@@ -266,14 +318,21 @@ comparison baseline. The matrix below is rendered from
   too, by replaying only the writes composition certainly makes into a
   branch of the ledger (`kit_pack::footprint`): values are recorded by
   their writable part, and a delete counts only where earlier layers decide
-  the key exists. The check is sound but not complete: whatever it refuses,
-  composition would refuse too (a property test holds it to that), and the
-  rest is left to composition. Shorthand writes depend on the base, so they
+  the key exists. The same rule refuses, before any base is read, adding a
+  record an earlier pack added and nothing removed since (`AddExisting`).
+  The check is sound but not complete: whatever it refuses, composition
+  would refuse too (a property test holds it to that), and the rest is
+  left to composition. Shorthand writes depend on the base, so they
   are left out at mount and caught when the document composes.
 - Allocation is measured with a counting allocator from a dependency
   (`allocation-counter`), because the workspace forbids `unsafe`.
 - Unknown members, unknown directives and errors inside `$add` rows are
-  located at the member itself.
+  located at the member itself, and a `$delete` key at its element.
+- **Error enums grow.** `PatchErrorKind`, `Violation`, `ConflictKind` and
+  `ComposeError` are `#[non_exhaustive]`. Each has one variant list, which
+  compiles inside the crate (so a new variant must join it) and is, from
+  outside, a `compile_fail` doctest: a match without a wildcard arm does
+  not compile.
 - **Decoding and serde shapes.** `kit_diag::decode` is strict and
   `decode_lenient` reports what it skips, wherever serde hands a value to
   the decoder: structs, externally tagged enums (struct variants
