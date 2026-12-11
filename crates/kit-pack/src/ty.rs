@@ -440,6 +440,11 @@ pub enum SpecProblem {
     UnwritableInOptional,
     /// A declared default that does not decode as its field's type.
     BadDefault,
+    /// A string character set that holds no character (a pattern of an
+    /// empty class is not portable across regex engines).
+    EmptyCharset,
+    /// A table whose fewest rows exceed its most.
+    BadRowCount,
 }
 
 mod validate;
@@ -457,6 +462,12 @@ impl Charset {
     #[must_use]
     pub fn ranges(ranges: impl IntoIterator<Item = std::ops::RangeInclusive<char>>) -> Self {
         Self(Vec::new()).with_ranges(ranges)
+    }
+
+    /// Every character of the inclusive `range`.
+    #[must_use]
+    pub fn range(range: std::ops::RangeInclusive<char>) -> Self {
+        Self::ranges(std::iter::once(range))
     }
 
     /// Every character of `chars`.

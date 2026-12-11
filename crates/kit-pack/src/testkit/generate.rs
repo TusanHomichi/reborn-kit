@@ -7,7 +7,7 @@
 use crate::key::{Atom, AtomTy, Key, KeyTy};
 use crate::node::{Node, Table};
 use crate::num::{FloatPolicy, FloatWidth, canon_float, float_value};
-use crate::ty::{Rows, StructTy, TableSpec, Ty};
+use crate::ty::{Charset, Rows, StructTy, TableSpec, Ty};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -91,10 +91,22 @@ impl Gen<'_> {
         canon_float(raw.clamp(min, max), width)
     }
 
-    fn string(&mut self, max_chars: u32) -> String {
+    /// A short string of `charset`'s characters (else of [`CHARS`]).
+    fn string(&mut self, max_chars: u32, charset: Option<&Charset>) -> String {
         let len = self.rng.below(u64::from(max_chars.min(6)) + 1);
         (0..len)
-            .map(|_| CHARS[self.rng.index(CHARS.len())])
+            .map(|_| match charset.map(Charset::as_ranges) {
+                Some(ranges) if !ranges.is_empty() => {
+                    let (lo, hi) = ranges[self.rng.index(ranges.len())];
+                    let span = u64::from(u32::from(hi) - u32::from(lo)) + 1;
+                    // The surrogate gap inside a range has no characters.
+                    u32::try_from(self.rng.below(span))
+                        .ok()
+                        .and_then(|off| char::from_u32(u32::from(lo) + off))
+                        .unwrap_or(lo)
+                }
+                _ => CHARS[self.rng.index(CHARS.len())],
+            })
             .collect()
     }
 
@@ -137,7 +149,9 @@ impl Gen<'_> {
             Ty::Bool => Node::Prim(Value::Bool(self.rng.chance(50))),
             Ty::Int { min, max } => Node::Prim(Value::from(self.int(*min, *max))),
             Ty::Float { min, max } => Node::Prim(float_value(self.float(*min, *max))),
-            Ty::Str { max_chars, .. } => Node::Prim(Value::String(self.string(*max_chars))),
+            Ty::Str { max_chars, charset } => {
+                Node::Prim(Value::String(self.string(*max_chars, charset.as_ref())))
+            }
             Ty::Enum(vs) => Node::Prim(Value::String(vs[self.rng.index(vs.len())].clone())),
             Ty::Ladder(steps) => Node::Prim(Value::from(steps[self.rng.index(steps.len())])),
             Ty::Ref { key, .. } => Node::Prim(self.key(key).to_json()),
@@ -205,7 +219,7 @@ impl Gen<'_> {
     fn any(&mut self, depth: u32) -> Value {
         match self.rng.below(if depth == 0 { 3 } else { 5 }) {
             0 => Value::from(self.int(-3, 99)),
-            1 => Value::String(self.string(4)),
+            1 => Value::String(self.string(4, None)),
             2 => Value::Bool(self.rng.chance(50)),
             3 => Value::Array(
                 (0..self.rng.below(3))
@@ -215,7 +229,7 @@ impl Gen<'_> {
             _ => {
                 let mut m = Map::new();
                 for _ in 0..self.rng.below(3) {
-                    let k = self.string(3).replace('$', "_");
+                    let k = self.string(3, None).replace('$', "_");
                     m.insert(k, self.any(depth - 1));
                 }
                 Value::Object(m)

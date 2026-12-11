@@ -116,6 +116,8 @@ pub enum PatchErrorKind {
     UnknownEnum,
     /// A string longer than its declared character limit.
     TooLong,
+    /// A string holding this character, which its declared set lacks.
+    OutsideCharset(char),
     /// A list longer than its declared limit.
     TooManyItems,
     /// A field the type does not declare.

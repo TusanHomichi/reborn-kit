@@ -12,7 +12,9 @@ use crate::manifest::{
     GameExt, ID_MAX_LEN, ID_PUNCTUATION, PackKind, SUPPORTED_SCHEMA_VERSIONS, WINDOWS_RESERVED,
 };
 use crate::num::FloatPolicy;
-use crate::ty::{DocSpec, Encoding, FieldDef, Layout, Rows, StructTy, TableSpec, Ty, UnionTy};
+use crate::ty::{
+    Charset, DocSpec, Encoding, FieldDef, Layout, Rows, StructTy, TableSpec, Ty, UnionTy,
+};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -55,7 +57,13 @@ impl S<'_> {
             Ty::Bool => json!({"type": "boolean"}),
             Ty::Int { min, max } => json!({"type": "integer", "minimum": min, "maximum": max}),
             Ty::Float { min, max } => json!({"type": "number", "minimum": min, "maximum": max}),
-            Ty::Str { max_chars, .. } => json!({"type": "string", "maxLength": max_chars}),
+            Ty::Str { max_chars, charset } => {
+                let mut s = json!({"type": "string", "maxLength": max_chars});
+                if let Some(c) = charset {
+                    s["pattern"] = Value::String(charset_pattern(c));
+                }
+                s
+            }
             Ty::Enum(vs) => json!({ "enum": vs }),
             Ty::Ladder(steps) => json!({ "enum": steps }),
             Ty::Ref { key, .. } => key.value_schema(),
@@ -407,4 +415,27 @@ pub fn manifest_schema<Ext: GameExt>() -> Value {
     );
     schema["$schema"] = json!(DRAFT_2020_12);
     schema
+}
+
+/// The anchored pattern accepting exactly the strings of `charset`'s
+/// characters: one class of its ranges, every character a class treats
+/// specially escaped, so ECMA-262 and other engines read it alike.
+#[must_use]
+pub fn charset_pattern(charset: &Charset) -> String {
+    fn put(out: &mut String, c: char) {
+        if matches!(c, '\\' | ']' | '[' | '^' | '-') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    let mut out = String::from("^[");
+    for &(lo, hi) in charset.as_ranges() {
+        put(&mut out, lo);
+        if hi != lo {
+            out.push('-');
+            put(&mut out, hi);
+        }
+    }
+    out.push_str("]*$");
+    out
 }

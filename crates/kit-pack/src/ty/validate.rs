@@ -27,6 +27,9 @@ impl V<'_> {
 
     fn check(&mut self, ty: &Ty) -> Result<(), SpecError> {
         match ty {
+            Ty::Str {
+                charset: Some(c), ..
+            } if c.is_empty() => Err(self.fail(SpecProblem::EmptyCharset)),
             Ty::Bool | Ty::Str { .. } | Ty::Any => Ok(()),
             Ty::Int { min, max } => {
                 if *min < -SAFE_INT || *max > SAFE_INT || min > max {
