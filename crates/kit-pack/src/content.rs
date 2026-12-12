@@ -420,8 +420,10 @@ impl ContentSpec {
     /// Read-only and capability-gated fields matching their declared defaults
     /// are dropped cleanly; non-default unwritable fields and undeclared
     /// root extras are refused with
-    /// [`PatchErrorKind::UnwritableChanged`]. The error points into the
-    /// input document, with a synthetic location since no file was read.
+    /// [`PatchErrorKind::UnwritableChanged`]. If the only difference is
+    /// a default omitted from the input, [`PatchErrorKind::MissingField`]
+    /// points to where it belongs. Locations are synthetic since no file
+    /// was read.
     ///
     /// This validates single-document wire decoding and declared defaults
     /// (`decode_added`) without shorthands; post-merge constraints
@@ -474,47 +476,47 @@ impl ContentSpec {
             located(e.kind, pointer)
         })?;
         if round_tripped != *added {
-            let pointer = first_difference(
-                &crate::wire::encode(ty, added),
-                &crate::wire::encode(ty, &round_tripped),
-            );
-            let field = pointer
-                .tokens()
-                .last()
-                .cloned()
-                .unwrap_or_else(|| doc.to_owned());
-            return Err(located(PatchErrorKind::UnwritableChanged(field), pointer));
+            let input = crate::wire::encode(ty, added);
+            let restored = crate::wire::encode(ty, &round_tripped);
+            let field =
+                |p: &JsonPointer| p.tokens().last().cloned().unwrap_or_else(|| doc.to_owned());
+            // Report values the author supplied before defaults introduced
+            // by decoding, even when both occur in the same keyed array.
+            if let Some(p) = changed_value(&input, &restored, JsonPointer::root()) {
+                return Err(located(PatchErrorKind::UnwritableChanged(field(&p)), p));
+            }
+            if let Some(p) = changed_value(&restored, &input, JsonPointer::root()) {
+                return Err(located(PatchErrorKind::MissingField(field(&p)), p));
+            }
+            // Internal table metadata can differ without a wire difference.
+            return Err(located(
+                PatchErrorKind::UnwritableChanged(doc.to_owned()),
+                JsonPointer::root(),
+            ));
         }
         Ok(wire)
     }
 }
 
-// Compare the two wire forms only on failure. In particular a keyed array
-// is addressed by the author's row index, which can differ from its key.
-fn first_difference(mut input: &Value, mut restored: &Value) -> JsonPointer {
-    let mut pointer = JsonPointer::root();
-    loop {
-        let (token, left, right) = match (input, restored) {
-            (Value::Object(a), Value::Object(b)) => {
-                let Some(key) = a.keys().chain(b.keys()).find(|k| a.get(*k) != b.get(*k)) else {
-                    return pointer;
-                };
-                (key.clone(), a.get(key), b.get(key))
-            }
-            (Value::Array(a), Value::Array(b)) => {
-                let Some(i) = (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i)) else {
-                    return pointer;
-                };
-                (i.to_string(), a.get(i), b.get(i))
-            }
-            _ => return pointer,
-        };
-        pointer = pointer.child(token);
-        let (Some(a), Some(b)) = (left, right) else {
-            return pointer;
-        };
-        input = a;
-        restored = b;
+// Find the first value in `from` that changed or disappeared in `to`.
+// Walking the wire arrays preserves row positions even when keys are sparse.
+fn changed_value(from: &Value, to: &Value, path: JsonPointer) -> Option<JsonPointer> {
+    match (from, to) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.iter().find_map(|(key, value)| match b.get(key) {
+                Some(other) if value == other => None,
+                Some(other) => changed_value(value, other, path.child(key)),
+                None => Some(path.child(key)),
+            })
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.iter().enumerate().find_map(|(i, value)| match b.get(i) {
+                Some(other) if value == other => None,
+                Some(other) => changed_value(value, other, path.child(i.to_string())),
+                None => Some(path.child(i.to_string())),
+            })
+        }
+        _ => (from != to).then_some(path),
     }
 }
 

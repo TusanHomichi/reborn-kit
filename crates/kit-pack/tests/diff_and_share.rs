@@ -879,30 +879,94 @@ fn diff_doc_handles_multi_codec_overlap_and_buggy_codec_fallback() {
     }
 }
 
+fn keyed_rows(row: StructTy) -> FieldDef {
+    FieldDef::opt(Ty::Table(Box::new(TableSpec {
+        name: None,
+        key: KeyTy::int(2),
+        encoding: Encoding::KeyedArray {
+            key_fields: vec!["id".into()],
+            order: Order::Stable,
+        },
+        rows: Rows::Uniform(Ty::Struct(row)),
+        add: true,
+        delete: true,
+        min_rows: 0,
+        max_rows: None,
+    })))
+}
+
+fn defaulted_family() -> ContentSpec {
+    let rows = keyed_rows(StructTy::of(vec![(
+        "origin",
+        FieldDef::opt(Ty::Int { min: 0, max: 9 })
+            .read_only()
+            .with_default(json!(0)),
+    )]));
+    let doc = DocSpec {
+        root: Ty::Struct(StructTy::of(vec![
+            ("tag", FieldDef::opt(str_ty(8)).with_default(json!("t"))),
+            ("rows", rows),
+        ])),
+        floats: FloatPolicy::Disallow,
+        layout: Layout::File,
+        extras: Extras::Refuse,
+    };
+    ContentSpec::builder(PackSpec {
+        docs: BTreeMap::from([("maps".into(), doc)]),
+        budgets: Vec::new(),
+    })
+    .each_file("maps", "maps", "json")
+    .open_family("maps")
+    .build()
+    .unwrap()
+}
+
+#[test]
+fn added_doc_reports_an_omitted_default_as_missing() {
+    let spec = defaulted_family();
+    for (input, field, pointer) in [
+        (json!({}), "tag", "/tag"),
+        (
+            json!({"tag":"t","rows":[{"id":80}]}),
+            "origin",
+            "/rows/0/origin",
+        ),
+    ] {
+        let added = decode_doc(&spec.pack().docs["maps"], &DocWire::File(input)).unwrap();
+        let err = spec
+            .added_doc("maps/new.json", &added, &BTreeSet::new())
+            .unwrap_err();
+        assert_eq!(err.pointer(), pointer);
+        assert!(
+            matches!(&*err.kind, KitPackErrorKind::Patch(PatchErrorKind::MissingField(name)) if name == field),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn added_doc_prefers_a_supplied_bad_value_to_an_earlier_omitted_default() {
+    let spec = defaulted_family();
+    let input = json!({"tag":"t", "rows":[{"id":80}, {"id":37, "origin":1}]});
+    let added = decode_doc(&spec.pack().docs["maps"], &DocWire::File(input)).unwrap();
+    let err = spec
+        .added_doc("maps/new.json", &added, &BTreeSet::new())
+        .unwrap_err();
+    assert_eq!(err.pointer(), "/rows/1/origin");
+    assert!(
+        matches!(&*err.kind, KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(name)) if name == "origin")
+    );
+}
+
 #[test]
 fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable() {
     let item_struct = StructTy::of(vec![("name", FieldDef::req(str_ty(16)))]);
-    let rows = |row| {
-        FieldDef::opt(Ty::Table(Box::new(TableSpec {
-            name: None,
-            key: KeyTy::int(2),
-            encoding: Encoding::KeyedArray {
-                key_fields: vec!["id".into()],
-                order: Order::Stable,
-            },
-            rows: Rows::Uniform(Ty::Struct(row)),
-            add: true,
-            delete: true,
-            min_rows: 0,
-            max_rows: None,
-        })))
-    };
     let map_root = StructTy::of(vec![
         ("name", FieldDef::req(str_ty(16))),
-        ("rows", rows(item_struct.clone())),
+        ("rows", keyed_rows(item_struct.clone())),
         (
             "stamped",
-            rows(StructTy::of(vec![(
+            keyed_rows(StructTy::of(vec![(
                 "stamp",
                 FieldDef::req(str_ty(16)).read_only(),
             )])),
