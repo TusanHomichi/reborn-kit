@@ -8,7 +8,7 @@
 
 use crate::codec::ShorthandCodec;
 use crate::compose::DocWire;
-use crate::error::{PatchErrorKind, Seg};
+use crate::error::PatchErrorKind;
 use crate::node::Node;
 use crate::report::{KitPackError, KitPackErrorKind};
 use crate::source::RelPath;
@@ -459,22 +459,20 @@ impl ContentSpec {
                 Some(Location::synthetic(pointer)),
             )
         };
-        let round_tripped =
-            crate::compose::decode_added(doc_spec, &wire, caps).map_err(|mut e| {
-                let original = crate::wire::encode(ty, added);
-                if let PatchErrorKind::MissingField(name) = &e.kind {
-                    e.path.push(Seg::Field(name.clone()));
-                    // A required field supplied by the author but removed
-                    // by writable_part cannot be authored in this overlay.
-                    if let Some(pointer) = crate::loader::locate::spell(ty, &e.path, &original) {
-                        return located(PatchErrorKind::UnwritableChanged(name.clone()), pointer);
-                    }
+        let round_tripped = crate::compose::decode_added(doc_spec, &wire, caps).map_err(|e| {
+            let original = crate::wire::encode(ty, added);
+            // Locate the parent first. A missing field has no token of
+            // its own, but a keyed row still has a wire array position.
+            let mut pointer = crate::loader::locate::pointer_in(ty, &e.path, &original);
+            if let PatchErrorKind::MissingField(name) = &e.kind {
+                pointer = pointer.child(name.clone());
+                // A supplied field stripped by writable_part is unwritable.
+                if original.pointer(&pointer.to_string()).is_some() {
+                    return located(PatchErrorKind::UnwritableChanged(name.clone()), pointer);
                 }
-                located(
-                    e.kind,
-                    crate::loader::locate::pointer_in(ty, &e.path, &original),
-                )
-            })?;
+            }
+            located(e.kind, pointer)
+        })?;
         if round_tripped != *added {
             let pointer = first_difference(
                 &crate::wire::encode(ty, added),

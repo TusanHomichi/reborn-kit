@@ -882,23 +882,30 @@ fn diff_doc_handles_multi_codec_overlap_and_buggy_codec_fallback() {
 #[test]
 fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable() {
     let item_struct = StructTy::of(vec![("name", FieldDef::req(str_ty(16)))]);
+    let rows = |row| {
+        FieldDef::opt(Ty::Table(Box::new(TableSpec {
+            name: None,
+            key: KeyTy::int(2),
+            encoding: Encoding::KeyedArray {
+                key_fields: vec!["id".into()],
+                order: Order::Stable,
+            },
+            rows: Rows::Uniform(Ty::Struct(row)),
+            add: true,
+            delete: true,
+            min_rows: 0,
+            max_rows: None,
+        })))
+    };
     let map_root = StructTy::of(vec![
         ("name", FieldDef::req(str_ty(16))),
+        ("rows", rows(item_struct.clone())),
         (
-            "rows",
-            FieldDef::opt(Ty::Table(Box::new(TableSpec {
-                name: None,
-                key: KeyTy::int(2),
-                encoding: Encoding::KeyedArray {
-                    key_fields: vec!["id".into()],
-                    order: Order::Stable,
-                },
-                rows: Rows::Uniform(Ty::Struct(item_struct.clone())),
-                add: true,
-                delete: true,
-                min_rows: 0,
-                max_rows: None,
-            }))),
+            "stamped",
+            rows(StructTy::of(vec![(
+                "stamp",
+                FieldDef::req(str_ty(16)).read_only(),
+            )])),
         ),
         (
             "format_version",
@@ -1124,6 +1131,38 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
         matches!(&*err.kind, KitPackErrorKind::Patch(PatchErrorKind::MissingField(name)) if name == "items")
     );
     assert_eq!(err.pointer(), "/items");
+
+    // A genuinely absent field also uses the row position, even when
+    // validation reports the logical table key after decoding.
+    let mut stamped = decode_doc(
+        maps_spec,
+        &DocWire::File(json!({
+            "name": "Stamped", "format_version": 5, "secret_flag": false, "items": [],
+            "stamped": [{"id": 37, "stamp": "original"}]
+        })),
+    )
+    .unwrap();
+    let err = spec
+        .added_doc("maps/stamped.json", &stamped, &BTreeSet::new())
+        .unwrap_err();
+    assert_eq!(err.pointer(), "/stamped/0/stamp");
+    assert!(
+        matches!(&*err.kind, KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(name)) if name == "stamp")
+    );
+    let Node::Struct(fields) = &mut stamped else {
+        unreachable!()
+    };
+    let Some(Node::Table(rows)) = fields.get_mut("stamped") else {
+        unreachable!()
+    };
+    *rows.rows.values_mut().next().unwrap() = Node::Struct(BTreeMap::new());
+    let err = spec
+        .added_doc("maps/stamped.json", &stamped, &BTreeSet::new())
+        .unwrap_err();
+    assert_eq!(err.pointer(), "/stamped/0/stamp");
+    assert!(
+        matches!(&*err.kind, KitPackErrorKind::Patch(PatchErrorKind::MissingField(name)) if name == "stamp")
+    );
 
     // Required read-only field with no default refused.
     let req_node = decode_doc(
