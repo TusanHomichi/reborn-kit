@@ -879,11 +879,98 @@ fn diff_doc_handles_multi_codec_overlap_and_buggy_codec_fallback() {
     }
 }
 
+fn keyed_rows(row: StructTy) -> FieldDef {
+    FieldDef::opt(Ty::Table(Box::new(TableSpec {
+        name: None,
+        key: KeyTy::int(2),
+        encoding: Encoding::KeyedArray {
+            key_fields: vec!["id".into()],
+            order: Order::Stable,
+        },
+        rows: Rows::Uniform(Ty::Struct(row)),
+        add: true,
+        delete: true,
+        min_rows: 0,
+        max_rows: None,
+    })))
+}
+
+fn defaulted_family() -> ContentSpec {
+    let rows = keyed_rows(StructTy::of(vec![(
+        "origin",
+        FieldDef::opt(Ty::Int { min: 0, max: 9 })
+            .read_only()
+            .with_default(json!(0)),
+    )]));
+    let doc = DocSpec {
+        root: Ty::Struct(StructTy::of(vec![
+            ("tag", FieldDef::opt(str_ty(8)).with_default(json!("t"))),
+            ("rows", rows),
+        ])),
+        floats: FloatPolicy::Disallow,
+        layout: Layout::File,
+        extras: Extras::Refuse,
+    };
+    ContentSpec::builder(PackSpec {
+        docs: BTreeMap::from([("maps".into(), doc)]),
+        budgets: Vec::new(),
+    })
+    .each_file("maps", "maps", "json")
+    .open_family("maps")
+    .build()
+    .unwrap()
+}
+
+#[test]
+fn added_doc_reports_an_omitted_default_as_missing() {
+    let spec = defaulted_family();
+    for (input, field, pointer) in [
+        (json!({}), "tag", "/tag"),
+        (
+            json!({"tag":"t","rows":[{"id":80}]}),
+            "origin",
+            "/rows/0/origin",
+        ),
+    ] {
+        let added = decode_doc(&spec.pack().docs["maps"], &DocWire::File(input)).unwrap();
+        let err = spec
+            .added_doc("maps/new.json", &added, &BTreeSet::new())
+            .unwrap_err();
+        assert_eq!(err.pointer(), pointer);
+        assert!(
+            matches!(&*err.kind, KitPackErrorKind::Patch(PatchErrorKind::MissingField(name)) if name == field),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn added_doc_prefers_a_supplied_bad_value_to_an_earlier_omitted_default() {
+    let spec = defaulted_family();
+    let input = json!({"tag":"t", "rows":[{"id":80}, {"id":37, "origin":1}]});
+    let added = decode_doc(&spec.pack().docs["maps"], &DocWire::File(input)).unwrap();
+    let err = spec
+        .added_doc("maps/new.json", &added, &BTreeSet::new())
+        .unwrap_err();
+    assert_eq!(err.pointer(), "/rows/1/origin");
+    assert!(
+        matches!(&*err.kind, KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(name)) if name == "origin")
+    );
+}
+
 #[test]
 fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable() {
     let item_struct = StructTy::of(vec![("name", FieldDef::req(str_ty(16)))]);
     let map_root = StructTy::of(vec![
         ("name", FieldDef::req(str_ty(16))),
+        ("rows", keyed_rows(item_struct.clone())),
+        (
+            "stamped",
+            keyed_rows(StructTy::of(vec![(
+                "stamp",
+                FieldDef::req(str_ty(16)).read_only(),
+            )])),
+        ),
         (
             "format_version",
             FieldDef::req(Ty::Int { min: 1, max: 10 })
@@ -1017,6 +1104,7 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
     let err = spec
         .added_doc("maps/secret.json", &cap_new, &BTreeSet::new())
         .unwrap_err();
+    assert_eq!(err.pointer(), "/secret_flag");
     assert!(matches!(
         &*err.kind,
         KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(_))
@@ -1030,11 +1118,34 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
         .expect("cap granted");
     assert_eq!(cap_wired["secret_flag"], json!(true));
 
-    // Refuses: non-default read-only, KeepFromRoot extras at root and inside Ty::List<Struct>, out-of-range writable value.
-    for bad_json in [
-        json!({"name": "BadVer", "format_version": 4, "secret_flag": false, "items": []}),
-        json!({"name": "Extra", "format_version": 5, "secret_flag": false, "_crc": "abcd", "items": []}),
-        json!({"name": "ListUndec", "format_version": 5, "secret_flag": false, "items": [{"name": "X", "_entry_crc": 12}]}),
+    // Locate both unwritable values and root-only extras in the author's input.
+    for (field, pointer, bad_json) in [
+        (
+            "format_version",
+            "/format_version",
+            json!({"name": "BadVer", "format_version": 4, "secret_flag": false, "items": []}),
+        ),
+        (
+            "_crc",
+            "/_crc",
+            json!({"name": "Extra", "format_version": 5, "secret_flag": false, "_crc": "abcd", "items": []}),
+        ),
+        (
+            "_entry_crc",
+            "/items/0/_entry_crc",
+            json!({"name": "ListUndec", "format_version": 5, "secret_flag": false, "items": [{"name": "X", "_entry_crc": 12}]}),
+        ),
+        (
+            "a/b~c",
+            "/items/1/a~1b~0c",
+            json!({"name": "Escaped", "format_version": 5, "secret_flag": false, "items": [{"name": "X"}, {"name": "Y", "a/b~c": null}]}),
+        ),
+        (
+            "origin",
+            "/rows/1/origin",
+            json!({"name": "Sparse", "format_version": 5, "secret_flag": false, "items": [],
+                "rows": [{"id": 80, "name": "X"}, {"id": 37, "name": "Y", "origin": 1}]}),
+        ),
     ] {
         let bad_node = decode_doc(maps_spec, &DocWire::File(bad_json.clone())).unwrap();
         let err = spec
@@ -1043,10 +1154,11 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
         assert!(
             matches!(
                 &*err.kind,
-                KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(_))
+                KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(name)) if name == field
             ),
             "expected UnwritableChanged for {bad_json}: {err:?}"
         );
+        assert_eq!(err.pointer(), pointer);
     }
 
     // Manually constructed node with out-of-range writable field is refused by decode_added.
@@ -1069,6 +1181,52 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
         &*err.kind,
         KitPackErrorKind::Patch(PatchErrorKind::TooLong)
     ));
+    assert_eq!(err.pointer(), "/items/0/name");
+
+    // A missing writable field is still a shape error.
+    let err = spec
+        .added_doc(
+            "maps/empty.json",
+            &Node::Struct(BTreeMap::new()),
+            &BTreeSet::new(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&*err.kind, KitPackErrorKind::Patch(PatchErrorKind::MissingField(name)) if name == "items")
+    );
+    assert_eq!(err.pointer(), "/items");
+
+    // A genuinely absent field also uses the row position, even when
+    // validation reports the logical table key after decoding.
+    let mut stamped = decode_doc(
+        maps_spec,
+        &DocWire::File(json!({
+            "name": "Stamped", "format_version": 5, "secret_flag": false, "items": [],
+            "stamped": [{"id": 37, "stamp": "original"}]
+        })),
+    )
+    .unwrap();
+    let err = spec
+        .added_doc("maps/stamped.json", &stamped, &BTreeSet::new())
+        .unwrap_err();
+    assert_eq!(err.pointer(), "/stamped/0/stamp");
+    assert!(
+        matches!(&*err.kind, KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(name)) if name == "stamp")
+    );
+    let Node::Struct(fields) = &mut stamped else {
+        unreachable!()
+    };
+    let Some(Node::Table(rows)) = fields.get_mut("stamped") else {
+        unreachable!()
+    };
+    *rows.rows.values_mut().next().unwrap() = Node::Struct(BTreeMap::new());
+    let err = spec
+        .added_doc("maps/stamped.json", &stamped, &BTreeSet::new())
+        .unwrap_err();
+    assert_eq!(err.pointer(), "/stamped/0/stamp");
+    assert!(
+        matches!(&*err.kind, KitPackErrorKind::Patch(PatchErrorKind::MissingField(name)) if name == "stamp")
+    );
 
     // Required read-only field with no default refused.
     let req_node = decode_doc(
@@ -1079,9 +1237,10 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
     let err = spec
         .added_doc("req/new.json", &req_node, &BTreeSet::new())
         .unwrap_err();
+    assert_eq!(err.pointer(), "/stamp");
     assert!(matches!(
         &*err.kind,
-        KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(_))
+        KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(name)) if name == "stamp"
     ));
 
     // Closed family and non-family single doc refused with AddNotAllowed; unknown doc refused with UnknownDoc.

@@ -15,6 +15,7 @@ use crate::source::RelPath;
 use crate::ty::{
     DocSpec, Layout, PackSpec, Rows, SpecError, StructTy, Ty, named_tables, validate_spec_with,
 };
+use kit_diag::{JsonPointer, Location};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -419,7 +420,10 @@ impl ContentSpec {
     /// Read-only and capability-gated fields matching their declared defaults
     /// are dropped cleanly; non-default unwritable fields and undeclared
     /// root extras are refused with
-    /// [`PatchErrorKind::UnwritableChanged`].
+    /// [`PatchErrorKind::UnwritableChanged`]. If the only difference is
+    /// a default omitted from the input, [`PatchErrorKind::MissingField`]
+    /// points to where it belongs. Locations are synthetic since no file
+    /// was read.
     ///
     /// This validates single-document wire decoding and declared defaults
     /// (`decode_added`) without shorthands; post-merge constraints
@@ -446,17 +450,73 @@ impl ContentSpec {
                 PatchErrorKind::AddNotAllowed,
             )));
         }
-        let part = crate::diff::payload(&doc_spec.root, None, added, caps)
-            .map_err(|e| KitPackError::from(KitPackErrorKind::Patch(e.kind)))?;
-        let wire = crate::wire::encode(&doc_spec.root, &part);
-        let round_tripped = crate::compose::decode_added(doc_spec, &wire, caps)
-            .map_err(|e| KitPackError::from(KitPackErrorKind::Patch(e.kind)))?;
+        // decode_added restores defaults and checks required fields. Doing
+        // that first in diff::payload would discard the failed field's path.
+        let ty = &doc_spec.root;
+        let part = crate::apply::writable_part(ty, added, caps);
+        let wire = crate::wire::encode(ty, &part);
+        let located = |kind, pointer| {
+            KitPackError::new(
+                KitPackErrorKind::Patch(kind),
+                Some(Location::synthetic(pointer)),
+            )
+        };
+        let round_tripped = crate::compose::decode_added(doc_spec, &wire, caps).map_err(|e| {
+            let original = crate::wire::encode(ty, added);
+            // Locate the parent first. A missing field has no token of
+            // its own, but a keyed row still has a wire array position.
+            let mut pointer = crate::loader::locate::pointer_in(ty, &e.path, &original);
+            if let PatchErrorKind::MissingField(name) = &e.kind {
+                pointer = pointer.child(name.clone());
+                // A supplied field stripped by writable_part is unwritable.
+                if original.pointer(&pointer.to_string()).is_some() {
+                    return located(PatchErrorKind::UnwritableChanged(name.clone()), pointer);
+                }
+            }
+            located(e.kind, pointer)
+        })?;
         if round_tripped != *added {
-            return Err(KitPackError::from(KitPackErrorKind::Patch(
-                PatchErrorKind::UnwritableChanged("$replace".into()),
-            )));
+            let input = crate::wire::encode(ty, added);
+            let restored = crate::wire::encode(ty, &round_tripped);
+            let field =
+                |p: &JsonPointer| p.tokens().last().cloned().unwrap_or_else(|| doc.to_owned());
+            // Report values the author supplied before defaults introduced
+            // by decoding, even when both occur in the same keyed array.
+            if let Some(p) = changed_value(&input, &restored, JsonPointer::root()) {
+                return Err(located(PatchErrorKind::UnwritableChanged(field(&p)), p));
+            }
+            if let Some(p) = changed_value(&restored, &input, JsonPointer::root()) {
+                return Err(located(PatchErrorKind::MissingField(field(&p)), p));
+            }
+            // Internal table metadata can differ without a wire difference.
+            return Err(located(
+                PatchErrorKind::UnwritableChanged(doc.to_owned()),
+                JsonPointer::root(),
+            ));
         }
         Ok(wire)
+    }
+}
+
+// Find the first value in `from` that changed or disappeared in `to`.
+// Walking the wire arrays preserves row positions even when keys are sparse.
+fn changed_value(from: &Value, to: &Value, path: JsonPointer) -> Option<JsonPointer> {
+    match (from, to) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.iter().find_map(|(key, value)| match b.get(key) {
+                Some(other) if value == other => None,
+                Some(other) => changed_value(value, other, path.child(key)),
+                None => Some(path.child(key)),
+            })
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.iter().enumerate().find_map(|(i, value)| match b.get(i) {
+                Some(other) if value == other => None,
+                Some(other) => changed_value(value, other, path.child(i.to_string())),
+                None => Some(path.child(i.to_string())),
+            })
+        }
+        _ => (from != to).then_some(path),
     }
 }
 
