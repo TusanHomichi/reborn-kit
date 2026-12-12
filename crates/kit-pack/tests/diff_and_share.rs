@@ -885,6 +885,22 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
     let map_root = StructTy::of(vec![
         ("name", FieldDef::req(str_ty(16))),
         (
+            "rows",
+            FieldDef::opt(Ty::Table(Box::new(TableSpec {
+                name: None,
+                key: KeyTy::int(2),
+                encoding: Encoding::KeyedArray {
+                    key_fields: vec!["id".into()],
+                    order: Order::Stable,
+                },
+                rows: Rows::Uniform(Ty::Struct(item_struct.clone())),
+                add: true,
+                delete: true,
+                min_rows: 0,
+                max_rows: None,
+            }))),
+        ),
+        (
             "format_version",
             FieldDef::req(Ty::Int { min: 1, max: 10 })
                 .read_only()
@@ -1017,6 +1033,7 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
     let err = spec
         .added_doc("maps/secret.json", &cap_new, &BTreeSet::new())
         .unwrap_err();
+    assert_eq!(err.pointer(), "/secret_flag");
     assert!(matches!(
         &*err.kind,
         KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(_))
@@ -1030,11 +1047,34 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
         .expect("cap granted");
     assert_eq!(cap_wired["secret_flag"], json!(true));
 
-    // Refuses: non-default read-only, KeepFromRoot extras at root and inside Ty::List<Struct>, out-of-range writable value.
-    for bad_json in [
-        json!({"name": "BadVer", "format_version": 4, "secret_flag": false, "items": []}),
-        json!({"name": "Extra", "format_version": 5, "secret_flag": false, "_crc": "abcd", "items": []}),
-        json!({"name": "ListUndec", "format_version": 5, "secret_flag": false, "items": [{"name": "X", "_entry_crc": 12}]}),
+    // Locate both unwritable values and root-only extras in the author's input.
+    for (field, pointer, bad_json) in [
+        (
+            "format_version",
+            "/format_version",
+            json!({"name": "BadVer", "format_version": 4, "secret_flag": false, "items": []}),
+        ),
+        (
+            "_crc",
+            "/_crc",
+            json!({"name": "Extra", "format_version": 5, "secret_flag": false, "_crc": "abcd", "items": []}),
+        ),
+        (
+            "_entry_crc",
+            "/items/0/_entry_crc",
+            json!({"name": "ListUndec", "format_version": 5, "secret_flag": false, "items": [{"name": "X", "_entry_crc": 12}]}),
+        ),
+        (
+            "a/b~c",
+            "/items/1/a~1b~0c",
+            json!({"name": "Escaped", "format_version": 5, "secret_flag": false, "items": [{"name": "X"}, {"name": "Y", "a/b~c": null}]}),
+        ),
+        (
+            "origin",
+            "/rows/1/origin",
+            json!({"name": "Sparse", "format_version": 5, "secret_flag": false, "items": [],
+                "rows": [{"id": 80, "name": "X"}, {"id": 37, "name": "Y", "origin": 1}]}),
+        ),
     ] {
         let bad_node = decode_doc(maps_spec, &DocWire::File(bad_json.clone())).unwrap();
         let err = spec
@@ -1043,10 +1083,11 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
         assert!(
             matches!(
                 &*err.kind,
-                KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(_))
+                KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(name)) if name == field
             ),
             "expected UnwritableChanged for {bad_json}: {err:?}"
         );
+        assert_eq!(err.pointer(), pointer);
     }
 
     // Manually constructed node with out-of-range writable field is refused by decode_added.
@@ -1069,6 +1110,20 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
         &*err.kind,
         KitPackErrorKind::Patch(PatchErrorKind::TooLong)
     ));
+    assert_eq!(err.pointer(), "/items/0/name");
+
+    // A missing writable field is still a shape error.
+    let err = spec
+        .added_doc(
+            "maps/empty.json",
+            &Node::Struct(BTreeMap::new()),
+            &BTreeSet::new(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&*err.kind, KitPackErrorKind::Patch(PatchErrorKind::MissingField(name)) if name == "items")
+    );
+    assert_eq!(err.pointer(), "/items");
 
     // Required read-only field with no default refused.
     let req_node = decode_doc(
@@ -1079,9 +1134,10 @@ fn added_doc_encodes_open_family_drops_defaults_and_refuses_extras_or_unwritable
     let err = spec
         .added_doc("req/new.json", &req_node, &BTreeSet::new())
         .unwrap_err();
+    assert_eq!(err.pointer(), "/stamp");
     assert!(matches!(
         &*err.kind,
-        KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(_))
+        KitPackErrorKind::Patch(PatchErrorKind::UnwritableChanged(name)) if name == "stamp"
     ));
 
     // Closed family and non-family single doc refused with AddNotAllowed; unknown doc refused with UnknownDoc.

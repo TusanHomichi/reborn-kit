@@ -14,7 +14,7 @@
 mod assets;
 mod checks;
 pub(crate) mod doc;
-mod locate;
+pub(crate) mod locate;
 mod mount;
 mod precheck;
 mod reload;

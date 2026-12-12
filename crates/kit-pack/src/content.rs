@@ -8,13 +8,14 @@
 
 use crate::codec::ShorthandCodec;
 use crate::compose::DocWire;
-use crate::error::PatchErrorKind;
+use crate::error::{PatchErrorKind, Seg};
 use crate::node::Node;
 use crate::report::{KitPackError, KitPackErrorKind};
 use crate::source::RelPath;
 use crate::ty::{
     DocSpec, Layout, PackSpec, Rows, SpecError, StructTy, Ty, named_tables, validate_spec_with,
 };
+use kit_diag::{JsonPointer, Location};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -419,7 +420,8 @@ impl ContentSpec {
     /// Read-only and capability-gated fields matching their declared defaults
     /// are dropped cleanly; non-default unwritable fields and undeclared
     /// root extras are refused with
-    /// [`PatchErrorKind::UnwritableChanged`].
+    /// [`PatchErrorKind::UnwritableChanged`]. The error points into the
+    /// input document, with a synthetic location since no file was read.
     ///
     /// This validates single-document wire decoding and declared defaults
     /// (`decode_added`) without shorthands; post-merge constraints
@@ -446,17 +448,75 @@ impl ContentSpec {
                 PatchErrorKind::AddNotAllowed,
             )));
         }
-        let part = crate::diff::payload(&doc_spec.root, None, added, caps)
-            .map_err(|e| KitPackError::from(KitPackErrorKind::Patch(e.kind)))?;
-        let wire = crate::wire::encode(&doc_spec.root, &part);
-        let round_tripped = crate::compose::decode_added(doc_spec, &wire, caps)
-            .map_err(|e| KitPackError::from(KitPackErrorKind::Patch(e.kind)))?;
+        // decode_added restores defaults and checks required fields. Doing
+        // that first in diff::payload would discard the failed field's path.
+        let ty = &doc_spec.root;
+        let part = crate::apply::writable_part(ty, added, caps);
+        let wire = crate::wire::encode(ty, &part);
+        let located = |kind, pointer| {
+            KitPackError::new(
+                KitPackErrorKind::Patch(kind),
+                Some(Location::synthetic(pointer)),
+            )
+        };
+        let round_tripped =
+            crate::compose::decode_added(doc_spec, &wire, caps).map_err(|mut e| {
+                let original = crate::wire::encode(ty, added);
+                if let PatchErrorKind::MissingField(name) = &e.kind {
+                    e.path.push(Seg::Field(name.clone()));
+                    // A required field supplied by the author but removed
+                    // by writable_part cannot be authored in this overlay.
+                    if let Some(pointer) = crate::loader::locate::spell(ty, &e.path, &original) {
+                        return located(PatchErrorKind::UnwritableChanged(name.clone()), pointer);
+                    }
+                }
+                located(
+                    e.kind,
+                    crate::loader::locate::pointer_in(ty, &e.path, &original),
+                )
+            })?;
         if round_tripped != *added {
-            return Err(KitPackError::from(KitPackErrorKind::Patch(
-                PatchErrorKind::UnwritableChanged("$replace".into()),
-            )));
+            let pointer = first_difference(
+                &crate::wire::encode(ty, added),
+                &crate::wire::encode(ty, &round_tripped),
+            );
+            let field = pointer
+                .tokens()
+                .last()
+                .cloned()
+                .unwrap_or_else(|| doc.to_owned());
+            return Err(located(PatchErrorKind::UnwritableChanged(field), pointer));
         }
         Ok(wire)
+    }
+}
+
+// Compare the two wire forms only on failure. In particular a keyed array
+// is addressed by the author's row index, which can differ from its key.
+fn first_difference(mut input: &Value, mut restored: &Value) -> JsonPointer {
+    let mut pointer = JsonPointer::root();
+    loop {
+        let (token, left, right) = match (input, restored) {
+            (Value::Object(a), Value::Object(b)) => {
+                let Some(key) = a.keys().chain(b.keys()).find(|k| a.get(*k) != b.get(*k)) else {
+                    return pointer;
+                };
+                (key.clone(), a.get(key), b.get(key))
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                let Some(i) = (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i)) else {
+                    return pointer;
+                };
+                (i.to_string(), a.get(i), b.get(i))
+            }
+            _ => return pointer,
+        };
+        pointer = pointer.child(token);
+        let (Some(a), Some(b)) = (left, right) else {
+            return pointer;
+        };
+        input = a;
+        restored = b;
     }
 }
 
