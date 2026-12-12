@@ -144,6 +144,77 @@ fn incomplete_discovery_does_not_lock_a_missing_or_current_file() {
 }
 
 #[test]
+fn pack_dependent_defaults_wait_for_discovery_but_an_existing_list_does_not() {
+    #[derive(Debug, PartialEq, Clone, Default, Serialize, Deserialize)]
+    struct Game {
+        muted: bool,
+    }
+
+    impl GameSettings for Game {
+        const INITIAL_MODS: Option<fn(&MigrationContext) -> ModSettings> = Some(|cx| ModSettings {
+            root: None,
+            entries: cx
+                .packs
+                .iter()
+                .map(|p| ModEntry {
+                    id: p.id.clone(),
+                    enabled: false,
+                })
+                .collect(),
+        });
+
+        fn migrations() -> Chain<Settings<Self>> {
+            Chain::start(1, DecodeMode::Strict)
+        }
+    }
+
+    let d = dir();
+    let path = d.path().join("settings.json");
+    let mut scan = cx();
+    for name in ["one", "two"] {
+        let mut store = Store::<Game>::open(&path, scan.incomplete("pack offline"));
+        assert_eq!(store.settings().mods.entries.len(), scan.packs.len());
+        store.edit(|s| s.game.muted = true);
+        assert!(matches!(store.save_if_dirty(), SaveOutcome::Locked(_)));
+        assert!(store.settings().game.muted);
+        assert!(store.status_note().unwrap().contains("pack offline"));
+        assert!(listing(d.path()).is_empty());
+        scan.packs.push(kit_settings::KnownPack {
+            id: id(name),
+            kind: kit_pack::PackKind::Overlay,
+            path: name.into(),
+            enabled_by_default: true,
+        });
+    }
+    let mut first = Store::<Game>::open(&path, &scan);
+    let entries = &first.settings().mods.entries;
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|e| !e.enabled));
+    assert!(matches!(first.save_if_dirty(), SaveOutcome::Clean));
+    first.edit(|s| s.mods.entries[1].enabled = true);
+    assert!(matches!(first.save_if_dirty(), SaveOutcome::Saved));
+    let mut current = Store::<Game>::open(&path, cx().incomplete("pack offline"));
+    assert_eq!(current.settings(), first.settings());
+    current.edit(|s| s.game.muted = true);
+    assert!(matches!(current.save_if_dirty(), SaveOutcome::Saved));
+
+    // A file set aside as damaged also starts from defaults. Preserve both notices.
+    fs::write(&path, b"broken").unwrap();
+    let loaded = load::<Game>(&path, scan.incomplete("pack offline"));
+    assert!(!loaded.from_file);
+    assert_eq!(loaded.settings.mods.entries.len(), 2);
+    assert!(matches!(loaded.persistence, Persistence::Locked(_)));
+    assert!(matches!(
+        loaded.notices.as_slice(),
+        [Notice::Locked(_), Notice::Damaged { .. }]
+    ));
+    assert_eq!(
+        fs::read(path.with_extension("json.damaged")).unwrap(),
+        b"broken"
+    );
+}
+
+#[test]
 fn newer_files_lock_saving_readable_or_not_and_are_never_touched() {
     let d = dir();
     let path = d.path().join("settings.json");
