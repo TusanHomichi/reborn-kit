@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "kit-diag"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "kit-pack"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "allocation-counter",
  "jsonschema",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "kit-settings"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "jsonschema",
  "kit-diag",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "kit-test-consumers"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "kit-diag",
  "kit-pack",

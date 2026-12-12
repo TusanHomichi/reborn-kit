@@ -242,6 +242,33 @@ fn an_absent_optional_document_still_lets_references_be_checked() {
 }
 
 #[test]
+#[cfg(unix)]
+fn an_inaccessible_pack_is_reported_as_incomplete_discovery() {
+    use kit_pack::source::SourceErrorKind;
+    use std::{fs, io::ErrorKind, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let pack = dir.path().join("pack");
+    fs::create_dir(&pack).unwrap();
+    let descriptor = pack.join("mod.json");
+    fs::write(&descriptor, manifest("example", "overlay", json!({}))).unwrap();
+    fs::set_permissions(&pack, fs::Permissions::from_mode(0o000)).unwrap();
+    let probe = fs::metadata(&descriptor);
+    let rows = discover_mods::<TestExt>(dir.path(), &[], &mut SourceMap::new()).unwrap();
+    fs::set_permissions(&pack, fs::Permissions::from_mode(0o700)).unwrap();
+    if probe.is_ok() {
+        // A privileged reader can still open the pack.
+        assert!(matches!(rows.as_slice(), [DiscoveryEntry::Pack(_)]));
+    } else {
+        assert!(
+            matches!(rows.as_slice(), [DiscoveryEntry::Invalid { id: None, error, .. }]
+            if matches!(&*error.kind, KitPackErrorKind::Source(source)
+                if matches!(source.kind, SourceErrorKind::Io(ErrorKind::PermissionDenied)))),
+            "{rows:?}"
+        );
+    }
+}
+
+#[test]
 fn a_mods_path_that_is_a_file_is_an_error_not_an_empty_folder() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut sources = SourceMap::new();

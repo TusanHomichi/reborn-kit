@@ -324,6 +324,12 @@ matrix below is rendered from
   resolver to report (`UnknownRoot`, a stale entry) or to match once the
   pack is back, and a path becomes an extra place to scan. Only a blank
   name, a repeat or a discovered root out of place is refused.
+- **Incomplete discovery.** Pass `cx.incomplete(reason)` to `Store::open`
+  or `load` when a pack scan failed. A migration then applies only in
+  memory. Even an unrelated option edit cannot save a partial pack list.
+  If a migration step fails, the original stays in place for the next
+  scan and the session uses defaults. Missing and current files stay
+  writable. A successful scan with no packs is complete.
 - **Schema.** `settings_schema` generates the file's JSON Schema: the
   shared mod list from the kit, the game block from
   `GameSettings::schema`.

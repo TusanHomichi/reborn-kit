@@ -1,12 +1,14 @@
 //! Loading never writes. A file this build cannot use is either moved
 //! aside intact (damaged) or left untouched with saving locked (newer
-//! version, unreadable, older than the oldest migration).
+//! version, unreadable, older than the oldest migration, or a migration
+//! with incomplete pack discovery).
 //!
 //! | File | Settings used | Persistence | Notice |
 //! |---|---|---|---|
 //! | missing | defaults | writable | none |
 //! | current | the file | writable | none |
 //! | older, migratable | migrated | writable, original kept on first save | `Migrated` |
+//! | migration with incomplete discovery | migrated, or defaults if a step failed | locked | `Locked` |
 //! | newer, readable in part | what this build understands | locked | `Locked`, `NewerReadInPart` |
 //! | newer, unreadable as this layout | defaults | locked | `Locked` |
 //! | older than the oldest migration | defaults | locked | `Locked` |
@@ -15,7 +17,7 @@
 //! | damaged, and the move aside failed | defaults | locked | `Locked` |
 
 use crate::file::{SettingsFile, move_to_backup, resolve_target};
-use crate::migrate::{MigrationContext, MigrationError, RunError};
+use crate::migrate::{MigrationError, MigrationInput, RunError};
 use crate::{GameSettings, Settings, VERSION_KEY};
 use kit_diag::{DecodeError, FileId, JsonKind, JsonNode, JsonPointer, SyntaxError, decode_lenient};
 use std::io;
@@ -45,6 +47,13 @@ pub enum Damage {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum LockReason {
+    /// A migration ran without all the packs it might need.
+    IncompleteContext {
+        /// Why the pack scan was incomplete.
+        reason: String,
+        /// The step that refused the provisional input, if any.
+        error: Option<MigrationError>,
+    },
     /// Written by a newer build; the parts this build knows were read.
     Newer {
         /// Version found.
@@ -82,6 +91,16 @@ pub enum LockReason {
 impl std::fmt::Display for LockReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::IncompleteContext { reason, error } => {
+                write!(
+                    f,
+                    "settings migration needs a complete pack scan ({reason})"
+                )?;
+                if error.is_some() {
+                    f.write_str(", using defaults for this session")?;
+                }
+                Ok(())
+            }
             Self::Newer { found, supported } => write!(
                 f,
                 "settings were written by a newer version ({found}, this build writes {supported})"
@@ -218,8 +237,11 @@ fn probe<G: GameSettings>(root: &JsonNode) -> Probe {
 }
 
 /// Loads `path`, never discarding or rewriting a file it cannot use.
+/// Pass the [`crate::MigrationContext`] by reference for a complete scan or
+/// mark it [incomplete](crate::MigrationContext::incomplete) to keep any
+/// migration provisional until the next successful scan.
 #[must_use]
-pub fn load<G: GameSettings>(path: &Path, cx: &MigrationContext) -> Loaded<G> {
+pub fn load<'a, G: GameSettings>(path: &Path, cx: impl Into<MigrationInput<'a>>) -> Loaded<G> {
     let chain = G::migrations();
     let writable = |backup: Option<u32>| Persistence::Writable(SettingsFile::new(path, backup));
     let bytes = match std::fs::read(path) {
@@ -269,9 +291,20 @@ pub fn load<G: GameSettings>(path: &Path, cx: &MigrationContext) -> Loaded<G> {
             ),
         };
     }
-    match chain.run(version, &root, cx) {
+    let input = cx.into();
+    match chain.run(version, &root, input.context) {
         Ok((settings, dropped)) => {
             let migrated = version < current;
+            if migrated && let Some(reason) = input.incomplete {
+                return locked(
+                    LockReason::IncompleteContext {
+                        reason,
+                        error: None,
+                    },
+                    Some(settings.at_current()),
+                    Vec::new(),
+                );
+            }
             Loaded {
                 settings: settings.at_current(),
                 from_file: true,
@@ -288,7 +321,19 @@ pub fn load<G: GameSettings>(path: &Path, cx: &MigrationContext) -> Loaded<G> {
             }
         }
         Err(RunError::Decode(e)) => damaged(path, Damage::Layout(e)),
-        Err(RunError::Migration(e)) => damaged(path, Damage::Migration(e)),
+        // A missing pack can make a step reject a valid file. Keep the
+        // original in place for a retry instead of declaring it damaged.
+        Err(RunError::Migration(e)) => match input.incomplete {
+            Some(reason) => locked(
+                LockReason::IncompleteContext {
+                    reason,
+                    error: Some(e),
+                },
+                None,
+                Vec::new(),
+            ),
+            None => damaged(path, Damage::Migration(e)),
+        },
         Err(RunError::TooOld { found, oldest }) => {
             locked(LockReason::TooOld { found, oldest }, None, Vec::new())
         }
