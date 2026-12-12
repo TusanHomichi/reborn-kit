@@ -38,7 +38,36 @@ pub struct MigrationContext {
     pub packs: Vec<KnownPack>,
 }
 
+/// Pack discovery supplied to [`crate::load`] or [`crate::Store::open`].
+/// Pass a `&MigrationContext` for a complete scan, or use
+/// [`MigrationContext::incomplete`] when discovery failed partway through.
+#[derive(Debug)]
+pub struct MigrationInput<'a> {
+    pub(crate) context: &'a MigrationContext,
+    pub(crate) incomplete: Option<String>,
+}
+
+impl<'a> From<&'a MigrationContext> for MigrationInput<'a> {
+    fn from(context: &'a MigrationContext) -> Self {
+        Self {
+            context,
+            incomplete: None,
+        }
+    }
+}
+
 impl MigrationContext {
+    /// Use the available packs for this session, but keep the original file
+    /// untouched if a migration step runs. The player sees `reason` in the
+    /// lock notice. A complete scan that found no packs needs no lock.
+    #[must_use]
+    pub fn incomplete(&self, reason: impl Into<String>) -> MigrationInput<'_> {
+        MigrationInput {
+            context: self,
+            incomplete: Some(reason.into()),
+        }
+    }
+
     /// The pack whose id is `raw`, or whose path ends with `raw`. A blank
     /// `raw` names no pack.
     #[must_use]

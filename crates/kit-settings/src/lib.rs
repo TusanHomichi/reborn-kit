@@ -23,7 +23,7 @@ mod store;
 
 pub use file::{SaveError, SaveWarning, SettingsFile};
 pub use load::{Damage, Loaded, LockReason, Notice, Persistence, load};
-pub use migrate::{Chain, KnownPack, MigrationContext, MigrationError, RunError};
+pub use migrate::{Chain, KnownPack, MigrationContext, MigrationError, MigrationInput, RunError};
 pub use store::{Locked, SaveOutcome, SettingsStore, Store, Writable, emit_load_notice};
 
 use kit_pack::manifest::PackId;

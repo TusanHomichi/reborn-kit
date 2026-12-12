@@ -131,6 +131,19 @@ fn missing_file_gives_defaults_without_creating_it() {
 }
 
 #[test]
+fn incomplete_discovery_does_not_lock_a_missing_or_current_file() {
+    let d = dir();
+    let path = d.path().join("settings.json");
+    for volume in [37, 52] {
+        let mut store = Store::<Toy>::open(&path, cx().incomplete("scan failed"));
+        assert!(store.load_notice().is_none());
+        store.edit(|s| s.game.volume = volume);
+        assert!(matches!(store.save_if_dirty(), SaveOutcome::Saved));
+        assert_eq!(open(&path).settings().game.volume, volume);
+    }
+}
+
+#[test]
 fn newer_files_lock_saving_readable_or_not_and_are_never_touched() {
     let d = dir();
     let path = d.path().join("settings.json");

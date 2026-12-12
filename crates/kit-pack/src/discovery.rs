@@ -236,6 +236,20 @@ fn file_name(path: &Path) -> String {
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
+// Only absence proves this is an ordinary folder. Permission and other
+// I/O errors must reach the caller before it can persist a partial scan.
+fn has_descriptor(path: &Path) -> std::io::Result<bool> {
+    for name in std::iter::once(MANIFEST_FILE).chain(LEGACY_MANIFEST_FILES.iter().copied()) {
+        match fs::symlink_metadata(path.join(name)) {
+            Ok(meta) if meta.is_file() || meta.is_symlink() => return Ok(true),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
 /// One folder or file as a pack candidate. A folder without a descriptor
 /// found while scanning is not a candidate; named on its own (`named`), it
 /// is a pack that lacks its `mod.json`.
@@ -246,15 +260,27 @@ fn candidate<Ext: GameExt>(
     named: bool,
 ) -> DiscoveryEntry<Ext> {
     let label = path.display().to_string();
-    if path.is_dir() {
-        let has_descriptor = std::iter::once(MANIFEST_FILE)
-            .chain(LEGACY_MANIFEST_FILES.iter().copied())
-            .any(|f| path.join(f).is_file());
-        if !has_descriptor && !named {
-            return DiscoveryEntry::Ignored {
-                label,
-                reason: IgnoredReason::NoDescriptor,
-            };
+    let invalid = |e| DiscoveryEntry::Invalid {
+        label: label.clone(),
+        id: None,
+        error: listing_error(path, &e),
+    };
+    let metadata = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => return invalid(e),
+    };
+    if metadata.is_dir() {
+        if !named {
+            match has_descriptor(path) {
+                Err(e) => return invalid(e),
+                Ok(false) => {
+                    return DiscoveryEntry::Ignored {
+                        label,
+                        reason: IgnoredReason::NoDescriptor,
+                    };
+                }
+                Ok(true) => {}
+            }
         }
         return entry_for(Arc::new(DirectorySource::new(path)), label, sources);
     }

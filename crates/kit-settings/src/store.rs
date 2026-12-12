@@ -48,7 +48,7 @@
 
 use crate::file::{SaveError, SaveWarning, SettingsFile};
 use crate::load::{LockReason, Notice, Persistence, load};
-use crate::migrate::MigrationContext;
+use crate::migrate::MigrationInput;
 use crate::{GameSettings, Settings};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -213,7 +213,7 @@ pub enum Store<G> {
 impl<G: GameSettings> Store<G> {
     /// Loads `path` (see [`crate::load`]).
     #[must_use]
-    pub fn open(path: &Path, cx: &MigrationContext) -> Self {
+    pub fn open<'a>(path: &Path, cx: impl Into<MigrationInput<'a>>) -> Self {
         let loaded = load::<G>(path, cx);
         fn store<G, S>(
             settings: Settings<G>,
@@ -332,7 +332,8 @@ mod tests {
     fn a_save_whose_directory_sync_fails_still_counts_as_saved() {
         let d = tempfile::tempdir().expect("tempdir");
         let path = d.path().join("settings.json");
-        let Store::Writable(mut store) = Store::<Tiny>::open(&path, &MigrationContext::default())
+        let Store::Writable(mut store) =
+            Store::<Tiny>::open(&path, &crate::MigrationContext::default())
         else {
             panic!("a missing file is writable");
         };

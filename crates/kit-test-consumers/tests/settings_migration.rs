@@ -8,7 +8,7 @@ use kit_pack::resolver::{
     Candidate, ModEntry, ModInfo, PlanStatus, ResolveInput, Strategy, resolve,
 };
 use kit_settings::{
-    Damage, KnownPack, MigrationContext, Notice, Persistence, SaveOutcome, Store, load,
+    Damage, KnownPack, LockReason, MigrationContext, Notice, Persistence, SaveOutcome, Store, load,
 };
 use kit_test_consumers::cartridge::settings::CartridgeSettings;
 use kit_test_consumers::native::settings::NativeSettings;
@@ -154,6 +154,49 @@ fn cartridge_v1_migrates_through_v2_and_keeps_the_original_on_first_save() {
     let again = load::<CartridgeSettings>(&path, &cartridge_context());
     assert!(again.notices.is_empty());
     assert_eq!(again.settings, settings);
+}
+
+#[test]
+fn incomplete_discovery_keeps_legacy_settings_until_a_full_scan() {
+    let (dir, path) = write(CARTRIDGE_V1);
+    let mut partial = cartridge_context();
+    partial.packs.truncate(1);
+    let direct = load::<CartridgeSettings>(&path, &cartridge_context());
+    let mut store = Store::<CartridgeSettings>::open(&path, partial.incomplete("scan failed"));
+    assert_eq!(store.settings().game.audio.volume_pct, 65);
+    assert_ne!(store.settings().mods.entries, direct.settings.mods.entries);
+    assert!(store.status_note().unwrap().contains("scan failed"));
+    let Store::Locked(locked) = &store else {
+        panic!("provisional migration was writable")
+    };
+    assert!(locked.from_file());
+    assert!(matches!(
+        locked.reason(),
+        LockReason::IncompleteContext { error: None, .. }
+    ));
+    store.edit(|s| s.game.audio.muted = true);
+    assert!(matches!(store.save_if_dirty(), SaveOutcome::Locked(_)));
+    assert!(store.settings().game.audio.muted);
+    assert_eq!(fs::read_to_string(&path).unwrap(), CARTRIDGE_V1);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    let again = load::<CartridgeSettings>(&path, &cartridge_context());
+    assert!(matches!(again.persistence, Persistence::Writable(_)));
+    assert_eq!(again.settings, direct.settings);
+}
+
+#[test]
+fn incomplete_discovery_does_not_quarantine_a_failed_step() {
+    let contradictory = CARTRIDGE_V2.replace(r#""enabled": []"#, r#""enabled": ["loud-bells"]"#);
+    let (dir, path) = write(&contradictory);
+    let loaded =
+        load::<CartridgeSettings>(&path, MigrationContext::default().incomplete("scan failed"));
+    assert!(!loaded.from_file);
+    assert!(matches!(loaded.notices.as_slice(), [Notice::Locked(reason)]
+        if matches!(**reason, LockReason::IncompleteContext { error: Some(_), .. })));
+    assert!(matches!(loaded.persistence, Persistence::Locked(_)));
+    assert_eq!(fs::read_to_string(&path).unwrap(), contradictory);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[test]
