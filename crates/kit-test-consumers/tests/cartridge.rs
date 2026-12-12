@@ -7,6 +7,7 @@ mod common;
 use common::*;
 use kit_diag::SourceMap;
 use kit_pack::codec::{CodecCx, RoundTrip, ShorthandCodec, round_trip};
+use kit_pack::compose::{DocWire, decode_doc};
 use kit_pack::error::{PatchErrorKind, Seg};
 use kit_pack::key::Key;
 use kit_pack::loader::{Content, LoadOptions, load};
@@ -20,7 +21,7 @@ use kit_test_consumers::cartridge::codecs::{
 };
 use kit_test_consumers::cartridge::{CartridgeExt, Item, PRESENTATION, content_spec};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -550,4 +551,121 @@ fn sharing_refuses_root_copies_always_and_derived_content_without_the_opt_in() {
         ),
         Err(ShareError::BaseKind { .. })
     ));
+}
+
+#[test]
+fn exporting_dialogue_and_palette_edits_via_diff_doc_emits_shareable_shorthands() {
+    let mut sources = SourceMap::new();
+    let spec = content_spec();
+    let root = open::<CartridgeExt>(root_files("base"), &mut sources);
+    let mut root_content =
+        load(&spec, &[&root], &LoadOptions::default(), &mut sources).expect("root loads");
+
+    let base_dlg = root_content
+        .doc("dialogue", &mut sources)
+        .expect("dialogue")
+        .clone();
+    let mut edited_dlg_val =
+        match kit_pack::compose::encode_doc(&spec.pack().docs["dialogue"], &base_dlg) {
+            DocWire::File(v) => v,
+            DocWire::Dir(_) => panic!(),
+        };
+    // Row 0 changes both `speaker` and a control-coded line -> should emit `speaker` + `replace` (`DialogueCodec`).
+    edited_dlg_val[0]["speaker"] = json!("mayor");
+    edited_dlg_val[0]["parts"][3]["text"] = json!("Stay a spell.");
+    edited_dlg_val[0]["screens"][0]["lines"][1] = json!("Stay a spell.");
+    edited_dlg_val[0]["text"] = json!("Welcome to the village.\nStay a spell.");
+    let edited_dlg = decode_doc(
+        &spec.pack().docs["dialogue"],
+        &DocWire::File(edited_dlg_val.clone()),
+    )
+    .unwrap();
+    let DocWire::File(dlg_patch) = spec
+        .diff_doc(
+            "dialogue",
+            &base_dlg,
+            &edited_dlg,
+            &BTreeSet::new(),
+            1,
+            &BTreeMap::new(),
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(
+        dlg_patch["0"],
+        json!({"speaker": "mayor", "replace": [["Rest a while", "Stay a spell"]]})
+    );
+
+    // Map edit using the root index asset -> `PaletteCodec` emits `palette`.
+    let base_map = root_content
+        .doc("maps/village.json", &mut sources)
+        .expect("village map")
+        .clone();
+    let mut edited_map_val =
+        match kit_pack::compose::encode_doc(&spec.pack().docs["maps"], &base_map) {
+            DocWire::File(v) => v,
+            DocWire::Dir(_) => panic!(),
+        };
+    edited_map_val["art_redirects"] = json!({"maps/village.png": "maps/village.index.png"});
+    let edited_map = decode_doc(
+        &spec.pack().docs["maps"],
+        &DocWire::File(edited_map_val.clone()),
+    )
+    .unwrap();
+    let assets = BTreeMap::from([
+        (RelPath::parse("maps/village.png").unwrap(), 0usize),
+        (RelPath::parse("maps/village.index.png").unwrap(), 0usize),
+    ]);
+    let DocWire::File(map_patch) = spec
+        .diff_doc(
+            "maps/village.json",
+            &base_map,
+            &edited_map,
+            &BTreeSet::new(),
+            1,
+            &assets,
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(map_patch, json!({"palette": {"maps/village.png": "live"}}));
+
+    let exported = open::<CartridgeExt>(
+        overlay(
+            "exported",
+            &json!({}),
+            &[
+                ("patches/data/dialogue.json", &dlg_patch.to_string()),
+                ("patches/maps/village.json", &map_patch.to_string()),
+            ],
+        ),
+        &mut sources,
+    );
+    let mut reloaded = load(
+        &spec,
+        &[&root, &exported],
+        &LoadOptions::default(),
+        &mut sources,
+    )
+    .expect("reloads");
+    assert_eq!(reloaded.doc("dialogue", &mut sources).unwrap(), &edited_dlg);
+    assert_eq!(
+        reloaded.doc("maps/village.json", &mut sources).unwrap(),
+        &edited_map
+    );
+    let notes = ensure_shareable(
+        &spec,
+        &exported,
+        &root,
+        &mut root_content,
+        Derived::Refuse,
+        &mut sources,
+    )
+    .expect("dialogue + palette shorthand export is strictly shareable");
+    assert!(notes.is_empty(), "{notes:?}");
 }

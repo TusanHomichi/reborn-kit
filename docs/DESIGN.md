@@ -221,7 +221,9 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   base. `ContentSpec::patch_schema` adds each codec's keys at its sites,
   refuses a key beside a field its codec writes, and offers a codec's
   `add_row_schema` for added rows. `round_trip` checks the encode/expand
-  law.
+  law. `ContentSpec::diff_doc` encodes record edits through bound codecs
+  when exporting diffs, and `ContentSpec::added_doc` turns an added
+  open-family document into the writable wire an overlay may write.
 - **Saves.** `save_plan` keeps the vanilla save folder for art-only packs
   (assets the game's presentation policy declares harmless, and patches to
   or new members of documents the content spec marks `presentation_only`)
@@ -232,7 +234,10 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
 - **Sharing.** `ensure_shareable` refuses `base` packs and unmodified root
   copies always, and content derived from the root (whole lists or tables
   rewritten, grids resized, root assets replaced) unless the author opts in
-  with `Derived::Allow`.
+  with `Derived::Allow`. `audit_shareability` strips bound shorthand keys
+  before auditing patch files, so shorthand-encoded edits pass strict
+  sharing while plain whole-list writes and `$replace` shorthands remain
+  refused.
 
 ## Resolver
 
