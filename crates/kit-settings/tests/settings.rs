@@ -144,6 +144,25 @@ fn incomplete_discovery_does_not_lock_a_missing_or_current_file() {
 }
 
 #[test]
+fn fixed_defaults_stay_writable_after_damage_even_with_incomplete_discovery() {
+    let d = dir();
+    let path = d.path().join("settings.json");
+    fs::write(&path, b"broken").unwrap();
+    let mut store = Store::<Toy>::open(&path, cx().incomplete("scan failed"));
+    let Store::Writable(inner) = &store else {
+        panic!("fixed defaults should be writable");
+    };
+    assert!(matches!(inner.notices(), [Notice::Damaged { .. }]));
+    store.edit(|s| s.game.volume = 52);
+    assert!(matches!(store.save_if_dirty(), SaveOutcome::Saved));
+    assert_eq!(open(&path).settings().game.volume, 52);
+    assert_eq!(
+        fs::read(path.with_extension("json.damaged")).unwrap(),
+        b"broken"
+    );
+}
+
+#[test]
 fn pack_dependent_defaults_wait_for_discovery_but_an_existing_list_does_not() {
     #[derive(Debug, PartialEq, Clone, Default, Serialize, Deserialize)]
     struct Game {
@@ -206,12 +225,29 @@ fn pack_dependent_defaults_wait_for_discovery_but_an_existing_list_does_not() {
     assert!(matches!(loaded.persistence, Persistence::Locked(_)));
     assert!(matches!(
         loaded.notices.as_slice(),
-        [Notice::Locked(_), Notice::Damaged { .. }]
+        [Notice::Locked(reason), Notice::Damaged { .. }]
+            if matches!(**reason, LockReason::IncompleteDefaults { .. })
     ));
     assert_eq!(
         fs::read(path.with_extension("json.damaged")).unwrap(),
         b"broken"
     );
+
+    // Defaults still come from the scan when saving was already locked.
+    // The original reason must be the only lock the player sees.
+    let old = br#"{"format_version":0}"#;
+    fs::write(&path, old).unwrap();
+    let loaded = load::<Game>(&path, scan.incomplete("pack offline"));
+    assert_eq!(loaded.settings.mods.entries.len(), 2);
+    assert!(matches!(
+        &loaded.persistence,
+        Persistence::Locked(reason) if matches!(**reason, LockReason::TooOld { found: 0, .. })
+    ));
+    assert!(matches!(
+        loaded.notices.as_slice(),
+        [Notice::Locked(reason)] if matches!(**reason, LockReason::TooOld { found: 0, .. })
+    ));
+    assert_eq!(fs::read(path).unwrap(), old);
 }
 
 #[test]

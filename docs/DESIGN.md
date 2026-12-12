@@ -331,10 +331,11 @@ matrix below is rendered from
   If a migration step fails, the original stays in place for the next
   scan and the session uses defaults. Current files stay writable.
   A game that builds its initial mod list from installed packs sets
-  `GameSettings::INITIAL_MODS`. When a file is missing or moved aside as
-  damaged, the kit calls that function and locks saving for the session
-  if discovery was incomplete. Games with fixed defaults stay writable
-  in both cases. A successful scan with no packs is complete.
+  `GameSettings::INITIAL_MODS`. The kit calls it whenever loading falls
+  back to defaults. Existing locks keep their original reason. For a
+  missing file or one moved aside as damaged, an incomplete scan locks
+  saving only if the game uses this function. A successful scan with no
+  packs is complete.
 - **Schema.** `settings_schema` generates the file's JSON Schema: the
   shared mod list from the kit, the game block from
   `GameSettings::schema`.

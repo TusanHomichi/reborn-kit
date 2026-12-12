@@ -3,12 +3,14 @@
 //! version, unreadable, older than the oldest migration, or a migration
 //! with incomplete pack discovery).
 //!
-//! If a game sets [`GameSettings::INITIAL_MODS`], a missing file or one
-//! moved aside as damaged also stays locked on incomplete discovery.
+//! Defaults include the list built by [`GameSettings::INITIAL_MODS`] when
+//! a game supplies it. With incomplete discovery, that list is temporary.
+//! An existing lock keeps its original reason.
 //!
 //! | File | Settings used | Persistence | Notice |
 //! |---|---|---|---|
 //! | missing | defaults | writable | none |
+//! | missing, temporary initial list | defaults | locked | `Locked` |
 //! | current | the file | writable | none |
 //! | older, migratable | migrated | writable, original kept on first save | `Migrated` |
 //! | migration with incomplete discovery | migrated, or defaults if a step failed | locked | `Locked` |
@@ -17,6 +19,7 @@
 //! | older than the oldest migration | defaults | locked | `Locked` |
 //! | unreadable (I/O) | defaults | locked | `Locked` |
 //! | not UTF-8, not JSON, no version, wrong layout | defaults | writable, file kept as `.damaged` | `Damaged` |
+//! | damaged, temporary initial list | defaults | locked, file kept as `.damaged` | `Locked`, `Damaged` |
 //! | damaged, and the move aside failed | defaults | locked | `Locked` |
 
 use crate::file::{SettingsFile, move_to_backup, resolve_target};
