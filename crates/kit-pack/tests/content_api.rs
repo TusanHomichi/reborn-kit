@@ -527,3 +527,60 @@ fn one_pack_naming_a_key_in_two_member_files_is_refused() {
         );
     }
 }
+
+#[test]
+#[cfg(unix)]
+fn broken_links_do_not_make_a_mods_folder_look_empty() {
+    use kit_pack::source::SourceErrorKind;
+    use std::{fs, io::ErrorKind, os::unix::fs::symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("mounted");
+    let target = dir.path().join("target");
+    symlink(&target, &link).unwrap();
+    let nested = link.join("path/to/mods");
+    let mut sources = SourceMap::new();
+    for path in [&link, &nested] {
+        let err = discover_mods::<TestExt>(path, &[], &mut sources).expect_err("broken link");
+        assert!(matches!(&*err.kind, KitPackErrorKind::Source(source)
+            if matches!(source.kind, SourceErrorKind::Io(ErrorKind::NotFound))));
+        let entries = discover::<TestExt>(&[ScanPath::Folder(path.clone())], &[], &mut sources);
+        assert!(
+            matches!(entries.as_slice(), [DiscoveryEntry::Invalid { label, id: None, .. }]
+            if label == &path.display().to_string())
+        );
+    }
+    fs::create_dir(&target).unwrap();
+    assert!(
+        discover_mods::<TestExt>(&nested, &[], &mut sources)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn optional_packs_skip_only_absent_paths_and_report_broken_links() {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("vault");
+    let link = dir.path().join("mounted");
+    let nested = link.join("path/to/base");
+    assert_eq!(ScanPath::optional_pack(&nested), None);
+    symlink(&target, &link).unwrap();
+    for path in [&link, &link.join(""), &nested] {
+        let place = ScanPath::optional_pack(path).expect("a broken link must be scanned");
+        let entries = discover::<TestExt>(&[place], &[], &mut SourceMap::new());
+        assert!(
+            matches!(entries.as_slice(), [DiscoveryEntry::Invalid { id: None, label, .. }]
+                if label == &path.display().to_string())
+        );
+    }
+    fs::create_dir(&target).unwrap();
+    assert_eq!(ScanPath::optional_pack(&nested), None);
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("mod.json"), manifest("base", "base", json!({}))).unwrap();
+    let place = ScanPath::optional_pack(&nested).expect("pack restored");
+    let entries = discover::<TestExt>(&[place], &[], &mut SourceMap::new());
+    assert!(matches!(entries.as_slice(), [DiscoveryEntry::Pack(_)]));
+}
