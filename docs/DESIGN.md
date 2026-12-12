@@ -89,15 +89,16 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   `manifest_schema` generates its JSON Schema from the grammars the
   decoder uses, with the game's block from `GameExt::schema`.
 - **Sources.** `PackSource` (directory, memory, or a game's container via
-  `ContainerFormat`) is the only file access. Symlinks are refused; hidden
-  entries are skipped. Discovery reports every `mods/` entry as a pack, an
-  invalid candidate, or an ignored entry with its reason. `discover`
-  scans several places in one pass (`ScanPath`: folders like `mods/`, and
-  single packs a game keeps elsewhere): a pack reached from two places is
-  one candidate, and a place that cannot be read is an invalid row, never
-  an error that hides the rest. A saved entry is an id, never a path, so
-  moving a pack between places keeps its entry; the places are the game's
-  to keep (the native test consumer keeps them in its settings block).
+  `ContainerFormat`) handles file access. Inside packs, symlinks are
+  refused and hidden entries are skipped. Discovery reports each visible
+  entry in `mods/` as a pack, an invalid candidate, or an ignored entry
+  with its reason. `discover` scans folders and individual packs in one
+  pass. A pack reached from two places counts once. An unreadable place
+  produces an invalid row and the scan continues. An absent folder scans
+  as empty, and `ScanPath::optional_pack` skips an absent pack. Both
+  report a broken link in the path as unreadable. A saved entry names a
+  pack by id, so moving a pack between places keeps its entry. Each game
+  keeps its own scan paths (the native test consumer uses its settings).
 - **Content spec.** Each document is placed in one file, a merged
   directory (one table split across files; the same key in two files, of
   the base or of one pack's patch, is an error, so no pack moves a row to

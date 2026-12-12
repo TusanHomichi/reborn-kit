@@ -145,14 +145,45 @@ pub enum ScanPath {
     Pack(PathBuf),
 }
 
+impl ScanPath {
+    /// Include a pack when installed or inaccessible. Only a genuinely
+    /// absent path (for example a base not yet imported) is skipped.
+    /// Broken links anywhere in the path must reach [`discover`] so a
+    /// settings upgrade can tell that the scan is incomplete.
+    #[must_use]
+    pub fn optional_pack(path: &Path) -> Option<Self> {
+        (!absent(path)).then(|| Self::Pack(path.to_path_buf()))
+    }
+}
+
+// NotFound can mean a missing directory or a broken link. Inspect the
+// nearest existing component without following its final link. A working
+// link to a directory may still have a legitimately absent child.
+fn absent(path: &Path) -> bool {
+    // Drop trailing separators so symlink_metadata can see the link itself.
+    let path: PathBuf = path.components().collect();
+    for prefix in path.ancestors() {
+        match fs::symlink_metadata(prefix) {
+            Ok(meta) => {
+                return prefix != path
+                    && (meta.is_dir()
+                        || (meta.is_symlink() && fs::metadata(prefix).is_ok_and(|m| m.is_dir())));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// Scans `mods_dir`: each visible folder is a pack candidate, each visible
 /// file is offered to `containers`. Entries starting with `.` or `_` are
 /// private by convention and skipped. A missing `mods_dir` is empty.
 ///
 /// # Errors
 ///
-/// Only when `mods_dir` exists but cannot be listed; every entry's own
-/// failure is an [`DiscoveryEntry::Invalid`] row instead.
+/// Listing fails if the folder is inaccessible, including through a broken
+/// link. An individual entry's failure yields a [`DiscoveryEntry::Invalid`] row.
 pub fn discover_mods<Ext: GameExt>(
     mods_dir: &Path,
     containers: &[&dyn ContainerFormat],
@@ -216,7 +247,7 @@ pub fn discover<Ext: GameExt>(
 fn listing(dir: &Path) -> Result<Vec<PathBuf>, KitPackError> {
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && absent(dir) => return Ok(Vec::new()),
         Err(e) => return Err(listing_error(dir, &e)),
     };
     let mut paths = read
