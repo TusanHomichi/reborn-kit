@@ -58,6 +58,12 @@ pub trait GameSettings: Serialize + DeserializeOwned + Default + Clone + 'static
     /// damaged).
     const MISSING_VERSION: Option<u32> = None;
 
+    /// Games whose initial mod list depends on discovery can build it here.
+    /// Called only when loading falls back to defaults. A partial scan then
+    /// supplies a session-only list, even if it found no packs. Leave this
+    /// unset for games whose defaults are independent of installed packs.
+    const INITIAL_MODS: Option<fn(&MigrationContext) -> ModSettings> = None;
+
     /// Every supported layout, oldest first, ending at the unified one.
     fn migrations() -> Chain<Settings<Self>>;
 

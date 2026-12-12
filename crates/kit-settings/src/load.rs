@@ -3,9 +3,14 @@
 //! version, unreadable, older than the oldest migration, or a migration
 //! with incomplete pack discovery).
 //!
+//! Defaults include the list built by [`GameSettings::INITIAL_MODS`] when
+//! a game supplies it. With incomplete discovery, that list is temporary.
+//! An existing lock keeps its original reason.
+//!
 //! | File | Settings used | Persistence | Notice |
 //! |---|---|---|---|
 //! | missing | defaults | writable | none |
+//! | missing, temporary initial list | defaults | locked | `Locked` |
 //! | current | the file | writable | none |
 //! | older, migratable | migrated | writable, original kept on first save | `Migrated` |
 //! | migration with incomplete discovery | migrated, or defaults if a step failed | locked | `Locked` |
@@ -14,6 +19,7 @@
 //! | older than the oldest migration | defaults | locked | `Locked` |
 //! | unreadable (I/O) | defaults | locked | `Locked` |
 //! | not UTF-8, not JSON, no version, wrong layout | defaults | writable, file kept as `.damaged` | `Damaged` |
+//! | damaged, temporary initial list | defaults | locked, file kept as `.damaged` | `Locked`, `Damaged` |
 //! | damaged, and the move aside failed | defaults | locked | `Locked` |
 
 use crate::file::{SettingsFile, move_to_backup, resolve_target};
@@ -47,6 +53,11 @@ pub enum Damage {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum LockReason {
+    /// A game needs the installed packs to build its first mod list.
+    IncompleteDefaults {
+        /// Why the pack scan was incomplete.
+        reason: String,
+    },
     /// A migration ran without all the packs it might need.
     IncompleteContext {
         /// Why the pack scan was incomplete.
@@ -91,6 +102,12 @@ pub enum LockReason {
 impl std::fmt::Display for LockReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::IncompleteDefaults { reason } => {
+                write!(
+                    f,
+                    "the initial mod list needs a complete pack scan ({reason})"
+                )
+            }
             Self::IncompleteContext { reason, error } => {
                 write!(
                     f,
@@ -239,9 +256,28 @@ fn probe<G: GameSettings>(root: &JsonNode) -> Probe {
 /// Loads `path`, never discarding or rewriting a file it cannot use.
 /// Pass the [`crate::MigrationContext`] by reference for a complete scan or
 /// mark it [incomplete](crate::MigrationContext::incomplete) to keep any
-/// migration provisional until the next successful scan.
+/// migration or pack-dependent defaults provisional until the next successful scan.
 #[must_use]
 pub fn load<'a, G: GameSettings>(path: &Path, cx: impl Into<MigrationInput<'a>>) -> Loaded<G> {
+    let input = cx.into();
+    let mut loaded = load_file::<G>(path, &input);
+    if !loaded.from_file
+        && let Some(initial_mods) = G::INITIAL_MODS
+    {
+        loaded.settings.mods = initial_mods(input.context);
+        if matches!(loaded.persistence, Persistence::Writable(_))
+            && let Some(reason) = input.incomplete
+        {
+            loaded.persistence = lock(
+                LockReason::IncompleteDefaults { reason },
+                &mut loaded.notices,
+            );
+        }
+    }
+    loaded
+}
+
+fn load_file<G: GameSettings>(path: &Path, input: &MigrationInput<'_>) -> Loaded<G> {
     let chain = G::migrations();
     let writable = |backup: Option<u32>| Persistence::Writable(SettingsFile::new(path, backup));
     let bytes = match std::fs::read(path) {
@@ -291,14 +327,13 @@ pub fn load<'a, G: GameSettings>(path: &Path, cx: impl Into<MigrationInput<'a>>)
             ),
         };
     }
-    let input = cx.into();
     match chain.run(version, &root, input.context) {
         Ok((settings, dropped)) => {
             let migrated = version < current;
-            if migrated && let Some(reason) = input.incomplete {
+            if migrated && let Some(reason) = &input.incomplete {
                 return locked(
                     LockReason::IncompleteContext {
-                        reason,
+                        reason: reason.clone(),
                         error: None,
                     },
                     Some(settings.at_current()),
@@ -323,10 +358,10 @@ pub fn load<'a, G: GameSettings>(path: &Path, cx: impl Into<MigrationInput<'a>>)
         Err(RunError::Decode(e)) => damaged(path, Damage::Layout(e)),
         // A missing pack can make a step reject a valid file. Keep the
         // original in place for a retry instead of declaring it damaged.
-        Err(RunError::Migration(e)) => match input.incomplete {
+        Err(RunError::Migration(e)) => match &input.incomplete {
             Some(reason) => locked(
                 LockReason::IncompleteContext {
-                    reason,
+                    reason: reason.clone(),
                     error: Some(e),
                 },
                 None,
@@ -348,17 +383,21 @@ pub fn load<'a, G: GameSettings>(path: &Path, cx: impl Into<MigrationInput<'a>>)
     }
 }
 
+fn lock(reason: LockReason, notices: &mut Vec<Notice>) -> Persistence {
+    let reason = Arc::new(reason);
+    notices.insert(0, Notice::Locked(reason.clone()));
+    Persistence::Locked(reason)
+}
+
 fn locked<G: GameSettings>(
     reason: LockReason,
     settings: Option<Settings<G>>,
     mut notices: Vec<Notice>,
 ) -> Loaded<G> {
-    let reason = Arc::new(reason);
-    notices.insert(0, Notice::Locked(reason.clone()));
     Loaded {
         from_file: settings.is_some(),
         settings: settings.unwrap_or_default(),
-        persistence: Persistence::Locked(reason),
+        persistence: lock(reason, &mut notices),
         notices,
     }
 }

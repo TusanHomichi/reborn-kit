@@ -58,7 +58,8 @@ impl<'a> From<&'a MigrationContext> for MigrationInput<'a> {
 
 impl MigrationContext {
     /// Use the available packs for this session, but keep the original file
-    /// untouched if a migration step runs. The player sees `reason` in the
+    /// untouched if a migration step runs. Pack-dependent defaults are also
+    /// session-only. The player sees `reason` in the
     /// lock notice. A complete scan that found no packs needs no lock.
     #[must_use]
     pub fn incomplete(&self, reason: impl Into<String>) -> MigrationInput<'_> {
