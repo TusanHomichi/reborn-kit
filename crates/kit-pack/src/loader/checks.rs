@@ -92,7 +92,8 @@ impl Content {
         }
         let order = self.order();
         let members = |family: &str, key: &Key| self.has_member(family, key);
-        let violations = check_with(
+        let mut errors = Vec::new();
+        check_with(
             &CheckCx {
                 spec: &self.spec.eager,
                 pack: &pack,
@@ -101,16 +102,15 @@ impl Content {
                 order: &order,
             },
             &members,
+            |v, index| {
+                errors.push(self.violation_error(v, index, None, self.ledger.as_ref(), sources))
+            },
         );
         for (name, node) in pack.docs {
             if let Some(d) = self.docs.get_mut(&name) {
                 d.composed = Some(node);
             }
         }
-        let mut errors: Vec<KitPackError> = violations
-            .into_iter()
-            .map(|v| self.violation_error(v, None, self.ledger.as_ref(), sources))
-            .collect();
         for name in self.spec.eager.docs.keys() {
             if let Some((state, node)) = self
                 .docs
@@ -138,7 +138,7 @@ impl Content {
         };
         row_counts(name, &spec.root, node)
             .into_iter()
-            .map(|v| self.violation_error(v, Some(state), ledger, sources))
+            .map(|v| self.violation_error(v, None, Some(state), ledger, sources))
             .collect()
     }
 
@@ -180,7 +180,7 @@ impl Content {
                     at,
                     message: finding.message,
                 };
-                self.violation_error(v, Some(state), ledger, sources)
+                self.violation_error(v, None, Some(state), ledger, sources)
             })
             .collect()
     }
@@ -220,7 +220,7 @@ impl Content {
             &order,
         )
         .into_iter()
-        .map(|v| self.violation_error(v, Some(state), ledger, sources))
+        .map(|v| self.violation_error(v, None, Some(state), ledger, sources))
         .collect();
         errors.extend(self.rule_errors(name, state, node, ledger, sources));
         errors
@@ -255,14 +255,14 @@ impl Content {
     }
 
     /// A violation as a located error. A dangling reference whose target
-    /// a pack deleted is blamed on that pack; otherwise a violation is
-    /// blamed on the pack whose write last decided anything at, above or
-    /// below its path, and located where that pack's patch (else another,
-    /// else the root's files) spells the path. `state` is the document's
-    /// when it is not yet in [`Content`].
+    /// a pack deleted points at that pack. Counts and byte budgets track
+    /// which pack changed the total. Other findings follow the writer at,
+    /// above or below the path. Pass `state` when the document is still
+    /// being composed and has yet to enter [`Content`].
     fn violation_error(
         &self,
         v: Violation,
+        budget_index: Option<usize>,
         state: Option<&DocState>,
         ledger: Option<&Ledger>,
         sources: &SourceMap,
@@ -273,8 +273,14 @@ impl Content {
             }
             _ => None,
         };
-        let path = blamed_path(&v);
+        let mut path = blamed_path(&v);
         let writer = match &v {
+            Violation::BudgetExceeded { total, max, .. } => budget_index
+                .and_then(|index| self.budget_origin(index, *total, *max))
+                .map(|(writer, at)| {
+                    path = Some(at.to_vec());
+                    writer
+                }),
             // Rows a pack added or deleted change a count, not a field
             // another pack edited inside a row.
             Violation::RowCount { at, rows, min, .. } => {
@@ -360,14 +366,14 @@ impl Content {
 }
 
 /// The path a violation is about: where a reference was written, the
-/// largest string a pack wrote toward a budget (else the largest), the
+/// largest string already in the root for a budget overrun, the
 /// table or the rule's finding.
 fn blamed_path(v: &Violation) -> Option<Vec<Seg>> {
     match v {
         Violation::DanglingRef { at, key, .. } => Some(written_at(at, key)),
         Violation::BudgetExceeded { contributors, .. } => contributors
             .iter()
-            .find(|c| c.writer.is_some())
+            .find(|c| c.writer.is_none())
             .or(contributors.first())
             .map(|c| c.at.clone()),
         Violation::RowCount { at, .. } | Violation::Rule { at, .. } => Some(at.clone()),

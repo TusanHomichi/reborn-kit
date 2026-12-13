@@ -1172,3 +1172,6 @@ fn violations_read_as_sentences() {
         ]
     );
 }
+
+#[path = "consumer_rules/budget.rs"]
+mod budget;

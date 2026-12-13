@@ -12,6 +12,7 @@
 //! span and JSON pointer.
 
 mod assets;
+mod budget;
 mod checks;
 pub(crate) mod doc;
 pub(crate) mod locate;
@@ -332,9 +333,25 @@ impl Content {
         let mut history = History::default();
         let mut ledger = self.ledger.as_ref().map(Ledger::branch);
         let mut conflicts = Vec::new();
+        let mut changes = Vec::new();
+        let observer = budget::observe(
+            &self.spec.eager,
+            name,
+            ledger.is_some() && !state.patches.is_empty(),
+            &mut changes,
+        );
         let composed = match &mut ledger {
-            Some(ledger) => doc::compose(&cx, &state, &mut history, ledger, &mut conflicts),
-            None => doc::compose(&cx, &state, &mut history, &mut Off, &mut conflicts),
+            Some(ledger) => {
+                doc::compose(&cx, &state, &mut history, ledger, &mut conflicts, observer)
+            }
+            None => doc::compose(
+                &cx,
+                &state,
+                &mut history,
+                &mut Off,
+                &mut conflicts,
+                observer,
+            ),
         };
         let node = composed.map_err(|f| Report {
             errors: vec![f.error.in_pack(&self.layers[f.layer].id)],
@@ -351,6 +368,7 @@ impl Content {
         if !errors.is_empty() {
             return Err(Report { errors });
         }
+        state.budget_changes = changes;
         state.composed = Some(node);
         self.docs.insert(name.to_owned(), state);
         self.history.forget_doc(name);
