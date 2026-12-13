@@ -427,3 +427,46 @@ fn a_cartridge_file_without_a_version_is_v2_and_keeps_its_v2_options() {
     );
     assert_eq!(fs::read_to_string(&path).expect("read"), unversioned);
 }
+
+#[test]
+fn a_missing_root_directory_locks_the_migration_until_that_root_is_found() {
+    // A different root is already installed. An unresolved first path
+    // must not turn into a successful migration with an implicit root.
+    let directory = tempfile::tempdir().unwrap();
+    let absolute = directory.path().join("elsewhere").join("local root");
+    for path in [PathBuf::from("spare/old-root"), absolute] {
+        let path = path.to_str().unwrap();
+        let mut original: serde_json::Value = serde_json::from_str(NATIVE_V1).unwrap();
+        original["load_list"][0] = path.into();
+        let original = original.to_string();
+        let (dir, settings_file) = write(&original);
+        let mut cx = native_context();
+        let mut store = Store::<NativeSettings>::open(&settings_file, &cx);
+        let Store::Locked(locked) = &store else {
+            panic!("a missing root directory allowed a writable migration");
+        };
+        assert!(!locked.from_file());
+        assert!(matches!(
+            locked.reason(),
+            LockReason::IncompleteContext { error: Some(_), .. }
+        ));
+        assert!(store.status_note().unwrap().contains("/load_list/0"));
+        store.edit(|s| s.game.audio.volume = 40);
+        assert!(matches!(store.save_if_dirty(), SaveOutcome::Locked(_)));
+        assert_eq!(fs::read_to_string(&settings_file).unwrap(), original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        cx.packs
+            .push(known("restored-root", PackKind::Base, path, true));
+        let again = load::<NativeSettings>(&settings_file, &cx);
+        assert!(matches!(again.persistence, Persistence::Writable(_)));
+        assert!(matches!(
+            again.notices[..],
+            [Notice::Migrated { from: 1, .. }]
+        ));
+        assert_eq!(again.settings.mods.root, Some(id("restored-root")));
+        assert!(again.settings.game.extra_packs.is_empty());
+        assert_eq!(again.settings.game.audio.volume, 70);
+        assert_eq!(fs::read_to_string(&settings_file).unwrap(), original);
+    }
+}

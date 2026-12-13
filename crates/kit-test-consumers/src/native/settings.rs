@@ -104,12 +104,14 @@ pub struct LoadList {
 /// the upgrade switches nothing on). A listed name no discovered pack has
 /// is kept, never guessed at or dropped: an id as the root (first) or an
 /// enabled entry, for the resolver to report (`UnknownRoot`, a stale
-/// entry) or to match once the pack is back; a path as an extra pack to
-/// scan.
+/// entry) or to match once the pack is back. An overlay path becomes
+/// an extra place to scan. A missing root path has no ID the resolver can
+/// use, so it blocks the upgrade until that directory is identified.
 ///
 /// # Errors
 ///
-/// A blank name, a repeat, or a discovered root out of place.
+/// A blank name, a repeat, a discovered root out of place or a root
+/// directory that discovery has yet to identify.
 pub fn load_list(order: &[String], cx: &MigrationContext) -> Result<LoadList, MigrationError> {
     let mut root = None;
     let mut entries: Vec<ModEntry> = Vec::new();
@@ -128,6 +130,11 @@ pub fn load_list(order: &[String], cx: &MigrationContext) -> Result<LoadList, Mi
                 Ok(id) => {
                     entries.push(ModEntry { id, enabled: true });
                     false
+                }
+                Err(_) if i == 0 => {
+                    return Err(MigrationError::UnresolvedPack {
+                        pointer: JsonPointer::from_tokens(["load_list", "0"]),
+                    });
                 }
                 Err(_) if extra_packs.iter().any(|p| p.as_os_str() == raw.as_str()) => true,
                 Err(_) => {
