@@ -2,6 +2,12 @@
 
 ## What the suites prove
 
+- **Tiled 1.10 primitives** (`kit-tiled/tests/tiled.rs`, `parity.rs`,
+  `alloc_bounds.rs` and `kit-test-consumers/tests/tiled.rs`) cover format
+  and GID constants, `TiledProperty` wire defaults and duplicate-before-type
+  lookups, `decode_tilelayer_data` check priority and CSV edge cases,
+  zero-copy array decoding and bounded allocation under oversized headers,
+  and parity against independent reference policies.
 - **Hot reload path filtering** (`kit-watch/tests/watch.rs`, `parity.rs`
   and `kit-test-consumers/tests/watch.rs`) checks shared ignore rules,
   client-specific filename exclusions, non-UTF-8 paths, root-relative

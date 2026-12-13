@@ -5,6 +5,7 @@ members = [
   "crates/kit-pack",
   "crates/kit-settings",
   "crates/kit-test-consumers",
+  "crates/kit-tiled",
   "crates/kit-viewport",
   "crates/kit-watch",
 ]
@@ -26,6 +27,7 @@ kit-diag = { path = "crates/kit-diag" }
 kit-oracle = { path = "crates/kit-oracle" }
 kit-pack = { path = "crates/kit-pack" }
 kit-settings = { path = "crates/kit-settings" }
+kit-tiled = { path = "crates/kit-tiled" }
 kit-viewport = { path = "crates/kit-viewport" }
 kit-watch = { path = "crates/kit-watch" }
 semver = { version = "1.0.28", features = ["serde"] }
