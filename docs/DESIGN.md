@@ -369,8 +369,12 @@ matrix below is rendered from
   consumer's v1 migration keeps a listed name that no discovered pack
   has: an id stays the root override or an enabled entry, for the
   resolver to report (`UnknownRoot`, a stale entry) or to match once the
-  pack is back, and a path becomes an extra place to scan. Only a blank
-  name, a repeat or a discovered root out of place is refused.
+  pack is back. A path after the first entry becomes an extra place to
+  scan. If the first entry is a directory that discovery cannot identify,
+  the migration reports `UnresolvedPack` at that entry. The store uses
+  session defaults and leaves the file locked in place. Opening it after
+  the root returns retries the migration. Blank names, repeats and
+  misplaced roots are invalid.
 - **Incomplete discovery.** Pass `cx.incomplete(reason)` to `Store::open`
   or `load` when a pack scan failed. A migration then applies only in
   memory. Even an unrelated option edit cannot save a partial pack list.

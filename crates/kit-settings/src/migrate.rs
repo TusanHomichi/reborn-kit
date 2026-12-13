@@ -92,6 +92,12 @@ impl MigrationContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MigrationError {
+    /// The file names a pack that the migration must identify before it
+    /// can select a root. Keep the legacy file in place for another scan.
+    UnresolvedPack {
+        /// Where the legacy file names the pack.
+        pointer: JsonPointer,
+    },
     /// A value is valid JSON of the right type but meaningless.
     Invalid {
         /// Where.

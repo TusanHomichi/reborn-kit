@@ -367,7 +367,19 @@ fn load_file<G: GameSettings>(path: &Path, input: &MigrationInput<'_>) -> Loaded
                 None,
                 Vec::new(),
             ),
-            None => damaged(path, Damage::Migration(e)),
+            None => match &e {
+                // Even a scan that opened every directory can miss a
+                // required pack, for example on a disconnected drive.
+                MigrationError::UnresolvedPack { pointer } => locked(
+                    LockReason::IncompleteContext {
+                        reason: format!("missing pack at {pointer}"),
+                        error: Some(e),
+                    },
+                    None,
+                    Vec::new(),
+                ),
+                MigrationError::Invalid { .. } => damaged(path, Damage::Migration(e)),
+            },
         },
         Err(RunError::TooOld { found, oldest }) => {
             locked(LockReason::TooOld { found, oldest }, None, Vec::new())
