@@ -21,6 +21,7 @@ name = "reborn-kit"
 
 [workspace.dependencies]
 kit-diag = { path = "crates/kit-diag" }
+kit-oracle = { path = "crates/kit-oracle" }
 kit-pack = { path = "crates/kit-pack" }
 kit-settings = { path = "crates/kit-settings" }
 semver = { version = "1.0.28", features = ["serde"] }
