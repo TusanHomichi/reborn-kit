@@ -434,8 +434,10 @@ matrix below is rendered from
 - **Decoding and serde shapes.** `kit_diag::decode` is strict and
   `decode_lenient` reports what it skips, wherever serde hands a value to
   the decoder: structs, externally tagged enums (struct variants
-  included) and adjacently tagged enums whose tag comes first. serde
-  buffers internally tagged and untagged enums, `#[serde(flatten)]` and
+  included) and adjacently tagged enums whose tag comes first. In both
+  modes a struct with named fields needs a JSON object. A tuple struct
+  still reads a JSON array, as do vectors and fixed-size arrays.
+  Serde buffers internally tagged and untagged enums, \`#[serde(flatten)]\` and
   adjacently tagged content before its tag into its own content type, and
   replays them without the decoder: an unknown field there is dropped in
   either mode, unreported, and a type error loses its location. Kit-facing
