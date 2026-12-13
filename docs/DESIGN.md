@@ -192,7 +192,9 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   belongs to the composed table, not to one file, so schemas leave it
   out. A byte budget (`Budget`) sums strings across its parts: each part
   names a table and a path of fields from a row, walking through nested
-  tables, lists and sets, and adds a per-string overhead. Its tables are
+  tables, lists and sets, and adds a per-string overhead. In a slot-typed
+  table the path must reach strings in every slot class. Classes can use
+  different character sets and string lengths. Its tables are
   named, and named tables live in eager documents (`LazyNamedTable`), so
   every budget is checked once every eager document composed.
 - **A game's own rules.** `LoadOptions::rules` holds the checks a spec

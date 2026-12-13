@@ -296,11 +296,7 @@ pub(crate) fn validate_spec_with(
                     problem: SpecProblem::BadTableName,
                 });
             };
-            let leaf = match &loc.ty.rows {
-                Rows::Uniform(row) => measured(row, &part.path),
-                Rows::BySlot(_) => None,
-            };
-            if !matches!(leaf, Some(Ty::Str { .. })) {
+            if !measure_rows(&loc.ty.rows, &part.path) {
                 let mut at = vec![b.name.clone(), part.table.clone()];
                 at.extend(part.path.iter().cloned());
                 return Err(SpecError {
@@ -313,26 +309,30 @@ pub(crate) fn validate_spec_with(
     Ok(())
 }
 
-/// The type a budget measures at `path` from a row of type `row`: struct
-/// fields by name, through nullable values, nested tables (uniform rows),
-/// lists and sets.
-fn measured<'t>(row: &'t Ty, path: &[String]) -> Option<&'t Ty> {
-    fn through(ty: &Ty) -> Option<&Ty> {
-        match ty {
-            Ty::Nullable(inner) | Ty::Set(inner) | Ty::List { item: inner, .. } => through(inner),
-            Ty::Table(t) => match &t.rows {
-                Rows::Uniform(row) => through(row),
-                Rows::BySlot(_) => None,
-            },
-            ty => Some(ty),
+/// A budget follows the same path through every row. The slots may
+/// differ in other fields or use different limits on the strings.
+fn measure_rows(rows: &Rows, path: &[String]) -> bool {
+    match rows {
+        Rows::Uniform(row) => measures_strings(row, path),
+        Rows::BySlot(classes) => classes.iter().all(|slot| measures_strings(&slot.row, path)),
+    }
+}
+
+/// Follow the containers that the value walker in `constraints` visits.
+fn measures_strings(ty: &Ty, path: &[String]) -> bool {
+    match ty {
+        Ty::Nullable(inner) | Ty::Set(inner) | Ty::List { item: inner, .. } => {
+            measures_strings(inner, path)
         }
+        Ty::Table(table) => measure_rows(&table.rows, path),
+        Ty::Struct(st) => path.split_first().is_some_and(|(field, rest)| {
+            st.fields
+                .get(field)
+                .is_some_and(|f| measures_strings(&f.ty, rest))
+        }),
+        Ty::Str { .. } => path.is_empty(),
+        _ => false,
     }
-    let mut ty = through(row)?;
-    for field in path {
-        let Ty::Struct(st) = ty else { return None };
-        ty = through(&st.fields.get(field)?.ty)?;
-    }
-    Some(ty)
 }
 
 fn count_names(spec: &PackSpec, count: &mut usize) {
