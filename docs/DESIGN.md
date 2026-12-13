@@ -9,7 +9,7 @@ the map and the reasons.
 | Crate | Owns | Depends on |
 |---|---|---|
 | `kit-diag` | Spanned JSON (duplicate members rejected, one leading byte-order mark dropped), JSON Pointers, located diagnostics, closest-match hints, strict and lenient decoding | serde, serde_json |
-| `kit-oracle` | RGB24 frame checks and per-frame receipts | serde, schemars, sha2 |
+| `kit-oracle` | Host interfaces, input replay, RGB24 checks and frame receipts | serde, schemars, sha2 |
 | `kit-pack` | The patch engine, pack manifests, sources and discovery, the content spec, the loader, shorthand codecs, the resolver, save isolation, the shareability guard | `kit-diag`, semver |
 | `kit-settings` | One versioned `settings.json`, typed migrations, fail-closed persistence | `kit-diag`, `kit-pack` (ids and mod entries) |
 | `kit-test-consumers` | Three differently shaped games written against public API only (never shipped) | `kit-diag`, `kit-pack`, `kit-settings` |
@@ -18,6 +18,27 @@ Nothing in a kit crate names a game. A game supplies a type model
 (`PackSpec`), a placement (`ContentSpec`), a manifest extension
 (`GameExt`), optional shorthand codecs, a presentation policy for saves,
 and a settings block with its migration chain.
+
+## Replay clocks
+
+An `EmulatorBackend` names its producer and the boundary where each advance
+stops. Adapters define held inputs, boot conditions, byte order and the
+conversion to RGB24. A tool can require access to work RAM, live save RAM,
+fixture writes, video, device snapshots or a trace independently. Each
+capability is a trait, so a tool cannot silently accept an unavailable read.
+
+The caller establishes the two starting points. For a clock based on a
+counter, read the counter at its original width. A repeated value holds the
+same input for another boundary. An increment consumes it, including a wrap.
+A jump or a stall past the supplied limit stops verification. Use
+`by_boundary` only when every host boundary consumes one input. Each side
+can follow a different rule. The observer sees the ordinal and both absolute
+frame numbers. It owns the state projection, masks and comparison policy.
+
+Use `run_with_setup` to apply fixture writes once before either host sees
+an input and to drain traces after both consume it. Hooks must leave both
+clocks unchanged. On any failure discard the pair or establish fresh
+anchors. A successful replay says nothing about unobserved frames.
 
 ## Frame verification
 

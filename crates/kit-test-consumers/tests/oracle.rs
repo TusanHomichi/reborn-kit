@@ -57,3 +57,132 @@ fn the_reader_can_verify_the_full_recording_before_comparing_a_crop() {
     );
     assert_eq!(image.rmse(inside, crop).unwrap(), (1.0_f64 / 6.0).sqrt());
 }
+
+mod replay {
+    use kit_oracle::backend::{EmulatorBackend, Identity, Video, WorkRam};
+    use kit_oracle::lockstep::{Position, RunError, by_boundary, by_counter, run};
+    use kit_oracle::{FrameReceipt, Rgb24};
+    use std::num::NonZeroU32;
+
+    // An independent recording includes a repeated frame between inputs.
+    // The sample's first byte is the device clock, not the tape ordinal.
+    struct Recording {
+        index: usize,
+        samples: [(u8, [u8; 6]); 4],
+    }
+
+    impl EmulatorBackend for Recording {
+        type Input = [u8; 2];
+        type Error = &'static str;
+        fn identity(&self) -> Identity<'_> {
+            Identity {
+                producer: "recording v1",
+                boundary: "after transfer",
+            }
+        }
+        fn host_frame(&self) -> u64 {
+            self.index as u64
+        }
+        fn advance(&mut self, _: &Self::Input) -> Result<(), Self::Error> {
+            if self.index + 1 >= self.samples.len() {
+                return Err("recording ended");
+            }
+            self.index += 1;
+            Ok(())
+        }
+    }
+
+    impl WorkRam for Recording {
+        fn work_ram(&self, out: &mut Vec<u8>) -> Result<(), Self::Error> {
+            out.clear();
+            out.push(self.samples[self.index].0);
+            Ok(())
+        }
+    }
+
+    impl Video for Recording {
+        fn video(&self) -> Result<Rgb24<'_>, Self::Error> {
+            Rgb24::new(2, 1, &self.samples[self.index].1).map_err(|_| "invalid recording")
+        }
+    }
+
+    #[derive(Default)]
+    struct Display {
+        frame: u64,
+        pixels: [u8; 6],
+    }
+
+    impl EmulatorBackend for Display {
+        type Input = [u8; 2];
+        type Error = &'static str;
+        fn identity(&self) -> Identity<'_> {
+            Identity {
+                producer: "display v1",
+                boundary: "after draw",
+            }
+        }
+        fn host_frame(&self) -> u64 {
+            self.frame
+        }
+        fn advance(&mut self, input: &Self::Input) -> Result<(), Self::Error> {
+            self.pixels[..3].fill(input[0]);
+            self.pixels[3..].fill(input[1]);
+            self.frame += 1;
+            Ok(())
+        }
+    }
+
+    impl Video for Display {
+        fn video(&self) -> Result<Rgb24<'_>, Self::Error> {
+            Rgb24::new(2, 1, &self.pixels).map_err(|_| "invalid display")
+        }
+    }
+
+    #[test]
+    fn comparison_names_both_host_frames_and_the_first_wrong_pixel() {
+        let mut recording = Recording {
+            index: 0,
+            samples: [
+                (254, [0; 6]),
+                (255, [2, 2, 2, 3, 3, 3]),
+                (255, [2, 2, 2, 3, 3, 3]),
+                (0, [4, 4, 4, 5, 5, 5]),
+            ],
+        };
+        let mut display = Display::default();
+        let mut pins = Vec::new();
+        let mut ram = Vec::new();
+        let outcome = run(
+            by_counter(&mut recording, |r| {
+                r.work_ram(&mut ram)?;
+                Ok(ram[0].into())
+            }),
+            by_boundary(&mut display),
+            [[2, 3], [4, 6]],
+            NonZeroU32::new(2).unwrap(),
+            |point, r, d| {
+                let frame = r.video().unwrap();
+                pins.push(FrameReceipt::capture(point.reference, frame).unwrap());
+                let image = d.video().unwrap();
+                if let Some(pixel) = frame.first_mismatch(image, frame.bounds()).unwrap() {
+                    return Err((pixel.x, pixel.y));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(
+            outcome,
+            Err(RunError::Observation(
+                Position {
+                    input: 2,
+                    reference: 3,
+                    candidate: 2
+                },
+                (1, 0)
+            ))
+        );
+        assert_eq!(pins.len(), 2);
+        pins[1].verify(3, recording.video().unwrap()).unwrap();
+        assert!(pins[1].verify(3, display.video().unwrap()).is_err());
+    }
+}

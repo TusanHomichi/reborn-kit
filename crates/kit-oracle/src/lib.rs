@@ -1,4 +1,4 @@
-//! Pixel checks shared by independent verification tools.
+//! Emulator clocks and pixel checks for independent verification tools.
 //!
 //! The caller decodes the image, chooses the native resolution and aligns
 //! the clocks. An [`Rgb24`] borrows a full, tightly packed frame with no
@@ -12,6 +12,8 @@
 
 use std::fmt;
 
+pub mod backend;
+pub mod lockstep;
 mod receipt;
 pub use receipt::{FrameReceipt, sha256};
 
