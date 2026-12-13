@@ -2,6 +2,11 @@
 
 ## What the suites prove
 
+- **Hot reload path filtering** (`kit-watch/tests/watch.rs`, `parity.rs`
+  and `kit-test-consumers/tests/watch.rs`) checks shared ignore rules,
+  client-specific filename exclusions, non-UTF-8 paths, root-relative
+  filtering beneath ignored ancestors, atomic renames and outside-root
+  paths against independent reference policies and property invariants.
 - **Viewport sizing** (`kit-viewport/tests/viewport.rs`, `parity.rs` and
   `kit-test-consumers/tests/viewport.rs`) checks integer and continuous
   scaling against independent calculations. Cases include adjacent floats
