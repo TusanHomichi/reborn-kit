@@ -474,12 +474,23 @@ dependencies = [
  "kit-oracle",
  "kit-pack",
  "kit-settings",
+ "kit-tiled",
  "kit-viewport",
  "kit-watch",
  "semver",
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "kit-tiled"
+version = "0.4.0"
+dependencies = [
+ "allocation-counter",
+ "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
