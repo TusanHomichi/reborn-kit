@@ -124,18 +124,18 @@ pub fn prop_bool(name: impl Into<String>, value: bool) -> TiledProperty {
 pub enum PropertyError {
     /// More than one property with the requested name was present.
     Duplicate,
-    /// The property value did not match the expected JSON type.
-    WrongType {
-        /// Expected JSON value kind (`"string"` or `"bool"`).
-        expected: &'static str,
-    },
+    /// The named value is present but is not a JSON string.
+    ExpectedString,
+    /// The named value is present but is not a JSON boolean.
+    ExpectedBool,
 }
 
 impl fmt::Display for PropertyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Duplicate => f.write_str("duplicate property"),
-            Self::WrongType { expected } => write!(f, "expected {expected} value"),
+            Self::ExpectedString => f.write_str("expected string value"),
+            Self::ExpectedBool => f.write_str("expected bool value"),
         }
     }
 }
@@ -173,7 +173,7 @@ pub fn get_str_prop<'a>(
     prop.value
         .as_str()
         .map(Some)
-        .ok_or(PropertyError::WrongType { expected: "string" })
+        .ok_or(PropertyError::ExpectedString)
 }
 
 /// Looks up a unique boolean property named `name`.
@@ -186,7 +186,7 @@ pub fn get_bool_prop(props: &[TiledProperty], name: &str) -> Result<Option<bool>
     prop.value
         .as_bool()
         .map(Some)
-        .ok_or(PropertyError::WrongType { expected: "bool" })
+        .ok_or(PropertyError::ExpectedBool)
 }
 
 /// Tile layer GID payload as either a JSON integer array or an encoded string

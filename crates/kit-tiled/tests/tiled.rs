@@ -104,19 +104,19 @@ fn property_lookups_reject_duplicates_before_type_mismatch() {
 
     assert_eq!(
         get_str_prop(&props, "enabled"),
-        Err(PropertyError::WrongType { expected: "string" })
+        Err(PropertyError::ExpectedString)
     );
     assert_eq!(
         get_str_prop(&props, "count"),
-        Err(PropertyError::WrongType { expected: "string" })
+        Err(PropertyError::ExpectedString)
     );
     assert_eq!(
         get_bool_prop(&props, "name"),
-        Err(PropertyError::WrongType { expected: "bool" })
+        Err(PropertyError::ExpectedBool)
     );
     assert_eq!(
         get_bool_prop(&props, "count"),
-        Err(PropertyError::WrongType { expected: "bool" })
+        Err(PropertyError::ExpectedBool)
     );
 
     assert_eq!(find_prop(&props, "dup_adj"), Err(PropertyError::Duplicate));

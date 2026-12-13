@@ -260,7 +260,7 @@ fn property_lookup_matches_independent_linear_scan_oracle() {
                     .value
                     .as_str()
                     .map(Some)
-                    .ok_or(PropertyError::WrongType { expected: "string" }),
+                    .ok_or(PropertyError::ExpectedString),
             });
             assert_eq!(get_str_prop(props, key), expected_str);
 
@@ -270,7 +270,7 @@ fn property_lookup_matches_independent_linear_scan_oracle() {
                     .value
                     .as_bool()
                     .map(Some)
-                    .ok_or(PropertyError::WrongType { expected: "bool" }),
+                    .ok_or(PropertyError::ExpectedBool),
             });
             assert_eq!(get_bool_prop(props, key), expected_bool);
         }
