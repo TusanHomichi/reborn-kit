@@ -5,6 +5,7 @@ members = [
   "crates/kit-pack",
   "crates/kit-settings",
   "crates/kit-test-consumers",
+  "crates/kit-viewport",
 ]
 resolver = "3"
 
@@ -24,6 +25,7 @@ kit-diag = { path = "crates/kit-diag" }
 kit-oracle = { path = "crates/kit-oracle" }
 kit-pack = { path = "crates/kit-pack" }
 kit-settings = { path = "crates/kit-settings" }
+kit-viewport = { path = "crates/kit-viewport" }
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.151"
