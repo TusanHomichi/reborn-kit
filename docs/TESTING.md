@@ -2,6 +2,11 @@
 
 ## What the suites prove
 
+- **Clocked replay** (`kit-oracle/tests/lockstep.rs`) pairs synthetic hosts
+  with independently generated lag schedules. Assertions cover wrapping,
+  stalls, missing inputs, clock jumps, failed reads, one-time setup and
+  early termination. The consumer test in `kit-test-consumers/tests/oracle.rs`
+  locates a changed pixel across two different host frame counts.
 - **Frame checks** (`kit-oracle/tests/frames.rs`): region comparisons agree
   with an independent walk over complete synthetic images. Wrong sizes,
   empty crops, overflowing coordinates, shifted sample numbers and altered

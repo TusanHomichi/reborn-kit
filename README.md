@@ -8,7 +8,7 @@ diagnostic, or persistence logic.
 ## Workspace layout
 
 - `crates/kit-diag`: spanned JSON parser (duplicate members rejected), JSON Pointers, source-located diagnostics, closest-match hints, strict and lenient decoding.
-- `crates/kit-oracle`: borrowed RGB24 frames, exact region comparisons and SHA-256 frame receipts for verification tools.
+- `crates/kit-oracle`: input replay across independent clocks, exact RGB24 region comparisons and SHA-256 frame receipts.
 - `crates/kit-pack`: one patch engine (`diff`/`apply` with tested laws, opt-in provenance, Draft 2020-12 schemas), `mod.json` manifests, pack sources and discovery, the content spec and its single loader (lazy documents, hot reload, located errors), shorthand codecs, the load-order resolver, save isolation and the shareability guard.
 - `crates/kit-settings`: one versioned `settings.json`, typed migrations, a compile-time write lock, fail-closed loading and atomic saves.
 - `crates/kit-test-consumers`: three differently shaped games written against the public API only, proving the seams (never shipped).

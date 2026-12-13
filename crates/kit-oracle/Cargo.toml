@@ -1,6 +1,6 @@
 [package]
 name = "kit-oracle"
-description = "Checked RGB24 frame comparisons and SHA-256 frame receipts."
+description = "Clocked input replay, RGB24 comparisons and SHA-256 frame receipts."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
