@@ -320,26 +320,46 @@ fn every_layout_mistake_is_collected_not_just_the_first() {
         &mut sources,
     )
     .unwrap_err();
-    let kinds: Vec<String> = report
-        .errors
-        .iter()
-        .map(|e| {
-            format!("{:?}", e.kind)
-                .split([' ', '(', '{'])
-                .next()
-                .unwrap()
-                .to_owned()
-        })
-        .collect();
-    assert_eq!(
-        kinds,
-        [
-            "MissingHostCapability",
-            "DocumentAsAsset",
-            "UnknownPatchTarget",
-            "UnexpectedFile"
-        ]
+    let kinds: Vec<_> = report.errors.iter().map(|e| e.kind.as_ref()).collect();
+    use KitPackErrorKind as Kind;
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [
+                Kind::MissingHostCapability { .. },
+                Kind::DocumentAsAsset { .. },
+                Kind::UnknownPatchTarget { .. },
+                Kind::UnexpectedFile { .. }
+            ]
+        ),
+        "{kinds:?}"
     );
+    let rendered = report.render(&sources);
+    for (error, path) in report.errors[1..].iter().zip([
+        "assets/data/items.json",
+        "patches/data/nothing.json",
+        "readme.txt",
+    ]) {
+        let at = error
+            .at
+            .as_ref()
+            .unwrap_or_else(|| panic!("no location for {path}"));
+        let file = sources.file(at.file).unwrap();
+        assert_eq!(file.source_label, "messy");
+        assert_eq!(file.path, path);
+        assert!(file.text.is_empty());
+        assert_eq!(at.span, kit_diag::Span::default());
+        assert_eq!(at.pointer, kit_diag::JsonPointer::root());
+        assert!(
+            rendered.contains(&format!("messy/{path}:1:1")),
+            "{rendered}"
+        );
+        assert!(
+            !sources
+                .parse_counts()
+                .contains_key(&("messy".into(), path.into()))
+        );
+    }
     assert!(
         report
             .errors
