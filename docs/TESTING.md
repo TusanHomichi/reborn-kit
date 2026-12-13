@@ -2,6 +2,11 @@
 
 ## What the suites prove
 
+- **Frame checks** (`kit-oracle/tests/frames.rs`): region comparisons agree
+  with an independent walk over complete synthetic images. Wrong sizes,
+  empty crops, overflowing coordinates, shifted sample numbers and altered
+  channels fail. A known SHA-256 vector fixes the wire bytes. A separate
+  schema validator and the receipt reader check malformed records.
 - **Engine laws** (`kit-pack/tests/laws.rs`, `fuzz_nopanic.rs`): over
   generated packs, apply∘diff is the identity, composition is
   deterministic and independent edits commute or conflict; the byte and

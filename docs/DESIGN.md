@@ -1,6 +1,6 @@
 # Design
 
-reborn-kit v0.3: what each crate owns, the decisions behind it, and what is
+reborn-kit v0.4: what each crate owns, the decisions behind it, and what is
 left for the first games to adopt it. The code is the reference; this page is
 the map and the reasons.
 
@@ -9,14 +9,30 @@ the map and the reasons.
 | Crate | Owns | Depends on |
 |---|---|---|
 | `kit-diag` | Spanned JSON (duplicate members rejected, one leading byte-order mark dropped), JSON Pointers, located diagnostics, closest-match hints, strict and lenient decoding | serde, serde_json |
+| `kit-oracle` | RGB24 frame checks and per-frame receipts | serde, schemars, sha2 |
 | `kit-pack` | The patch engine, pack manifests, sources and discovery, the content spec, the loader, shorthand codecs, the resolver, save isolation, the shareability guard | `kit-diag`, semver |
 | `kit-settings` | One versioned `settings.json`, typed migrations, fail-closed persistence | `kit-diag`, `kit-pack` (ids and mod entries) |
-| `kit-test-consumers` | Three differently shaped games written against public API only (never shipped) | all three |
+| `kit-test-consumers` | Three differently shaped games written against public API only (never shipped) | `kit-diag`, `kit-pack`, `kit-settings` |
 
 Nothing in a kit crate names a game. A game supplies a type model
 (`PackSpec`), a placement (`ContentSpec`), a manifest extension
 (`GameExt`), optional shorthand codecs, a presentation policy for saves,
 and a settings block with its migration chain.
+
+## Frame verification
+
+`kit-oracle` accepts complete, unscaled images in row-major RGB24. The caller
+decodes its own source format, resolves screen coordinates and proves that
+the renderer covered the region before comparison. The first mismatch uses
+absolute coordinates even for a crop. Exact equality means every channel
+agrees. RMSE is a separate measurement for diagnostics.
+
+A `FrameReceipt` records a one-based `frame`, `width`, `height` and lowercase
+`sha256` of all raw RGB bytes. Check the original file pin separately when
+decoding an encoded image. The recording owns its clock, format version,
+input hashes, producer identity and allowed video modes. No emulator links
+into this workspace. The same checks work on a recorded frame and a borrowed
+buffer from a live renderer.
 
 ## One patch engine
 
