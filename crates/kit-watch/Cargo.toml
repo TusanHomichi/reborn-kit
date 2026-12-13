@@ -1,0 +1,15 @@
+[package]
+name = "kit-watch"
+description = "Dependency-free hot-reload path and path-list filtering."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

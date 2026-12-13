@@ -475,6 +475,7 @@ dependencies = [
  "kit-pack",
  "kit-settings",
  "kit-viewport",
+ "kit-watch",
  "semver",
  "serde",
  "serde_json",
@@ -483,6 +484,13 @@ dependencies = [
 
 [[package]]
 name = "kit-viewport"
+version = "0.4.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
+name = "kit-watch"
 version = "0.4.0"
 dependencies = [
  "proptest",

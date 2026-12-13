@@ -13,7 +13,8 @@ the map and the reasons.
 | `kit-pack` | The patch engine, pack manifests, sources and discovery, the content spec, the loader, shorthand codecs, the resolver, save isolation, the shareability guard | `kit-diag`, semver |
 | `kit-settings` | One versioned `settings.json`, typed migrations, fail-closed persistence | `kit-diag`, `kit-pack` (ids and mod entries) |
 | `kit-viewport` | Uniform fit scaling, pixel-aspect sizing and camera-axis clamping | none |
-| `kit-test-consumers` | Three differently shaped games written against public API only (never shipped) | `kit-diag`, `kit-pack`, `kit-settings` |
+| `kit-watch` | Hot-reload path and path-list filtering with root-relative prefix stripping | none |
+| `kit-test-consumers` | Three differently shaped games written against public API only (never shipped) | `kit-diag`, `kit-pack`, `kit-settings` and, in tests, `kit-oracle`, `kit-viewport`, `kit-watch` |
 
 Nothing in a kit crate names a game. A game supplies a type model
 (`PackSpec`), a placement (`ContentSpec`), a manifest extension
@@ -63,6 +64,21 @@ logical image to a window. The caller chooses integer scaling or a
 minimum continuous scale. `AxisClamp` centres a small map and keeps the
 view within a larger one. Each engine supplies its dimensions, chooses
 when to widen or shrink the view, and rounds its own margins.
+
+## Hot reload path filtering
+
+`kit-watch` filters paths from filesystem events. A rename triggers a
+reload if either path matters. A change event without paths lets the
+client rescan. Each client chooses which event kinds can change content
+and handles registration, debounce, reloads and any extra ignored names.
+
+Use the same root paths for watcher registration and filtering.
+`is_ignored_under` and `has_relevant_paths_under` strip the longest
+matching root before checking for editor backups and ignored directories.
+That lets a pack under `target/` reload when its files change. Paths
+outside the roots and paths that climb out through `..` get the full
+path check. The filter performs no filesystem lookups, so a deleted
+file can still trigger a reload.
 
 ## One patch engine
 
