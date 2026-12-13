@@ -1,4 +1,4 @@
-//! Every file the kit has read, addressable by [`FileId`], with parse
+//! Every registered file, addressable by [`FileId`], with parse
 //! counting so tests can prove each file is parsed exactly once.
 
 use crate::json::{FileId, JsonNode, Span};
@@ -12,7 +12,7 @@ pub struct SourceFile {
     pub source_label: String,
     /// Path inside that source.
     pub path: String,
-    /// File text (empty when it was not UTF-8).
+    /// File text (empty for path-only entries and invalid UTF-8).
     pub text: String,
 }
 
@@ -40,6 +40,23 @@ impl SourceMap {
         Self::default()
     }
 
+    /// Identify a file by name alone. An error in the layout can point
+    /// to the offending path without reading it or counting a JSON parse.
+    #[must_use]
+    pub fn register_path(&mut self, source_label: &str, path: &str) -> FileId {
+        self.register(source_label, path, String::new())
+    }
+
+    fn register(&mut self, source_label: &str, path: &str, text: String) -> FileId {
+        let file = FileId(u32::try_from(self.files.len()).unwrap_or(u32::MAX - 1));
+        self.files.push(SourceFile {
+            source_label: source_label.to_owned(),
+            path: path.to_owned(),
+            text,
+        });
+        file
+    }
+
     /// Registers `bytes` as `source_label`/`path` and parses them as JSON.
     ///
     /// One leading byte-order mark is dropped before the text is kept, so
@@ -63,14 +80,9 @@ impl SourceMap {
             .parse_counts
             .entry((source_label.to_owned(), path.to_owned()))
             .or_default() += 1;
-        let file = FileId(u32::try_from(self.files.len()).unwrap_or(u32::MAX - 1));
         let text = String::from_utf8(bytes);
         let utf8_ok = text.is_ok();
-        self.files.push(SourceFile {
-            source_label: source_label.to_owned(),
-            path: path.to_owned(),
-            text: text.unwrap_or_default(),
-        });
+        let file = self.register(source_label, path, text.unwrap_or_default());
         if !utf8_ok {
             return Err((
                 file,
@@ -122,6 +134,21 @@ impl SourceMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_only_registration_preserves_file_identity_without_a_parse() {
+        let mut map = SourceMap::new();
+        let path = map.register_path("first", "item");
+        let (parsed, _) = map.parse("second", "item", b"42".to_vec()).unwrap();
+        assert_ne!(path, parsed);
+        let file = map.file(path).unwrap();
+        assert_eq!(file.path, "item");
+        assert_eq!(file.source_label, "first");
+        assert!(file.text.is_empty());
+        assert_eq!(map.file(parsed).unwrap().text, "42");
+        assert_eq!(map.parse_counts().len(), 1);
+        assert_eq!(map.parse_counts()[&("second".into(), "item".into())], 1);
+    }
 
     #[test]
     fn counts_parses_and_keeps_failed_files() {

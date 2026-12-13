@@ -11,7 +11,7 @@ use crate::manifest::{GameExt, MANIFEST_FILE, PackId};
 use crate::provenance::Ledger;
 use crate::report::{KitPackError, KitPackErrorKind};
 use crate::source::{RelPath, read_json};
-use kit_diag::SourceMap;
+use kit_diag::{JsonPointer, Location, SourceMap, Span};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -174,7 +174,19 @@ impl Mount<'_> {
             }
             match self.file(layer, kind.is_root(), &path, pack) {
                 Ok(file) => used.push(file),
-                Err(e) => self.errors.push(e.in_pack(id)),
+                Err(mut e) => {
+                    // Classification can fail before reading this file. Keep
+                    // the physical path (including assets/ or patches/), and
+                    // preserve any more precise location from the reader.
+                    e.at.get_or_insert_with(|| Location {
+                        file: self
+                            .sources
+                            .register_path(pack.source.label(), path.as_str()),
+                        span: Span::default(),
+                        pointer: JsonPointer::root(),
+                    });
+                    self.errors.push(e.in_pack(id));
+                }
             }
         }
         if kind.is_root() {
