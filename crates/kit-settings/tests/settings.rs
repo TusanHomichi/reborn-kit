@@ -869,3 +869,72 @@ fn the_settings_schema_accepts_saved_files_and_refuses_what_decoding_refuses() {
         );
     }
 }
+
+#[test]
+fn settings_records_reject_positional_arrays_at_their_original_pointers() {
+    let schema = jsonschema::draft202012::new(&settings_schema::<Toy>()).unwrap();
+    let good = json!({
+        "format_version": 3,
+        "mods": {"root": "core", "entries": [{"id": "a", "enabled": true}]},
+        "game": {"volume": 8}
+    });
+    let d = dir();
+    let path = d.path().join("settings.json");
+    fs::write(&path, good.to_string()).unwrap();
+    assert!(schema.is_valid(&good));
+    let loaded = load::<Toy>(&path, &cx());
+    assert!(loaded.from_file);
+    assert_eq!(loaded.settings.game.volume, 8);
+    assert_eq!(loaded.settings.mods.entries.len(), 1);
+    for (pointer, value) in [
+        ("/mods", json!([])),
+        ("/mods", json!(["core"])),
+        ("/mods", json!([null, [{"id":"a","enabled":true}]])),
+        ("/game", json!([])),
+        ("/game", json!([8])),
+        ("/mods/entries/0", json!(["a", true])),
+    ] {
+        let mut bad = good.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        assert!(!schema.is_valid(&bad));
+        let wire = bad.to_string();
+        fs::write(&path, &wire).unwrap();
+        let current = load::<Toy>(&path, &cx());
+        assert!(!current.from_file, "loader accepted {wire}");
+        let [
+            Notice::Damaged {
+                damage: Damage::Layout(e),
+                kept_as,
+            },
+        ] = current.notices.as_slice()
+        else {
+            panic!(
+                "expected a layout problem for {wire}: {:?}",
+                current.notices
+            );
+        };
+        assert_eq!(e.pointer.to_string(), pointer);
+        assert!(matches!(
+            e.kind,
+            kit_diag::DecodeErrorKind::InvalidType { .. }
+        ));
+        assert_eq!(fs::read_to_string(kept_as).unwrap(), wire);
+        assert!(!path.exists());
+
+        // A newer layout uses lenient decoding. It must remain locked in
+        // place, with no fields taken from a positional record.
+        bad["format_version"] = json!(9);
+        let wire = bad.to_string();
+        fs::write(&path, &wire).unwrap();
+        let newer = load::<Toy>(&path, &cx());
+        assert!(!newer.from_file, "newer loader accepted {wire}");
+        let Persistence::Locked(reason) = newer.persistence else {
+            panic!("writable: {wire}")
+        };
+        let LockReason::NewerUnparseable { error, .. } = reason.as_ref() else {
+            panic!("{reason:?}")
+        };
+        assert_eq!(error.pointer.to_string(), pointer);
+        assert_eq!(fs::read_to_string(&path).unwrap(), wire);
+    }
+}

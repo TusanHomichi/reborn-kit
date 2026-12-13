@@ -11,6 +11,11 @@
 //! settings files that were always lenient) records every skipped pointer
 //! instead, so nothing is dropped silently.
 //!
+//! Named-field structs require JSON objects in both modes. Serde also
+//! generates positional visitors for these types, which would otherwise
+//! accept a value such as an empty array when all fields have defaults.
+//! Tuple structs and ordinary arrays keep their sequence representation.
+//!
 //! Struct variants decode like structs: unknown fields inside an externally
 //! tagged variant, or an adjacently tagged one whose tag comes first, fail
 //! when strict and are reported when lenient.
@@ -324,6 +329,12 @@ impl<'de> de::Deserializer<'de> for NodeDe<'de, '_> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, DecodeError> {
+        if matches!(self.node.kind, JsonKind::Array(_)) {
+            return Err(self.fail(de::Error::invalid_type(
+                de::Unexpected::Seq,
+                &"an object with named fields",
+            )));
+        }
         let JsonKind::Object(members) = &self.node.kind else {
             return de::Deserializer::deserialize_any(self, visitor);
         };
@@ -652,6 +663,29 @@ mod tests {
 
     fn node(text: &str) -> JsonNode {
         parse(FileId(0), text).expect("valid json")
+    }
+
+    #[test]
+    fn named_structs_reject_positional_fields_but_tuples_and_lists_keep_them() {
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Pair(u8, bool);
+        assert_eq!(decode::<Pair>(&node("[7,true]")).unwrap(), Pair(7, true));
+        assert_eq!(decode::<Vec<u8>>(&node("[1,2]")).unwrap(), [1, 2]);
+        assert_eq!(decode::<[u8; 2]>(&node("[1,2]")).unwrap(), [1, 2]);
+        for (text, pointer, span) in [
+            ("[7,{},null]", "", "[7,{},null]"),
+            (r#"{"a":1,"mode":{"slow":[4]}}"#, "/mode/slow", "[4]"),
+        ] {
+            let input = node(text);
+            for err in [
+                decode::<Loose>(&input).unwrap_err(),
+                decode_lenient::<Loose>(&input).unwrap_err(),
+            ] {
+                assert!(matches!(err.kind, DecodeErrorKind::InvalidType { .. }));
+                assert_eq!(err.pointer.to_string(), pointer);
+                assert_eq!(&text[err.origin.span.start..err.origin.span.end], span);
+            }
+        }
     }
 
     #[test]
