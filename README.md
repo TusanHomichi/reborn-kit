@@ -11,6 +11,7 @@ diagnostic, or persistence logic.
 - `crates/kit-oracle`: input replay across independent clocks, exact RGB24 region comparisons and SHA-256 frame receipts.
 - `crates/kit-pack`: one patch engine (`diff`/`apply` with tested laws, opt-in provenance, Draft 2020-12 schemas), `mod.json` manifests, pack sources and discovery, the content spec and its single loader (lazy documents, hot reload, located errors), shorthand codecs, the load-order resolver, save isolation and the shareability guard.
 - `crates/kit-settings`: one versioned `settings.json`, typed migrations, a compile-time write lock, fail-closed loading and atomic saves.
+- `crates/kit-viewport`: dependency-free viewport fit scaling, pixel-aspect sizing and camera-axis clamping.
 - `crates/kit-test-consumers`: three differently shaped games written against the public API only, proving the seams (never shipped).
 
 Design and decisions: [docs/DESIGN.md](docs/DESIGN.md). What the tests prove

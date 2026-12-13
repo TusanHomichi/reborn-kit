@@ -12,6 +12,7 @@ the map and the reasons.
 | `kit-oracle` | Host interfaces, input replay, RGB24 checks and frame receipts | serde, schemars, sha2 |
 | `kit-pack` | The patch engine, pack manifests, sources and discovery, the content spec, the loader, shorthand codecs, the resolver, save isolation, the shareability guard | `kit-diag`, semver |
 | `kit-settings` | One versioned `settings.json`, typed migrations, fail-closed persistence | `kit-diag`, `kit-pack` (ids and mod entries) |
+| `kit-viewport` | Uniform fit scaling, pixel-aspect sizing and camera-axis clamping | none |
 | `kit-test-consumers` | Three differently shaped games written against public API only (never shipped) | `kit-diag`, `kit-pack`, `kit-settings` |
 
 Nothing in a kit crate names a game. A game supplies a type model
@@ -54,6 +55,14 @@ decoding an encoded image. The recording owns its clock, format version,
 input hashes, producer identity and allowed video modes. No emulator links
 into this workspace. The same checks work on a recorded frame and a borrowed
 buffer from a live renderer.
+
+## Viewport sizing
+
+`kit-viewport` applies a horizontal pixel aspect ratio before fitting a
+logical image to a window. The caller chooses integer scaling or a
+minimum continuous scale. `AxisClamp` centres a small map and keeps the
+view within a larger one. Each engine supplies its dimensions, chooses
+when to widen or shrink the view, and rounds its own margins.
 
 ## One patch engine
 

@@ -2,6 +2,11 @@
 
 ## What the suites prove
 
+- **Viewport sizing** (`kit-viewport/tests/viewport.rs`, `parity.rs` and
+  `kit-test-consumers/tests/viewport.rs`) checks integer and continuous
+  scaling against independent calculations. Cases include adjacent floats
+  at the integer fit boundary, non-square pixels, short maps and half-pixel
+  camera positions. Each client tests its own aspect modes and margins.
 - **Clocked replay** (`kit-oracle/tests/lockstep.rs`) pairs synthetic hosts
   with independently generated lag schedules. Assertions cover wrapping,
   stalls, missing inputs, clock jumps, failed reads, one-time setup and
