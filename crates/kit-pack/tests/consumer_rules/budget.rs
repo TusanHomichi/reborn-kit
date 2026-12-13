@@ -247,3 +247,119 @@ fn two_budgets_with_the_same_display_name_have_independent_blame() {
         [Some("names"), Some("speech")]
     );
 }
+
+/// A dense table can give each slot a different row type. Both rows
+/// store a label, although their other fields and string limits differ.
+fn slots(remaining: Ty) -> TableSpec {
+    use kit_pack::ty::{Order, SlotClass};
+    let class = |slot, row| SlotClass {
+        first: slot,
+        last: slot,
+        row,
+    };
+    let first = Ty::Struct(StructTy::of(vec![("label", FieldDef::req(str_ty(12)))]));
+    TableSpec {
+        name: Some("slots".into()),
+        key: KeyTy::int(1),
+        encoding: Encoding::KeyedArray {
+            key_fields: vec![],
+            order: Order::Dense,
+        },
+        rows: Rows::BySlot(vec![class(0, first), class(1, remaining)]),
+        min_rows: 2,
+        max_rows: Some(2),
+        add: false,
+        delete: false,
+    }
+}
+
+fn slots_budget(nested: bool, last: Ty) -> PackSpec {
+    let mut table = slots(last);
+    if nested {
+        let mut inner = table.clone();
+        inner.name = None;
+        table.rows = Rows::Uniform(Ty::Table(Box::new(inner)));
+        table.min_rows = 1;
+    }
+    let mut pack = pack_spec();
+    pack.docs.retain(|name, _| name == "items");
+    *root_table(&mut pack, "items") = table;
+    pack.budgets.push(Budget {
+        name: "labels".into(),
+        parts: vec![BudgetPart::field("slots", "label", 1)],
+        max_bytes: 5,
+    });
+    pack
+}
+
+#[test]
+fn a_common_field_counts_across_slot_classes_at_either_depth() {
+    let last = Ty::Struct(StructTy::of(vec![
+        ("label", FieldDef::req(Ty::Nullable(Box::new(str_ty(8))))),
+        ("other", FieldDef::req(str_ty(24))),
+    ]));
+    for nested in [false, true] {
+        let pack = slots_budget(nested, last.clone());
+        let spec = ContentSpec::builder(pack)
+            .file("items", "items.json")
+            .build()
+            .unwrap();
+        let data = json!([{"label":"A"},{"label":"é","other":"unrelated"}]);
+        let patch = json!({"1":{"label":"éé"}});
+        let (data, patch) = if nested {
+            (json!([data]), json!({"0":patch}))
+        } else {
+            (data, patch)
+        };
+        let mut sources = SourceMap::new();
+        let root = open(
+            MemorySource::new("root")
+                .with("mod.json", manifest("base", "base", json!({})))
+                .with("items.json", data.to_string()),
+            &mut sources,
+        );
+        let change = open(
+            overlay(
+                "longer",
+                json!({}),
+                &[("patches/items.json", &patch.to_string())],
+            ),
+            &mut sources,
+        );
+        let opts = LoadOptions::default();
+        load(&spec, &[&root], &opts, &mut sources)
+            .expect("one byte + two bytes + two per-string charges");
+        let layers = [&root, &change];
+        let refusal = load(&spec, &layers, &opts, &mut sources).unwrap_err();
+        for report in [refusal, check(&spec, &layers, &opts, &mut sources)] {
+            let findings = seen(&report, &sources);
+            let [(message, writer, at)] = findings.as_slice() else {
+                panic!("{findings:?}")
+            };
+            assert_eq!(message, "budget `labels` needs 7 bytes, over its 5");
+            assert_eq!(writer.as_deref(), Some("longer"));
+            assert!(
+                at.as_deref()
+                    .unwrap()
+                    .starts_with("longer/patches/items.json:"),
+                "{findings:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn budget_paths_must_measure_strings_in_every_slot_class() {
+    for nested in [false, true] {
+        for row in [
+            Ty::Struct(StructTy::of(vec![("elsewhere", FieldDef::req(str_ty(8)))])),
+            Ty::Struct(StructTy::of(vec![("label", FieldDef::req(Ty::Bool))])),
+            str_ty(12),
+        ] {
+            let error =
+                validate_spec(&slots_budget(nested, row)).expect_err("missing or non-string leaf");
+            assert_eq!(error.problem, SpecProblem::BadBudget);
+            assert_eq!(error.at, ["labels", "slots", "label"]);
+        }
+    }
+}
