@@ -310,7 +310,7 @@ pub enum RowState {
 /// One row of the mod manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanRow {
-    /// Pack id (absent for invalid candidates).
+    /// Pack id when known, including an invalid candidate’s readable id.
     pub id: Option<PackId>,
     /// Where it was found.
     pub source: String,
@@ -318,7 +318,8 @@ pub struct PlanRow {
     pub version: Option<Version>,
     /// Kind, when known.
     pub kind: Option<PackKind>,
-    /// Whether the entry is enabled.
+    /// Whether the entry is enabled. Every invalid copy of an id shows
+    /// that entry's flag, or false if there is no corresponding entry.
     pub enabled: bool,
     /// State to display.
     pub state: RowState,
