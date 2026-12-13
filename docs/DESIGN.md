@@ -300,9 +300,10 @@ entries keep their slots and their rules are ignored.
 - **A broken pack is isolated.** A candidate whose `mod.json` fails never
   loads and never blocks the others; it is listed in `plan.invalid` and as
   an `Invalid` row. When the manifest's `id` member alone is a valid id,
-  the player's entry for it keeps its flag and place (fixing the pack
-  restores it), and a pack requiring it is missing it as `invalid`. A
-  broken copy of a valid pack does not shadow it. Saves follow what loads
+  the player's entry for it keeps its flag and place, and a pack requiring
+  it is missing it as `invalid`. Every broken copy displays the enabled flag
+  of that entry. A row without an entry shows disabled. A broken copy of
+  a valid pack does not shadow it. Saves follow what loads
   ([`save_plan`](#packs)), so a broken total conversion's saves are never
   opened under the base.
 - **A missing root is one error.** A default root that is not among the

@@ -527,9 +527,13 @@ fn rows(
         });
     }
     let mut listed = BTreeSet::new();
+    let mut enabled_claims = BTreeSet::new();
     // A plan's entries are the draft until an order is found.
     for entry in &plan.entries {
         let (id, enabled) = (entry.id.clone(), entry.enabled);
+        if enabled && broken.contains_key(&id) {
+            enabled_claims.insert(&entry.id);
+        }
         let first = by_id.get(&id).and_then(|l| l.first());
         if first.is_none()
             && let Some(&ix) = broken.get(&id)
@@ -584,7 +588,7 @@ fn rows(
                 source: p.source.clone(),
                 version: None,
                 kind: None,
-                enabled: true,
+                enabled: p.id.as_ref().is_some_and(|id| enabled_claims.contains(id)),
                 state: RowState::Invalid,
             });
         }

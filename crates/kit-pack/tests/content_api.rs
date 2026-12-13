@@ -584,3 +584,44 @@ fn optional_packs_skip_only_absent_paths_and_report_broken_links() {
     let entries = discover::<TestExt>(&[place], &[], &mut SourceMap::new());
     assert!(matches!(entries.as_slice(), [DiscoveryEntry::Pack(_)]));
 }
+
+#[test]
+fn broken_explicit_pack_keeps_its_diagnostic_when_the_parent_is_also_scanned() {
+    let temp = tempfile::tempdir().unwrap();
+    let bare = temp.path().join("a-bare");
+    let other = temp.path().join("b-bare");
+    std::fs::create_dir(&bare).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let folder = ScanPath::Folder(temp.path().to_owned());
+    let named = ScanPath::Pack(temp.path().join("b-bare/../a-bare"));
+    for input in [
+        vec![folder.clone(), named.clone(), named.clone()],
+        vec![named.clone(), folder.clone(), named.clone()],
+    ] {
+        let found = discover::<TestExt>(&input, &[], &mut SourceMap::new());
+        assert_eq!(found.len(), 2);
+        let DiscoveryEntry::Invalid {
+            id: None,
+            label,
+            error,
+        } = &found[0]
+        else {
+            panic!("missing diagnostic for the explicitly selected pack")
+        };
+        assert_eq!(
+            std::path::Path::new(label).canonicalize().unwrap(),
+            bare.canonicalize().unwrap()
+        );
+        assert!(matches!(&*error.kind, KitPackErrorKind::MissingManifest));
+        assert!(
+            matches!(&found[1],DiscoveryEntry::Ignored{label,..} if label==&other.display().to_string())
+        );
+    }
+    let folder_only = discover::<TestExt>(&[folder], &[], &mut SourceMap::new());
+    assert_eq!(folder_only.len(), 2);
+    assert!(
+        folder_only
+            .iter()
+            .all(|e| matches!(e, DiscoveryEntry::Ignored { .. }))
+    );
+}

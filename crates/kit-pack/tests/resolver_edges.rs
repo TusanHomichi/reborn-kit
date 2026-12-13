@@ -395,3 +395,78 @@ fn plan_errors_print_what_is_wrong_and_kinds_print_as_written() {
         assert_eq!(kind.to_string(), kind.as_str());
     }
 }
+
+#[test]
+fn broken_copies_reflect_the_players_setting_for_that_id() {
+    let base = M::base().0;
+    for strategy in BOTH {
+        for (settings, expected) in [("", false), ("~b", false), ("b", true)] {
+            let candidates = [
+                broken("mods/b1", "b"),
+                broken("mods/b2", "b"),
+                broken("mods/other", "other"),
+                Candidate::Invalid {
+                    source: "mods/anonymous".into(),
+                    id: None,
+                    error: KitPackError::new(KitPackErrorKind::MissingManifest, None),
+                },
+            ];
+            let entries = saved(settings);
+            let plan = resolve(
+                &ResolveInput {
+                    roots: std::slice::from_ref(&base),
+                    default_root: Some(&base.id),
+                    candidates: &candidates,
+                    entries: &entries,
+                },
+                strategy,
+            );
+            assert_eq!(plan.entries, entries);
+            assert_eq!(plan.load_order, std::slice::from_ref(&base.id));
+            let actual: Vec<_> = plan
+                .rows
+                .iter()
+                .filter(|row| row.state == RowState::Invalid)
+                .map(|row| (row.source.as_str(), row.enabled))
+                .collect();
+            assert_eq!(
+                actual,
+                [
+                    ("mods/b1", expected),
+                    ("mods/b2", expected),
+                    ("mods/other", false),
+                    ("mods/anonymous", false)
+                ],
+                "{strategy:?} {settings}"
+            );
+        }
+    }
+}
+
+#[test]
+fn broken_copies_share_the_valid_candidates_flag_without_displacing_it() {
+    let base = M::base().0;
+    for strategy in BOTH {
+        for (settings, expected) in [("", true), ("~b", false), ("b", true)] {
+            let candidates = [broken("bad", "b"), Candidate::Valid(M::overlay("b").0)];
+            let entries = saved(settings);
+            let plan = resolve(
+                &ResolveInput {
+                    roots: std::slice::from_ref(&base),
+                    default_root: Some(&base.id),
+                    candidates: &candidates,
+                    entries: &entries,
+                },
+                strategy,
+            );
+            assert_eq!(plan.status, PlanStatus::Ready);
+            assert_eq!(plan.entries, saved(if expected { "b" } else { "~b" }));
+            assert_eq!(plan.load_order.contains(&id("b")), expected);
+            let broken = plan.rows.iter().find(|r| r.source == "bad").unwrap();
+            assert_eq!(
+                (broken.state, broken.enabled),
+                (RowState::Invalid, expected)
+            );
+        }
+    }
+}

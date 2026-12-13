@@ -16,7 +16,7 @@ use crate::source::{
     ContainerFormat, DirectorySource, PackSource, SourceError, SourceErrorKind, read_json,
 };
 use kit_diag::{FileId, JsonNode, SourceMap};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -200,14 +200,16 @@ pub fn discover_mods<Ext: GameExt>(
 /// that one pack. A place that cannot be read is an
 /// [`DiscoveryEntry::Invalid`] row like a broken pack, so one bad place
 /// never hides the others. A pack reached from two places (a pack path
-/// inside a scanned folder) is one candidate, at its first place.
+/// inside a scanned folder) is one candidate, at its first place. Naming a
+/// directory explicitly requires its descriptor even if a folder scan
+/// would ignore the directory.
 pub fn discover<Ext: GameExt>(
     paths: &[ScanPath],
     containers: &[&dyn ContainerFormat],
     sources: &mut SourceMap,
 ) -> Vec<DiscoveryEntry<Ext>> {
     let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen = BTreeMap::new();
     for place in paths {
         let (found, named) = match place {
             ScanPath::Folder(dir) => (listing(dir), false),
@@ -234,7 +236,22 @@ pub fn discover<Ext: GameExt>(
             // Listed a moment ago, so it resolves; the literal path is
             // the identity of one that vanished since.
             let same = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if seen.insert(same) {
+            if let Some(&index) = seen.get(&same) {
+                // A folder listing ignores ordinary directories. An explicit
+                // request for one still needs the missing-manifest diagnostic.
+                if named
+                    && matches!(
+                        out[index],
+                        DiscoveryEntry::Ignored {
+                            reason: IgnoredReason::NoDescriptor,
+                            ..
+                        }
+                    )
+                {
+                    out[index] = candidate(&path, containers, sources, true);
+                }
+            } else {
+                seen.insert(same, out.len());
                 out.push(candidate(&path, containers, sources, named));
             }
         }
