@@ -18,11 +18,12 @@
 //!
 //! A record or set element counts as present when no earlier write
 //! decided it (the base alone does), or when the latest earlier write was
-//! at exactly its path and proved it exists: an addition, or an edit or
-//! whole replacement of that record (both fail on an absent one). A
-//! removal of something present is recorded; what an earlier pack removed,
-//! or what a write above it replaced wholesale, is left out, because only
-//! composition knows whether it is still there. Shorthand expansions are
+//! at exactly its path and proved it exists. Adding a record or set
+//! element counts, as does replacing the record itself. Setting a field
+//! inside the record writes only the descendant path. Record removals
+//! of elements known to be present. After an earlier removal or a whole
+//! replacement above this path, only composition can say whether the
+//! element is still there. Shorthand expansions are
 //! left out too (the loader expands them against the record).
 //!
 //! The same presence rule finds one error before the base is read: adding
@@ -95,7 +96,8 @@ impl<'p> Walk<'p, '_> {
 
     /// Whether the record or element at the current path is present as
     /// far as the base alone decides: no earlier write here or above, or
-    /// the latest one proved it exists (see the module notes). A removal
+    /// the latest one at or above this path wrote it directly and proved it
+    /// exists (see the module notes). A removal
     /// of something absent fails or is a redundant delete when composed,
     /// never a write.
     fn present(&self) -> bool {

@@ -9,7 +9,7 @@ use crate::key::{Atom, Key};
 use crate::node::{Node, Table};
 use crate::num::{FloatPolicy, FloatWidth};
 use crate::provenance::Ledger;
-use crate::ty::{PackSpec, TableLoc, Ty, named_tables};
+use crate::ty::{BudgetPart, PackSpec, TableLoc, Ty, named_tables};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -119,10 +119,6 @@ pub struct CheckCx<'a> {
     pub ledger: Option<&'a Ledger>,
     /// Mod ids by load position.
     pub order: &'a [String],
-}
-
-fn table_at<'n>(pack: &'n Pack, loc: &TableLoc<'_>) -> Option<&'n Table> {
-    table_in(pack.docs.get(loc.doc)?, loc)
 }
 
 /// The table `loc` names inside its document's composed root `doc`.
@@ -268,17 +264,24 @@ pub(crate) fn dangling_refs<'n>(
 /// knows their members.
 #[must_use]
 pub fn check(cx: &CheckCx<'_>) -> Vec<Violation> {
-    check_with(cx, &|_, _| None)
+    let mut violations = Vec::new();
+    check_with(cx, &|_, _| None, |v, _| violations.push(v));
+    violations
 }
 
 /// [`check`], resolving family references with `members`.
-pub(crate) fn check_with(cx: &CheckCx<'_>, members: Members<'_>) -> Vec<Violation> {
+/// Only budget violations carry the spec index. Budget names are for
+/// display and need not be unique.
+pub(crate) fn check_with(
+    cx: &CheckCx<'_>,
+    members: Members<'_>,
+    mut report: impl FnMut(Violation, Option<usize>),
+) {
     let named = named_tables(cx.spec);
     let name_of = |ix: u32| cx.order.get(ix as usize).cloned();
-    let mut out = Vec::new();
     for (doc_name, doc) in &cx.spec.docs {
         if let Some(node) = cx.pack.docs.get(doc_name) {
-            out.extend(dangling_refs(
+            for violation in dangling_refs(
                 &named,
                 members,
                 doc_name,
@@ -287,47 +290,58 @@ pub(crate) fn check_with(cx: &CheckCx<'_>, members: Members<'_>) -> Vec<Violatio
                 &|d| cx.pack.docs.get(d),
                 cx.history,
                 cx.order,
-            ));
+            ) {
+                report(violation, None);
+            }
         }
     }
-    for b in &cx.spec.budgets {
+    for (index, b) in cx.spec.budgets.iter().enumerate() {
         let mut contributors = Vec::new();
         for part in &b.parts {
             let Some(loc) = named.get(part.table.as_str()) else {
                 continue;
             };
             // An absent optional document holds nothing to count.
-            let Some(table) = table_at(cx.pack, loc) else {
+            let Some(node) = cx.pack.docs.get(loc.doc) else {
                 continue;
             };
-            let mut found = Vec::new();
-            let mut at = table_path(loc);
-            for (key, row) in &table.rows {
-                at.push(Seg::Key(key.clone()));
-                measure(row, &part.path, &mut at, &mut found);
-                at.pop();
-            }
-            contributors.extend(found.into_iter().map(|(at, len)| {
+            contributors.extend(charges(node, loc, part).into_iter().map(|(at, bytes)| {
                 let writer = cx.ledger.and_then(|l| l.last_writer(&at)).and_then(name_of);
-                Contributor {
-                    at,
-                    bytes: len + part.per_value,
-                    writer,
-                }
+                Contributor { at, bytes, writer }
             }));
         }
         let total: u64 = contributors.iter().map(|c| c.bytes).sum();
         if total > b.max_bytes {
             contributors.sort_by(|a, c| c.bytes.cmp(&a.bytes).then_with(|| a.at.cmp(&c.at)));
-            out.push(Violation::BudgetExceeded {
-                budget: b.name.clone(),
-                total,
-                max: b.max_bytes,
-                contributors,
-            });
+            report(
+                Violation::BudgetExceeded {
+                    budget: b.name.clone(),
+                    total,
+                    max: b.max_bytes,
+                    contributors,
+                },
+                Some(index),
+            );
         }
     }
-    out
+}
+
+/// The same string costs drive both the final verdict and the per-layer
+/// changes used to locate an overrun.
+pub(crate) fn charges(node: &Node, loc: &TableLoc<'_>, part: &BudgetPart) -> Vec<(Vec<Seg>, u64)> {
+    let mut found = Vec::new();
+    if let Some(table) = table_in(node, loc) {
+        let mut at = table_path(loc);
+        for (key, row) in &table.rows {
+            at.push(Seg::Key(key.clone()));
+            measure(row, &part.path, &mut at, &mut found);
+            at.pop();
+        }
+        for (_, len) in &mut found {
+            *len += part.per_value;
+        }
+    }
+    found
 }
 
 /// Every string `path` reaches from `node` (a table's rows, a list's

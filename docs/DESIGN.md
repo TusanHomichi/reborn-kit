@@ -202,19 +202,25 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   composed, and on every other document each time it composes after
   that: at `load`, `doc`, `check` and reload, which also runs them again
   on composed documents when an eager document changes.
-- **Blame.** Every finding after composition (a dangling reference, a
-  budget, a row count, a rule) is blamed on the pack whose write last
-  decided anything at, above or below its path, and located where that
-  pack's patch spells the path, else in another patch or the root's
-  files. Some findings narrow who decided. A dangling reference is first
-  the pack that deleted its target; a budget, the largest string a pack
-  wrote; a row count, the pack that last wrote the whole table or, with
-  too many rows, added one (too few: deleted one). A pack that only
-  edited inside a row decides no count, and when no pack moved a count
-  that way the base holds it and no pack is blamed. A finding about a
-  row whose one field a pack wrote is that pack's, at the row in its
-  patch. With provenance off nothing is blamed and the location is still
-  found.
+- **Blame.** With provenance on, the loader points a finding at the pack
+  whose write last decided anything at, above or below its path. An edit
+  inside a row can therefore decide a rule about that row. A dangling
+  reference first points to the pack that deleted its target.
+  - **Row counts.** Count changes since the last replacement of the table
+    or its parent. Undoing an addition or deletion of the same key cancels
+    it. Equal moves in opposite directions on different keys cancel too.
+    If too many rows remain, the last surviving addition can be blamed.
+    For too few rows, the last surviving deletion can be blamed. Otherwise
+    the count follows the whole replacement, or the root.
+  - **Byte budgets.** Sum each layer's byte changes across all documents,
+    including per-string overhead. Point to the layer that took the total
+    over the limit most recently, at a string that grew in a document
+    whose cost increased. If the total never fit, the root owns the
+    overrun. Each contributor still records the writer of its final value.
+  - **Locations.** When a pack is blamed, look in its patch first, then
+    other patches and the root's files. For an unblamed violation with
+    provenance on, search only the root's files. With provenance off there
+    is no blame and the search includes the patches.
 - **References.** A `Ty::Ref` names a table (its key grammar must match)
   or, in a content spec, a family placed with `each_file`: the key is then
   one string, the member's file stem (`maps/<key>.json`). A family member

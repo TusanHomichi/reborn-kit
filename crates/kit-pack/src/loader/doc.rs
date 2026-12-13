@@ -55,6 +55,8 @@ pub(crate) struct DocState {
     pub(crate) base: BTreeMap<String, BaseFile>,
     /// Overlay patches in load order.
     pub(crate) patches: Vec<LayerPatch>,
+    /// Byte changes across the patches that composed this document.
+    pub(super) budget_changes: Vec<super::budget::Change>,
     /// The composed document, once composed.
     pub(crate) composed: Option<Node>,
 }
@@ -67,6 +69,7 @@ impl DocState {
             base: BTreeMap::new(),
             patches: Vec::new(),
             composed: None,
+            budget_changes: Vec::new(),
         }
     }
 
@@ -186,6 +189,7 @@ pub(crate) fn compose<R: Recorder>(
     history: &mut History,
     rec: &mut R,
     conflicts: &mut Vec<Conflict>,
+    mut observe: impl FnMut(usize, &Node),
 ) -> Result<Node, Failed> {
     let failed = |layer: usize| move |error| Failed { error, layer };
     let mut layers = state.patches.iter();
@@ -198,7 +202,9 @@ pub(crate) fn compose<R: Recorder>(
                 layer: 0,
             });
         };
-        add_layer(cx, state, first, rec).map_err(failed(first.layer))?
+        let node = add_layer(cx, state, first, rec).map_err(failed(first.layer))?;
+        observe(first.layer, &node);
+        node
     } else {
         let Some(wire) = state.base_wire(cx.spec.layout) else {
             return Err(Failed {
@@ -208,14 +214,16 @@ pub(crate) fn compose<R: Recorder>(
                 layer: 0,
             });
         };
-        decode_doc(cx.spec, &wire).map_err(|e| {
+        let node = decode_doc(cx.spec, &wire).map_err(|e| {
             let file = DocState::file_for(&state.base, &e).and_then(|b| b.file);
             let error = match file {
                 Some(file) => KitPackError::patch(cx.sources, file, &e),
                 None => KitPackError::from(KitPackErrorKind::Patch(e.kind)),
             };
             Failed { error, layer: 0 }
-        })?
+        })?;
+        observe(0, &node);
+        node
     };
     for layer in layers {
         if layer.adds {
@@ -224,6 +232,7 @@ pub(crate) fn compose<R: Recorder>(
             apply_layer(cx, layer, &mut node, history, rec, conflicts)
                 .map_err(failed(layer.layer))?;
         }
+        observe(layer.layer, &node);
     }
     Ok(node)
 }
