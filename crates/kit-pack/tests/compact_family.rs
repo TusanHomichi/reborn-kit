@@ -671,17 +671,21 @@ fn silent_source_mutation_preserves_prior_bytes_and_reload_diagnostics_without_r
 
 #[test]
 fn load_checked_matches_check_and_parses_each_file_once() {
-    // 1. Valid pack with lazy maps: load_checked returns Content with all docs
-    // composed and each file parsed exactly once.
+    // Check lazy maps eagerly, then request them without parsing any source twice.
     let mut sources = SourceMap::new();
     let root = open(root_source(), &mut sources);
-    let content = load_checked(
+    let mut content = load_checked(
         &content_spec(),
         &[&root],
         &LoadOptions::default(),
         &mut sources,
     )
     .expect("load_checked ok");
+    assert!(content.get("maps/cave.json").is_none());
+    assert!(content.get("maps/field.json").is_none());
+    content
+        .compose_all(&mut sources)
+        .expect("compose checked maps");
     assert!(content.doc_names().all(|(_, composed)| composed));
     assert!(content.get("maps/cave.json").is_some());
     assert!(content.get("maps/field.json").is_some());

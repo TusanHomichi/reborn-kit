@@ -525,3 +525,240 @@ fn compact_f32_rounding_past_bound_keeps_raw_base_for_get_and_reload() {
         }
     );
 }
+
+#[test]
+fn decode_as_compact_f32_matches_plain_and_value_on_midpoint_and_depth_128() {
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct FloatProbe {
+        x: f32,
+        #[serde(default)]
+        deep: Value,
+    }
+
+    let make_spec = |compact: bool| {
+        let doc = DocSpec {
+            root: Ty::Struct(StructTy::of(vec![
+                ("x", FieldDef::req(Ty::Float { min: 0.0, max: 2.0 })),
+                ("deep", FieldDef::opt(Ty::Any)),
+            ])),
+            floats: FloatPolicy::Allow {
+                width: FloatWidth::F64,
+            },
+            layout: Layout::File,
+            extras: Extras::Refuse,
+        };
+        let b = ContentSpec::builder(PackSpec {
+            docs: BTreeMap::from([("maps".into(), doc)]),
+            budgets: Vec::new(),
+        })
+        .each_file("maps", "maps", "json");
+        if compact { b.compact("maps") } else { b }
+            .build()
+            .expect("spec")
+    };
+
+    // Exact IEEE-754 f64 midpoint (1.0 + 2^-24) between 1.0_f32 and 1.0000001_f32.
+    // Its shortest f64 decimal is `1.0000000596046448`, strictly > midpoint.
+    let shallow = r#"{"x": 1.000000059604644775390625}"#;
+    let depth_127 = format!("{}{}", "[".repeat(127), "]".repeat(127));
+    let deep = format!(r#"{{"x": 1.000000059604644775390625, "deep": {depth_127}}}"#);
+    // Empty containers at exactly the input limit have no child at depth 128.
+    // The exact number keeps this case on the ordinary numeric path.
+    let empty = format!(r#"{{"x": 1.0, "deep": {depth_127}}}"#);
+    let src = MemorySource::new("root")
+        .with("mod.json", manifest("base", "base", json!({})))
+        .with("maps/shallow.json", shallow)
+        .with("maps/deep.json", deep)
+        .with("maps/empty.json", empty);
+
+    let mut s_plain = SourceMap::new();
+    let r_plain = open(src.clone(), &mut s_plain);
+    let plain = load(
+        &make_spec(false),
+        &[&r_plain],
+        &LoadOptions::default(),
+        &mut s_plain,
+    )
+    .expect("plain");
+
+    let mut s_compact = SourceMap::new();
+    let r_compact = open(src, &mut s_compact);
+    let compact = load(
+        &make_spec(true),
+        &[&r_compact],
+        &LoadOptions::default(),
+        &mut s_compact,
+    )
+    .expect("compact");
+
+    for name in ["maps/shallow.json", "maps/deep.json", "maps/empty.json"] {
+        let from_plain: FloatProbe = plain.decode_as(name).expect("plain decode_as");
+        let from_compact: FloatProbe = compact.decode_as(name).expect("compact decode_as");
+        let Some(DocWire::File(wire)) = compact.value(name) else {
+            panic!("wire");
+        };
+        assert_eq!(compact.decode_as::<Value>(name).expect("typed value"), wire);
+        let from_value: FloatProbe = serde_json::from_value(wire).expect("from_value");
+        assert_eq!(from_compact.deep, from_plain.deep);
+        assert_eq!(
+            from_compact.x.to_bits(),
+            from_plain.x.to_bits(),
+            "{name}: compact decode_as disagreed with plain decode_as"
+        );
+        assert_eq!(
+            from_compact.x.to_bits(),
+            from_value.x.to_bits(),
+            "{name}: compact decode_as disagreed with compact value()+from_value"
+        );
+    }
+}
+
+#[test]
+fn compact_value_and_decode_as_handle_shorthand_nesting_past_max_depth() {
+    use kit_pack::codec::{CodecCx, CodecError, ShorthandCodec};
+    use serde_json::Map;
+
+    struct Deepen;
+
+    impl ShorthandCodec for Deepen {
+        fn name(&self) -> &'static str {
+            "deepen"
+        }
+        fn keys(&self) -> &'static [&'static str] {
+            &["deepen"]
+        }
+        fn writes(&self) -> &'static [&'static str] {
+            &["opaque"]
+        }
+        fn expand(
+            &self,
+            _: &CodecCx<'_>,
+            base: &Value,
+            shorthand: &Map<String, Value>,
+        ) -> Result<Value, CodecError> {
+            let depth = shorthand["deepen"].as_u64().ok_or("depth")? as usize;
+            let mut v = json!(1);
+            for _ in 0..depth {
+                v = Value::Array(vec![v]);
+            }
+            let mut out = base.clone();
+            out["opaque"] = v;
+            Ok(out)
+        }
+        fn encode(&self, _: &CodecCx<'_>, _: &Value, _: &Value) -> Option<Map<String, Value>> {
+            None
+        }
+    }
+
+    let make_spec = |compact: bool| {
+        let doc = DocSpec {
+            root: Ty::Struct(StructTy::of(vec![("opaque", FieldDef::req(Ty::Any))])),
+            floats: FloatPolicy::Disallow,
+            layout: Layout::File,
+            extras: Extras::Refuse,
+        };
+        let b = ContentSpec::builder(PackSpec {
+            docs: BTreeMap::from([("maps".into(), doc)]),
+            budgets: Vec::new(),
+        })
+        .each_file("maps", "maps", "json")
+        .codec(Site::Root("maps".into()), Deepen);
+        if compact { b.compact("maps") } else { b }
+            .build()
+            .expect("spec")
+    };
+
+    let root = MemorySource::new("root")
+        .with("mod.json", manifest("base", "base", json!({})))
+        .with("maps/a.json", r#"{"opaque": 0}"#);
+    // Expanding `deepen: 129` makes total JSON nesting 130 (> kit_diag::MAX_DEPTH).
+    let mod1 = overlay(
+        "mod1",
+        json!({}),
+        &[("patches/maps/a.json", r#"{"deepen": 129}"#)],
+    );
+
+    let mut s_plain = SourceMap::new();
+    let rp = open(root.clone(), &mut s_plain);
+    let mp = open(mod1.clone(), &mut s_plain);
+    let plain = load(
+        &make_spec(false),
+        &[&rp, &mp],
+        &LoadOptions::default(),
+        &mut s_plain,
+    )
+    .expect("plain loads");
+    let plain_wire = plain.value("maps/a.json").expect("plain value");
+
+    let mut s_compact = SourceMap::new();
+    let rc = open(root, &mut s_compact);
+    let mc = open(mod1, &mut s_compact);
+    let compact = load(
+        &make_spec(true),
+        &[&rc, &mc],
+        &LoadOptions::default(),
+        &mut s_compact,
+    )
+    .expect("compact loads");
+    assert_eq!(compact.value("maps/a.json"), Some(plain_wire));
+    let decoded: Value = compact.decode_as("maps/a.json").expect("compact decode_as");
+    assert!(decoded.is_object());
+}
+
+#[test]
+fn load_checked_vs_check_plus_load_preserves_lazy_hot_reload_pending_state() {
+    let root_src = Arc::new(CountingMutableSource::from_memory(&root_source()));
+    let mod_src = Arc::new(CountingMutableSource::from_memory(&overlay(
+        "tweaks",
+        json!({}),
+        &[("patches/maps/cave.json", r#"{"palette": 9}"#)],
+    )));
+    let patch_path = RelPath::parse("patches/maps/cave.json").expect("path");
+
+    // Control: `check` followed by `load` leaves lazy `maps/cave.json` pending on reload.
+    let mut s_ctrl = SourceMap::new();
+    let r_ctrl = open_pack::<TestExt>(root_src.clone(), &mut s_ctrl).expect("root");
+    let m_ctrl = open_pack::<TestExt>(mod_src.clone(), &mut s_ctrl).expect("mod");
+    assert!(
+        check(
+            &content_spec(),
+            &[&r_ctrl, &m_ctrl],
+            &LoadOptions::default(),
+            &mut s_ctrl,
+        )
+        .is_ok()
+    );
+    let mut ctrl = load(
+        &content_spec(),
+        &[&r_ctrl, &m_ctrl],
+        &LoadOptions::default(),
+        &mut s_ctrl,
+    )
+    .expect("load");
+    mod_src.set("patches/maps/cave.json", r#"{"palette": 10}"#);
+    assert_eq!(
+        ctrl.reload(&m_ctrl.manifest.id, &patch_path, &mut s_ctrl)
+            .expect("ctrl reload"),
+        Reloaded::Pending("maps/cave.json".into())
+    );
+
+    // Subject: `load_checked` should preserve lazy reload semantics for unrequested lazy docs.
+    mod_src.set("patches/maps/cave.json", r#"{"palette": 9}"#);
+    let mut s_checked = SourceMap::new();
+    let r_checked = open_pack::<TestExt>(root_src.clone(), &mut s_checked).expect("root");
+    let m_checked = open_pack::<TestExt>(mod_src.clone(), &mut s_checked).expect("mod");
+    let mut checked = load_checked(
+        &content_spec(),
+        &[&r_checked, &m_checked],
+        &LoadOptions::default(),
+        &mut s_checked,
+    )
+    .expect("load_checked");
+    mod_src.set("patches/maps/cave.json", r#"{"palette": 10}"#);
+    assert_eq!(
+        checked
+            .reload(&m_checked.manifest.id, &patch_path, &mut s_checked)
+            .expect("checked reload"),
+        Reloaded::Pending("maps/cave.json".into())
+    );
+}

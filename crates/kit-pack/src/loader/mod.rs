@@ -134,6 +134,13 @@ pub(crate) struct Layer {
     pub(crate) caps: BTreeSet<String>,
 }
 
+/// Validate a lazy document without publishing its writes or holding its tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Composition {
+    ValidateLazy,
+    Publish,
+}
+
 /// Mounted content: composed eager documents, pending lazy ones, assets and
 /// the provenance of every write.
 pub struct Content {
@@ -218,9 +225,9 @@ impl Content {
         state.wire_value(spec)
     }
 
-    /// Decode one composed file as `T`. Compact family members stream from
-    /// the validated snapshot without rebuilding a document tree or rereading
-    /// the file. Other documents use the same conversion as [`Self::value`].
+    /// Decode one composed file as `T`. Compact members stream from the
+    /// validated snapshot where that preserves numeric precision and depth.
+    /// Other documents use the same conversion as [`Self::value`].
     ///
     /// # Errors
     ///
@@ -337,6 +344,15 @@ impl Content {
         name: &str,
         sources: &mut SourceMap,
     ) -> Result<(), Report> {
+        self.compose_for(name, sources, Composition::Publish)
+    }
+
+    fn compose_for(
+        &mut self,
+        name: &str,
+        sources: &mut SourceMap,
+        purpose: Composition,
+    ) -> Result<(), Report> {
         let Some(state) = self.docs.get(name) else {
             return Err(unknown(name));
         };
@@ -406,6 +422,16 @@ impl Content {
         errors.extend(self.outgoing_checks(name, &state, &node, ledger.as_ref(), sources));
         if !errors.is_empty() {
             return Err(Report { errors });
+        }
+        if purpose == Composition::ValidateLazy {
+            // Only keep the verified input. doc() will publish the tree,
+            // provenance and conflicts together on first access, and a
+            // reload before that point must still report Pending.
+            for base in state.base.values_mut() {
+                base.compact();
+            }
+            self.docs.insert(name.to_owned(), state);
+            return Ok(());
         }
         let compact = self.spec.is_compact(&state.spec);
         state.budget_changes = changes;
@@ -496,7 +522,8 @@ pub fn load<Ext: GameExt>(
 /// Validates `packs` exactly as [`check`] does (eager documents, post-merge
 /// constraints and every lazy document) and returns the mounted [`Content`]
 /// on success, avoiding a second load when the caller needs both full
-/// validation and the mounted content.
+/// validation and the mounted content. Lazy documents keep their checked
+/// input snapshot and remain pending until first access or `Content::compose_all`.
 ///
 /// # Errors
 ///
@@ -515,7 +542,7 @@ pub fn load_checked<Ext: GameExt>(
         .map(|(name, _)| name.clone())
         .collect();
     for name in pending {
-        if let Err(report) = content.compose_lazy(&name, sources) {
+        if let Err(report) = content.compose_for(&name, sources, Composition::ValidateLazy) {
             errors.extend(report.errors);
         }
     }

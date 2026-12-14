@@ -119,6 +119,7 @@ pub(crate) enum DocComposed {
     /// Root-only members populate the cache on first borrow.
     Compact {
         wire: Arc<str>,
+        via_value: bool,
         cache: Arc<OnceLock<Node>>,
     },
 }
@@ -150,14 +151,31 @@ impl DocComposed {
     }
 }
 
-fn decode_wire_str<T: DeserializeOwned>(wire: &str) -> Result<T, serde_json::Error> {
-    match serde_json::from_str(wire) {
-        Ok(v) => Ok(v),
-        // A validated document can reach kit_diag's depth limit (128),
-        // where the streaming parser hits its recursion limit. Use the
-        // same bounded parser as ingestion for these snapshots.
-        Err(err) if err.is_syntax() => serde_json::from_value(decode_snapshot(wire)),
-        Err(err) => Err(err),
+/// A composed wire value can be deeper than any input if a shorthand
+/// expands near the input depth limit. Keep such a tree directly instead
+/// of feeding its output through the input parser again.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum WirePlan {
+    Stream,
+    ViaValue,
+    KeepNode,
+}
+
+fn wire_plan(value: &Value, depth: usize) -> WirePlan {
+    // Count each container when entering it, including an empty one.
+    if depth + 1 >= kit_diag::MAX_DEPTH && (value.is_array() || value.is_object()) {
+        return WirePlan::KeepNode;
+    }
+    let visit = |child| wire_plan(child, depth + 1);
+    match value {
+        Value::Array(values) => values.iter().map(visit).max().unwrap_or(WirePlan::Stream),
+        Value::Object(values) => values.values().map(visit).max().unwrap_or(WirePlan::Stream),
+        // A decimal round-tripping an f64 may lie on the other side of
+        // an f32 midpoint. Keep the same f64 -> f32 conversion as from_value.
+        Value::Number(n) if n.is_f64() && n.as_f64().is_some_and(|x| f64::from(x as f32) != x) => {
+            WirePlan::ViaValue
+        }
+        _ => WirePlan::Stream,
     }
 }
 
@@ -228,6 +246,13 @@ impl DocState {
     /// A compact family member is always a single file.
     pub(super) fn compact(&mut self, spec: &DocSpec, node: Node) -> DocComposed {
         let value = encode(&spec.root, &node);
+        let plan = wire_plan(&value, 0);
+        if plan == WirePlan::KeepNode {
+            if let Some(base) = self.base.get_mut("") {
+                base.compact();
+            }
+            return DocComposed::Node(node);
+        }
         let wire = encode_snapshot(&value);
         let cache = if self.patches.is_empty() && !self.base.is_empty() {
             OnceLock::new()
@@ -243,6 +268,7 @@ impl DocState {
         }
         DocComposed::Compact {
             wire,
+            via_value: plan == WirePlan::ViaValue,
             cache: Arc::new(cache),
         }
     }
@@ -279,7 +305,12 @@ impl DocState {
                 .into());
             }
             DocComposed::Node(node) => serde_json::from_value(encode(&spec.root, node)),
-            DocComposed::Compact { wire, .. } => decode_wire_str(wire),
+            DocComposed::Compact {
+                wire,
+                via_value: true,
+                ..
+            } => serde_json::from_value(decode_snapshot(wire)),
+            DocComposed::Compact { wire, .. } => serde_json::from_str(wire),
         };
         result.map_err(|e| KitPackErrorKind::Decode(DecodeErrorKind::Custom(e.to_string())).into())
     }
