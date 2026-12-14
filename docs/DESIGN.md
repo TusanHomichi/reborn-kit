@@ -60,6 +60,30 @@ input hashes, producer identity and allowed video modes. No emulator links
 into this workspace. The same checks work on a recorded frame and a borrowed
 buffer from a live renderer.
 
+## Offscreen rendering
+
+[`kit-bevy-host`](../shell/crates/kit-bevy-host/src/lib.rs) lives in its own
+Cargo workspace. A client creates a `HeadlessConfig`, configures its app
+and attaches its cameras to a `DisplayOutputTarget`. The client owns the
+scene, shaders, UI, input mapping, save paths and choice of comparison
+clock. The host can render a world directly or display a software framebuffer
+through an image. Clients that enable Bevy audio elsewhere in their graph
+can disable the audio plugin in `configure_headless_app_with`.
+
+`OffscreenDriver::finish_app` checks the selected adapter. Keep its
+`AdapterReceipt` with the capture so that a software Vulkan run can be
+distinguished from a platform GPU run. A step takes the full held-key set.
+The host sends the changed keys through Bevy's input messages and runs one
+fixed tick, including the first time input arrives.
+
+A read can reuse a settled image. Call `mark_dirty` after changing the scene
+outside a step, or use `rerender_and_read_rgb24` to force a fresh render.
+Preparation checks the client's readiness condition, waits for stable
+pipelines and checks that the supplied simulation clock stays put. Readback
+validates the target and removes GPU row padding. A failed buffer mapping
+can leave a transfer outstanding. A poisoned driver rejects subsequent
+operations and the caller must create a new host.
+
 ## Viewport sizing
 
 `kit-viewport` applies a horizontal pixel aspect ratio before fitting a

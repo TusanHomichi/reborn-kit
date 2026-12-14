@@ -9,6 +9,7 @@ members = [
   "crates/kit-viewport",
   "crates/kit-watch",
 ]
+exclude = ["shell"]
 resolver = "3"
 
 [workspace.package]

@@ -1,0 +1,17 @@
+[package]
+name = "kit-bevy-host"
+description = "Shared offscreen Bevy 0.20.1 display target, headless app setup, keyboard edge feeder, adapter verification, and synchronous RGB24 readback."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bevy.workspace = true
+serde.workspace = true
+wgpu-types.workspace = true
+
+[lints]
+workspace = true
