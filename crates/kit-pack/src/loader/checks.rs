@@ -5,7 +5,7 @@
 //! the pack that wrote what failed.
 
 use super::Content;
-use super::doc::DocState;
+use super::doc::{DocComposed, DocState};
 use super::locate::spell;
 use super::rules::RuleCx;
 use crate::compose::Pack;
@@ -18,8 +18,9 @@ use crate::manifest::PackId;
 use crate::node::Node;
 use crate::provenance::{Conflict, Ledger, Op, Severity};
 use crate::report::{KitPackError, KitPackErrorKind, locate, pointer_of};
-use crate::ty::named_tables;
+use crate::ty::{Rows, Ty, named_tables};
 use kit_diag::{Location, SourceMap};
+use std::borrow::Cow;
 
 impl Content {
     /// Conflicts the policy refuses, located in the later pack's file that
@@ -86,7 +87,7 @@ impl Content {
     pub(crate) fn constraints(&mut self, sources: &SourceMap) -> Vec<KitPackError> {
         let mut pack = Pack::default();
         for name in self.spec.eager.docs.keys() {
-            if let Some(node) = self.docs.get_mut(name).and_then(|d| d.composed.take()) {
+            if let Some(node) = self.docs.get_mut(name).and_then(|d| d.composed.take_node()) {
                 pack.docs.insert(name.clone(), node);
             }
         }
@@ -108,14 +109,14 @@ impl Content {
         );
         for (name, node) in pack.docs {
             if let Some(d) = self.docs.get_mut(&name) {
-                d.composed = Some(node);
+                d.composed = DocComposed::Node(node);
             }
         }
         for name in self.spec.eager.docs.keys() {
             if let Some((state, node)) = self
                 .docs
                 .get(name)
-                .and_then(|s| Some((s, s.composed.as_ref()?)))
+                .and_then(|s| Some((s, s.composed.as_node()?)))
             {
                 errors.extend(self.rule_errors(name, state, node, self.ledger.as_ref(), sources));
             }
@@ -160,7 +161,7 @@ impl Content {
                 .eager
                 .docs
                 .contains_key(d)
-                .then(|| self.docs.get(d)?.composed.as_ref())
+                .then(|| self.docs.get(d)?.composed.as_node())
                 .flatten()
         };
         let cx = RuleCx {
@@ -207,7 +208,7 @@ impl Content {
         };
         let named = named_tables(&self.spec.eager);
         let order = self.order();
-        let docs = |d: &str| self.docs.get(d).and_then(|s| s.composed.as_ref());
+        let docs = |d: &str| self.docs.get(d).and_then(|s| s.composed.as_node());
         let members = |family: &str, key: &Key| self.has_member(family, key);
         let mut errors: Vec<KitPackError> = dangling_refs(
             &named,
@@ -241,15 +242,20 @@ impl Content {
         Some(self.docs.contains_key(&format!("{dir}/{stem}.{ext}")))
     }
 
-    /// [`Self::outgoing_checks`] of every document composed so far that
-    /// the post-merge pass does not see (a family loaded eagerly composes
-    /// at mount, possibly before the tables it references).
+    /// Recheck references and rules on reload after the eager tables change.
     pub(super) fn composed_checks(&self, sources: &SourceMap) -> Vec<KitPackError> {
         self.docs
             .iter()
-            .filter_map(|(name, state)| Some((name, state, state.composed.as_ref()?)))
-            .flat_map(|(name, state, node)| {
-                self.outgoing_checks(name, state, node, self.ledger.as_ref(), sources)
+            .filter(|(_, state)| {
+                state.is_composed() && !self.spec.eager.docs.contains_key(&state.spec)
+            })
+            .flat_map(|(name, state)| {
+                let spec = &self.spec.pack.docs[&state.spec];
+                if self.options.rules.is_empty() && !ty_has_refs(&spec.root) {
+                    return Vec::new();
+                }
+                let node = state.view(spec).expect("filtered composed document");
+                self.outgoing_checks(name, state, &node, self.ledger.as_ref(), sources)
             })
             .collect()
     }
@@ -335,18 +341,18 @@ impl Content {
         layers.sort_by_key(|p| Some(p.layer) != writer);
         let patched = layers
             .into_iter()
-            .flat_map(|p| p.files.values().map(|f| (f.file, &f.value)));
+            .flat_map(|p| p.files.values().map(|f| (f.file, Cow::Borrowed(&f.value))));
         let base = state
             .base
             .values()
-            .filter_map(|b| Some((b.file?, b.value.as_ref()?)));
+            .filter_map(|b| Some((b.file?, b.value()?)));
         let cut = path
             .iter()
             .position(|s| matches!(s, Seg::Cell(..) | Seg::Elem(_)))
             .unwrap_or(path.len());
         let (file, pointer) = patched
             .chain(base)
-            .find_map(|(file, value)| spell(root, &path[..cut], value).map(|p| (file, p)))?;
+            .find_map(|(file, value)| spell(root, &path[..cut], &value).map(|p| (file, p)))?;
         Some(locate(sources, file, pointer))
     }
 
@@ -359,9 +365,35 @@ impl Content {
             .docs
             .keys()
             .all(|name| match self.docs.get(name) {
-                Some(d) => d.composed.is_some(),
+                Some(d) => d.is_composed(),
                 None => self.spec.docs.get(name).is_none_or(|e| !e.required),
             })
+    }
+}
+
+fn ty_has_refs(ty: &Ty) -> bool {
+    match ty {
+        Ty::Ref { .. } => true,
+        Ty::Bool
+        | Ty::Int { .. }
+        | Ty::Float { .. }
+        | Ty::Str { .. }
+        | Ty::Enum(_)
+        | Ty::Ladder(_)
+        | Ty::Any => false,
+        Ty::Nullable(inner)
+        | Ty::List { item: inner, .. }
+        | Ty::Set(inner)
+        | Ty::Grid { cell: inner, .. } => ty_has_refs(inner),
+        Ty::Struct(st) => st.fields.values().any(|f| ty_has_refs(&f.ty)),
+        Ty::Union(u) => u
+            .variants
+            .values()
+            .any(|v| v.fields.values().any(|f| ty_has_refs(&f.ty))),
+        Ty::Table(t) => match &t.rows {
+            Rows::Uniform(row) => ty_has_refs(row),
+            Rows::BySlot(classes) => classes.iter().any(|c| ty_has_refs(&c.row)),
+        },
     }
 }
 

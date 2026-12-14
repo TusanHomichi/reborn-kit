@@ -39,7 +39,7 @@ use crate::report::{KitPackError, KitPackErrorKind, Report};
 use crate::source::{PackSource, RelPath, read_json};
 use crate::ty::{Ty, named_tables};
 use crate::wire::encode;
-use doc::{ComposeCx, DocState};
+use doc::{BaseData, ComposeCx, DocComposed, DocState};
 use kit_diag::SourceMap;
 use mount::{Mounted, mount};
 use serde::de::DeserializeOwned;
@@ -167,7 +167,9 @@ impl Content {
     /// A composed document (eager, or lazy and already requested).
     #[must_use]
     pub fn get(&self, doc: &str) -> Option<&Node> {
-        self.docs.get(doc)?.composed.as_ref()
+        let state = self.docs.get(doc)?;
+        let spec = self.spec.pack.docs.get(&state.spec)?;
+        state.composed_node(spec)
     }
 
     /// A document, composing a lazy one on its first request.
@@ -176,7 +178,7 @@ impl Content {
     ///
     /// The document is unknown, or reading, decoding or patching it failed.
     pub fn doc(&mut self, doc: &str, sources: &mut SourceMap) -> Result<&Node, Report> {
-        if self.get(doc).is_none() {
+        if !self.docs.get(doc).is_some_and(DocState::is_composed) {
             self.compose_lazy(doc, sources)?;
         }
         self.get(doc).ok_or_else(|| unknown(doc))
@@ -184,17 +186,17 @@ impl Content {
 
     /// Document instance names, with whether each is composed yet.
     pub fn doc_names(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.docs
-            .iter()
-            .map(|(n, d)| (n.as_str(), d.composed.is_some()))
+        self.docs.iter().map(|(n, d)| (n.as_str(), d.is_composed()))
     }
 
-    /// The wire form of a composed document.
+    /// The wire form of a composed document. For a compact family this
+    /// decodes one member without retaining a new tree. Use [`Self::get`]
+    /// for repeated access to the same member.
     #[must_use]
     pub fn value(&self, doc: &str) -> Option<DocWire> {
         let state = self.docs.get(doc)?;
         let spec = self.spec.pack.docs.get(&state.spec)?;
-        state.composed.as_ref().map(|n| encode_doc(spec, n))
+        state.view(spec).map(|node| encode_doc(spec, &node))
     }
 
     /// Every row of a named table in an eager document, decoded as `T`
@@ -263,7 +265,7 @@ impl Content {
         let pending: Vec<String> = self
             .docs
             .iter()
-            .filter(|(_, d)| d.composed.is_none())
+            .filter(|(_, d)| !d.is_composed())
             .map(|(n, _)| n.clone())
             .collect();
         let mut errors = Vec::new();
@@ -304,11 +306,11 @@ impl Content {
         let mut state = state.clone();
         let mut errors = Vec::new();
         let layer0 = &self.layers[0];
-        for base in state.base.values_mut().filter(|b| b.value.is_none()) {
+        for base in state.base.values_mut().filter(|b| b.is_unread()) {
             match read_json(sources, layer0.source.as_ref(), &base.path) {
                 Ok((file, node)) => {
                     base.file = Some(file);
-                    base.value = Some(node.to_value());
+                    base.data = BaseData::Value(node.to_value());
                 }
                 Err(e) => errors.push(KitPackError::file(e).in_pack(&layer0.id)),
             }
@@ -368,8 +370,19 @@ impl Content {
         if !errors.is_empty() {
             return Err(Report { errors });
         }
+        let compact = self.spec.is_compact(&state.spec);
+        if compact {
+            for base in state.base.values_mut() {
+                base.compact();
+            }
+        }
         state.budget_changes = changes;
-        state.composed = Some(node);
+        state.composed = if compact && state.patches.is_empty() && !state.base.is_empty() {
+            drop(node);
+            DocComposed::compact()
+        } else {
+            DocComposed::Node(node)
+        };
         self.docs.insert(name.to_owned(), state);
         self.history.forget_doc(name);
         self.history.absorb(history);
@@ -388,7 +401,7 @@ impl Content {
     fn compose_lazy(&mut self, name: &str, sources: &mut SourceMap) -> Result<(), Report> {
         match self.docs.get(name) {
             None => Err(unknown(name)),
-            Some(d) if d.composed.is_some() => Ok(()),
+            Some(d) if d.is_composed() => Ok(()),
             Some(_) => self.compose_doc(name, sources),
         }
     }
@@ -407,6 +420,26 @@ fn unknown(doc: &str) -> Report {
     }
 }
 
+fn mount_and_check<Ext: GameExt>(
+    spec: &ContentSpec,
+    packs: &[&OpenPack<Ext>],
+    options: &LoadOptions,
+    sources: &mut SourceMap,
+) -> Result<(Content, Vec<KitPackError>, BTreeSet<String>), Report> {
+    let Some(Mounted {
+        mut content,
+        mut errors,
+        failed,
+    }) = mount(spec, packs, options, sources)
+    else {
+        return Err(no_root());
+    };
+    if content.merged() {
+        errors.extend(content.constraints(sources));
+    }
+    Ok((content, errors, failed))
+}
+
 /// Loads `packs` (root first, then overlays in load order).
 ///
 /// # Errors
@@ -421,17 +454,39 @@ pub fn load<Ext: GameExt>(
     options: &LoadOptions,
     sources: &mut SourceMap,
 ) -> Result<Content, Report> {
-    let Some(Mounted {
-        mut content,
-        mut errors,
-        ..
-    }) = mount(spec, packs, options, sources)
-    else {
-        return Err(no_root());
-    };
-    if content.merged() {
-        errors.extend(content.constraints(sources));
-        errors.extend(content.composed_checks(sources));
+    let (content, errors, _) = mount_and_check(spec, packs, options, sources)?;
+    if errors.is_empty() {
+        Ok(content)
+    } else {
+        Err(Report { errors })
+    }
+}
+
+/// Validates `packs` exactly as [`check`] does (eager documents, post-merge
+/// constraints and every lazy document) and returns the mounted [`Content`]
+/// on success, avoiding a second load when the caller needs both full
+/// validation and the mounted content.
+///
+/// # Errors
+///
+/// Every error [`check`] would report.
+pub fn load_checked<Ext: GameExt>(
+    spec: &ContentSpec,
+    packs: &[&OpenPack<Ext>],
+    options: &LoadOptions,
+    sources: &mut SourceMap,
+) -> Result<Content, Report> {
+    let (mut content, mut errors, failed) = mount_and_check(spec, packs, options, sources)?;
+    let pending: Vec<String> = content
+        .docs
+        .iter()
+        .filter(|(name, d)| !d.is_composed() && !failed.contains(*name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in pending {
+        if let Err(report) = content.compose_lazy(&name, sources) {
+            errors.extend(report.errors);
+        }
     }
     if errors.is_empty() {
         Ok(content)
@@ -449,30 +504,10 @@ pub fn check<Ext: GameExt>(
     options: &LoadOptions,
     sources: &mut SourceMap,
 ) -> Report {
-    let Some(Mounted {
-        mut content,
-        mut errors,
-        failed,
-    }) = mount(spec, packs, options, sources)
-    else {
-        return no_root();
-    };
-    if content.merged() {
-        errors.extend(content.constraints(sources));
-        errors.extend(content.composed_checks(sources));
+    match load_checked(spec, packs, options, sources) {
+        Ok(_) => Report::default(),
+        Err(report) => report,
     }
-    let pending: Vec<String> = content
-        .docs
-        .iter()
-        .filter(|(name, d)| d.composed.is_none() && !failed.contains(*name))
-        .map(|(name, _)| name.clone())
-        .collect();
-    for name in pending {
-        if let Err(report) = content.compose_lazy(&name, sources) {
-            errors.extend(report.errors);
-        }
-    }
-    Report { errors }
 }
 
 fn no_root() -> Report {

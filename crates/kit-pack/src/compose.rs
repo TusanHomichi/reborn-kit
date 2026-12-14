@@ -43,20 +43,35 @@ fn dir_table(doc: &DocSpec) -> Result<&crate::ty::TableSpec> {
     }
 }
 
+/// Decodes one single-file document from a borrowed JSON value.
+pub(crate) fn decode_file(doc: &DocSpec, v: &Value) -> Result<Node> {
+    let cx = Cx {
+        floats: doc.floats,
+        mode: Mode::Base,
+        extras: doc.extras,
+    };
+    match doc.layout {
+        Layout::File => decode(&doc.root, v, &cx),
+        Layout::Dir => Err(PatchErrorKind::WrongType(Expected::Object).into()),
+    }
+}
+
 /// Decodes one document.
 ///
 /// # Errors
 ///
 /// Malformed base data, or a wire form that does not match the layout.
 pub fn decode_doc(doc: &DocSpec, wire: &DocWire) -> Result<Node> {
-    let cx = Cx {
-        floats: doc.floats,
-        mode: Mode::Base,
-        extras: doc.extras,
-    };
     match (doc.layout, wire) {
-        (Layout::File, DocWire::File(v)) => decode(&doc.root, v, &cx),
-        (Layout::Dir, DocWire::Dir(files)) => decode_dir(dir_table(doc)?, files, &cx),
+        (Layout::File, DocWire::File(v)) => decode_file(doc, v),
+        (Layout::Dir, DocWire::Dir(files)) => {
+            let cx = Cx {
+                floats: doc.floats,
+                mode: Mode::Base,
+                extras: doc.extras,
+            };
+            decode_dir(dir_table(doc)?, files, &cx)
+        }
         _ => Err(PatchErrorKind::WrongType(Expected::Object).into()),
     }
 }

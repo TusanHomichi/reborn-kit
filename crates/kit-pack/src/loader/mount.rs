@@ -95,13 +95,18 @@ fn mount_docs(
     errors: &mut Vec<KitPackError>,
 ) -> BTreeSet<String> {
     let mut failed = BTreeSet::new();
-    let names: Vec<(String, Load)> = content
-        .docs
-        .iter()
-        .map(|(n, d)| (n.clone(), d.load))
-        .collect();
-    for (name, load) in names {
-        match load {
+    // Resolve the shared tables first. Family members can then check their
+    // references and rules during composition, before dropping large trees.
+    let mut names: Vec<_> = content.docs.keys().cloned().collect();
+    names.sort_by_key(|name| {
+        !content
+            .spec
+            .eager
+            .docs
+            .contains_key(&content.docs[name].spec)
+    });
+    for name in names {
+        match content.docs[&name].load {
             Load::Eager => {
                 if let Err(report) = content.compose_doc(&name, sources) {
                     errors.extend(report.errors);
@@ -236,14 +241,9 @@ impl Mount<'_> {
                 .docs
                 .entry(owner.doc)
                 .or_insert_with(|| DocState::new(owner.spec, load));
-            state.base.insert(
-                owner.member,
-                BaseFile {
-                    path: path.clone(),
-                    file: None,
-                    value: None,
-                },
-            );
+            state
+                .base
+                .insert(owner.member, BaseFile::unread(path.clone()));
             return Ok(used(path.clone(), FileRole::Doc));
         }
         if let Some(target) = path.strip_dir(PATCHES_DIR) {

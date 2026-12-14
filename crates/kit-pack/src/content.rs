@@ -236,6 +236,8 @@ pub enum ContentSpecError {
     /// A family shares its name with a named table, so a reference to the
     /// name could mean either.
     AmbiguousRefTarget(String),
+    /// Compact storage only applies to eagerly loaded families.
+    CompactOnLazy(String),
 }
 
 impl fmt::Display for ContentSpecError {
@@ -254,12 +256,14 @@ pub struct ContentSpec {
     pub(crate) codecs: Vec<Binding>,
     pub(crate) extra_dirs: Vec<RelPath>,
     pub(crate) eager: PackSpec,
+    compact: BTreeSet<String>,
 }
 
 impl fmt::Debug for ContentSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ContentSpec")
             .field("docs", &self.docs)
+            .field("compact", &self.compact)
             .field("codecs", &self.codecs.len())
             .field("extra_dirs", &self.extra_dirs)
             .finish_non_exhaustive()
@@ -274,6 +278,7 @@ pub struct ContentSpecBuilder {
     extra_dirs: Vec<Result<RelPath, String>>,
     open: Vec<String>,
     presentation: Vec<String>,
+    compact: BTreeSet<String>,
 }
 
 impl ContentSpec {
@@ -287,6 +292,7 @@ impl ContentSpec {
             extra_dirs: Vec::new(),
             open: Vec::new(),
             presentation: Vec::new(),
+            compact: BTreeSet::new(),
         }
     }
 
@@ -334,6 +340,12 @@ impl ContentSpec {
         self.docs
             .get(spec_doc)
             .is_some_and(|e| matches!(e.placement, Placement::EachFile { open: true, .. }))
+    }
+
+    /// Whether `spec_doc` retains eager family members in compact form.
+    #[must_use]
+    pub fn is_compact(&self, spec_doc: &str) -> bool {
+        self.compact.contains(spec_doc)
     }
 
     pub(crate) fn bindings(&self, spec_doc: &str) -> impl Iterator<Item = &Binding> {
@@ -585,6 +597,19 @@ impl ContentSpecBuilder {
         self
     }
 
+    /// Keep a compact snapshot of each base file in an eager [`Placement::EachFile`]
+    /// family. Every member is validated at load. For unpatched members,
+    /// [`Content::value`](crate::Content::value) reconstructs the document on
+    /// demand and [`Content::get`](crate::Content::get) retains the reconstructed
+    /// tree for subsequent borrows. Neither operation reads the source again.
+    ///
+    /// [`Self::build`] rejects unknown documents, non-families and lazy families.
+    #[must_use]
+    pub fn compact(mut self, doc: &str) -> Self {
+        self.compact.insert(doc.to_owned());
+        self
+    }
+
     /// Loads `doc` on first request instead of at mount.
     #[must_use]
     pub fn lazy(mut self, doc: &str) -> Self {
@@ -652,6 +677,17 @@ impl ContentSpecBuilder {
                 None => return Err(ContentSpecError::UnknownDoc(name)),
             }
         }
+        for name in &self.compact {
+            let Some(entry) = docs.get(name) else {
+                return Err(ContentSpecError::UnknownDoc(name.clone()));
+            };
+            if !matches!(entry.placement, Placement::EachFile { .. }) {
+                return Err(ContentSpecError::NotAFamily(name.clone()));
+            }
+            if entry.load != Load::Eager {
+                return Err(ContentSpecError::CompactOnLazy(name.clone()));
+            }
+        }
         let extra_dirs = self
             .extra_dirs
             .into_iter()
@@ -684,6 +720,7 @@ impl ContentSpecBuilder {
             codecs,
             extra_dirs,
             eager,
+            compact: self.compact,
         })
     }
 }

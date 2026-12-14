@@ -58,7 +58,7 @@ pub use content::{ContentSpec, ContentSpecError, DocEntry, Load, Placement, Site
 pub use discovery::{
     DiscoveryEntry, IgnoredReason, OpenPack, ScanPath, discover, discover_mods, open_pack,
 };
-pub use loader::{Content, FileRole, LoadOptions, PackFile, PackFiles, check, load};
+pub use loader::{Content, FileRole, LoadOptions, PackFile, PackFiles, check, load, load_checked};
 pub use manifest::{GameExt, PackId, PackIdError, PackKind, PackManifest, Relations};
 pub use report::{KitPackError, KitPackErrorKind, Report};
 pub use resolver::{ModEntry, ModInfo, ResolveInput, ResolvedPlan, Strategy, resolve};

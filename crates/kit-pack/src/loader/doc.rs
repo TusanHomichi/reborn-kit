@@ -5,7 +5,9 @@
 use super::locate::patch_error;
 use super::shorthand::{self, LayerCx};
 use crate::apply::{ApplyCx, History};
-use crate::compose::{DocPatch, DocWire, apply_doc, decode_added, decode_doc, parse_doc_patch};
+use crate::compose::{
+    DocPatch, DocWire, apply_doc, decode_added, decode_doc, decode_file, parse_doc_patch,
+};
 use crate::content::{Binding, Load};
 use crate::error::{PatchError, PatchErrorKind, SegRef};
 use crate::manifest::PackId;
@@ -16,7 +18,9 @@ use crate::source::RelPath;
 use crate::ty::{DocSpec, Layout, Ty};
 use kit_diag::{FileId, SourceMap};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
 
 /// One parsed patch file.
 #[derive(Debug, Clone)]
@@ -37,12 +41,111 @@ pub(crate) struct LayerPatch {
     pub(crate) adds: bool,
 }
 
+/// Parsed or compacted contents of one root base file.
+#[derive(Debug, Clone)]
+pub(crate) enum BaseData {
+    /// Not yet read from the root pack.
+    Unread,
+    /// Full parsed JSON value (non-compact docs, or in-flight during compose).
+    Value(Value),
+    /// Lossless canonical JSON snapshot of the validated base value.
+    Compact(Arc<str>),
+}
+
 /// One base file of the root.
 #[derive(Debug, Clone)]
 pub(crate) struct BaseFile {
     pub(crate) path: RelPath,
     pub(crate) file: Option<FileId>,
-    pub(crate) value: Option<Value>,
+    pub(crate) data: BaseData,
+}
+
+impl BaseFile {
+    pub(crate) fn unread(path: RelPath) -> Self {
+        Self {
+            path,
+            file: None,
+            data: BaseData::Unread,
+        }
+    }
+
+    pub(crate) fn is_unread(&self) -> bool {
+        matches!(self.data, BaseData::Unread)
+    }
+
+    /// Borrows a retained base value or decodes a compact snapshot ephemerally.
+    pub(crate) fn value(&self) -> Option<Cow<'_, Value>> {
+        match &self.data {
+            BaseData::Unread => None,
+            BaseData::Value(v) => Some(Cow::Borrowed(v)),
+            BaseData::Compact(raw) => Some(Cow::Owned(decode_snapshot(raw))),
+        }
+    }
+
+    /// Replaces a full parsed value with its canonical compact JSON snapshot.
+    pub(crate) fn compact(&mut self) {
+        if let BaseData::Value(v) = &self.data {
+            self.data = BaseData::Compact(encode_snapshot(v));
+        }
+    }
+}
+
+fn encode_snapshot(value: &Value) -> Arc<str> {
+    serde_json::to_string(value)
+        .expect("serde_json::Value serializes to JSON")
+        .into()
+}
+
+fn decode_snapshot(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| {
+        kit_diag::parse(FileId::SYNTHETIC, raw)
+            .expect("compact snapshot is valid JSON")
+            .to_value()
+    })
+}
+
+/// Composed state of one document.
+#[derive(Debug, Clone)]
+pub(crate) enum DocComposed {
+    /// Not yet composed (a lazy document before its first request).
+    Pending,
+    /// Materialized composed node (non-compact, patched or overlay-added docs).
+    Node(Node),
+    /// Validated unpatched root family member reconstructed from its compact
+    /// base snapshot; [`super::Content::get`] populates this cache once while
+    /// [`super::Content::value`] and cross-doc checks decode ephemerally.
+    Compact(Arc<OnceLock<Node>>),
+}
+
+impl DocComposed {
+    pub(crate) fn compact() -> Self {
+        Self::Compact(Arc::new(OnceLock::new()))
+    }
+
+    pub(crate) fn is_composed(&self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+
+    pub(crate) fn as_node(&self) -> Option<&Node> {
+        match self {
+            Self::Node(n) => Some(n),
+            Self::Pending | Self::Compact(_) => None,
+        }
+    }
+
+    pub(crate) fn take_node(&mut self) -> Option<Node> {
+        match std::mem::replace(self, Self::Pending) {
+            Self::Node(n) => Some(n),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) -> bool {
+        !matches!(std::mem::replace(self, Self::Pending), Self::Pending)
+    }
 }
 
 /// Everything known about one document instance.
@@ -58,7 +161,7 @@ pub(crate) struct DocState {
     /// Byte changes across the patches that composed this document.
     pub(super) budget_changes: Vec<super::budget::Change>,
     /// The composed document, once composed.
-    pub(crate) composed: Option<Node>,
+    pub(crate) composed: DocComposed,
 }
 
 impl DocState {
@@ -68,8 +171,42 @@ impl DocState {
             load,
             base: BTreeMap::new(),
             patches: Vec::new(),
-            composed: None,
+            composed: DocComposed::Pending,
             budget_changes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_composed(&self) -> bool {
+        self.composed.is_composed()
+    }
+
+    /// Recreate an unpatched, already validated member from its immutable snapshot.
+    fn base_node(&self, spec: &DocSpec) -> Node {
+        let value = self.base[""]
+            .value()
+            .expect("compact member has a base file");
+        decode_file(spec, &value).expect("compact member passed schema validation at composition")
+    }
+
+    /// Retain the tree only when a caller needs to borrow it from the content.
+    pub(super) fn composed_node(&self, spec: &DocSpec) -> Option<&Node> {
+        match &self.composed {
+            DocComposed::Pending => None,
+            DocComposed::Node(node) => Some(node),
+            DocComposed::Compact(cache) => Some(cache.get_or_init(|| self.base_node(spec))),
+        }
+    }
+
+    /// Exports and reference checks need one member at a time. Reuse an
+    /// existing tree when available and drop a new one as soon as the call ends.
+    pub(super) fn view(&self, spec: &DocSpec) -> Option<Cow<'_, Node>> {
+        match &self.composed {
+            DocComposed::Pending => None,
+            DocComposed::Node(node) => Some(Cow::Borrowed(node)),
+            DocComposed::Compact(cache) => Some(match cache.get() {
+                Some(node) => Cow::Borrowed(node),
+                None => Cow::Owned(self.base_node(spec)),
+            }),
         }
     }
 
@@ -142,21 +279,13 @@ impl DocState {
         named.or_else(|| files.values().next())
     }
 
-    /// The base wire form, once every base file was read.
-    pub(crate) fn base_wire(&self, layout: Layout) -> Option<DocWire> {
-        match layout {
-            Layout::File => self
-                .base
-                .get("")
-                .and_then(|b| b.value.clone())
-                .map(DocWire::File),
-            Layout::Dir => self
-                .base
-                .iter()
-                .map(|(m, b)| b.value.clone().map(|v| (m.clone(), v)))
-                .collect::<Option<BTreeMap<_, _>>>()
-                .map(DocWire::Dir),
-        }
+    /// The merged-directory base wire form, once every base file was read.
+    fn base_dir_wire(&self) -> Option<DocWire> {
+        self.base
+            .iter()
+            .map(|(m, b)| b.value().map(|v| (m.clone(), v.into_owned())))
+            .collect::<Option<BTreeMap<_, _>>>()
+            .map(DocWire::Dir)
     }
 }
 
@@ -206,15 +335,31 @@ pub(crate) fn compose<R: Recorder>(
         observe(first.layer, &node);
         node
     } else {
-        let Some(wire) = state.base_wire(cx.spec.layout) else {
-            return Err(Failed {
-                error: KitPackError::from(KitPackErrorKind::UnknownDoc {
-                    doc: cx.name.to_owned(),
-                }),
-                layer: 0,
-            });
+        let decoded = match cx.spec.layout {
+            Layout::File => {
+                let Some(value) = state.base.get("").and_then(BaseFile::value) else {
+                    return Err(Failed {
+                        error: KitPackError::from(KitPackErrorKind::UnknownDoc {
+                            doc: cx.name.to_owned(),
+                        }),
+                        layer: 0,
+                    });
+                };
+                decode_file(cx.spec, &value)
+            }
+            Layout::Dir => {
+                let Some(wire) = state.base_dir_wire() else {
+                    return Err(Failed {
+                        error: KitPackError::from(KitPackErrorKind::UnknownDoc {
+                            doc: cx.name.to_owned(),
+                        }),
+                        layer: 0,
+                    });
+                };
+                decode_doc(cx.spec, &wire)
+            }
         };
-        let node = decode_doc(cx.spec, &wire).map_err(|e| {
+        let node = decoded.map_err(|e| {
             let file = DocState::file_for(&state.base, &e).and_then(|b| b.file);
             let error = match file {
                 Some(file) => KitPackError::patch(cx.sources, file, &e),

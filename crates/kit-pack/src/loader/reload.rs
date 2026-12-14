@@ -9,7 +9,7 @@
 //! fails (bad JSON, a broken patch, a refused conflict or a constraint)
 //! changes nothing and reports why.
 
-use super::doc::{DocState, PatchFile};
+use super::doc::{BaseData, DocState, PatchFile};
 use super::{Content, PackFile, unknown_one};
 use crate::content::{Load, PATCHES_DIR};
 use crate::manifest::PackId;
@@ -99,10 +99,10 @@ impl Content {
             let Some(base) = state.base.get_mut(&member) else {
                 return Err(fail(unknown_one(&doc)));
             };
-            base.value = None;
+            base.data = BaseData::Unread;
             base.file = None;
         }
-        let was_composed = state.composed.take().is_some();
+        let was_composed = state.composed.clear();
         if !was_composed && state.load == Load::Lazy {
             let refused = self.precheck(&doc, &state, sources);
             if !refused.is_empty() {
