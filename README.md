@@ -20,10 +20,12 @@ Design and decisions: [docs/DESIGN.md](docs/DESIGN.md). What the tests prove
 and mutation results: [docs/TESTING.md](docs/TESTING.md). Local measurements on
 real packs: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-Planned sibling layers in separate workspaces:
-
-- `shell/` — shared Bevy launcher, settings, and mod-manager shell.
-- `oracle/` — dev-only emulator verification harness (excluded from shipped crates).
+The separate [desktop workspace](shell/) contains
+[`kit-bevy-host`](shell/crates/kit-bevy-host/). It drives a Bevy app one
+input step at a time and reads pixels back from the display target.
+See [offscreen rendering](docs/DESIGN.md#offscreen-rendering) and the
+[software Vulkan tests](docs/TESTING.md#desktop-checks). The portable
+workspace has no Bevy dependency.
 
 ## License boundary
 

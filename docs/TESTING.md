@@ -155,9 +155,24 @@ reverted code; every such mutant fails them except this equivalent one:
 
 ## Desktop checks
 
-When `shell/Cargo.toml` is present, Nix checks that workspace separately
-with the same Rust toolchain. The `shell-test` check runs the ordinary suite
+Nix checks the [desktop workspace](../shell/Cargo.toml) separately with
+the same Rust toolchain. The `shell-test` check runs the ordinary suite
 and then the opt-in display tests on Mesa software Vulkan in the same build.
 It selects the `display` integration test by name and needs no display server
 or user cache. The portable crates and the desktop workspace each have
 their own lockfile and licence allowlist.
+
+Run the GPU checks with the pinned Mesa driver and an isolated cache on
+Linux.
+
+```sh
+nix build --no-link -L ".#checks.$(nix eval --impure --raw --expr builtins.currentSystem).shell-test"
+```
+
+The [display tests](../shell/crates/kit-bevy-host/tests/display.rs)
+use small synthetic images with unaligned row widths. They exercise the
+first keyboard edge before any preparation, exact RGB readback, image
+replacement and clearing, and a forced render without advancing the
+simulation. Negative controls include a wrong adapter, a changed pixel,
+an invalid output texture and a clock that advanced during preparation.
+Each game still needs to test its own controls and presentation.
