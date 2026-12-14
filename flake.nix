@@ -18,40 +18,24 @@
         pkgs.mold
         pkgs.cargo-deny
       ];
-      checks = pkgs: {
-        links = pkgs.runCommand "links" { nativeBuildInputs = [ pkgs.lychee ]; } ''
-          export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
-          cd ${self}
-          lychee --offline --no-progress --include-fragments \
-            --root-dir "$PWD" \
-            './**/*.md'
-          touch $out
-        '';
-        # cargo-deny reads `cargo metadata`, which needs every crate's
-        # manifest: the vendored sources stand in for the registry, so the
-        # check runs offline in the sandbox.
-        deny =
-          let
-            vendored = (burrow.inputs.crane.mkLib pkgs).vendorCargoDeps { src = self; };
-          in
-          pkgs.runCommand "deny"
-            {
-              nativeBuildInputs = [
-                pkgs.cargo
-                pkgs.cargo-deny
-              ];
-              passthru.testFiles = [ ];
-            }
-            ''
-              export HOME=$TMPDIR CARGO_HOME=$TMPDIR/cargo
-              mkdir -p $CARGO_HOME
-              cp ${vendored}/config.toml $CARGO_HOME/config.toml
-              cp -r ${self} $TMPDIR/src
-              chmod -R u+w $TMPDIR/src
-              cd $TMPDIR/src
-              cargo deny --offline --frozen check licenses sources
-              touch $out
-            '';
-      };
+      checks =
+        pkgs:
+        let
+          deny = import ./nix/deny.nix { inherit burrow pkgs; };
+        in
+        {
+          links = pkgs.runCommand "links" { nativeBuildInputs = [ pkgs.lychee ]; } ''
+            export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+            cd ${self}
+            lychee --offline --no-progress --include-fragments \
+              --root-dir "$PWD" \
+              './**/*.md'
+            touch $out
+          '';
+          deny = deny self;
+        }
+        // pkgs.lib.optionalAttrs (builtins.pathExists (self + "/shell/Cargo.toml")) (
+          import ./nix/shell.nix { inherit self burrow pkgs deny; }
+        );
     };
 }

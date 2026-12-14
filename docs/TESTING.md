@@ -152,3 +152,12 @@ reverted code; every such mutant fails them except this equivalent one:
 | Mutant | Why no test kills it |
 |---|---|
 | `diff`: no arm for a nullable written from null | The inner type's diff of a null base falls through to the same whole write. |
+
+## Desktop checks
+
+When `shell/Cargo.toml` is present, Nix checks that workspace separately
+with the same Rust toolchain. The `shell-test` check runs the ordinary suite
+and then the opt-in display tests on Mesa software Vulkan in the same build.
+It selects the `display` integration test by name and needs no display server
+or user cache. The portable crates and the desktop workspace each have
+their own lockfile and licence allowlist.

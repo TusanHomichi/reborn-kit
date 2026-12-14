@@ -8,6 +8,7 @@ CLAUDE.local.md
 
 # Cargo build output.
 /target
+/shell/target
 
 # Dev-only oracle checkouts and benchmark scratch outputs (never commit).
 /oracle/upstream-checkout/
