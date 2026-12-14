@@ -6,7 +6,8 @@ use super::locate::patch_error;
 use super::shorthand::{self, LayerCx};
 use crate::apply::{ApplyCx, History};
 use crate::compose::{
-    DocPatch, DocWire, apply_doc, decode_added, decode_doc, decode_file, parse_doc_patch,
+    DocPatch, DocWire, apply_doc, decode_added, decode_doc, decode_file, encode_doc,
+    parse_doc_patch,
 };
 use crate::content::{Binding, Load};
 use crate::error::{PatchError, PatchErrorKind, SegRef};
@@ -16,7 +17,9 @@ use crate::provenance::{Conflict, Op, Recorder};
 use crate::report::{KitPackError, KitPackErrorKind, locate};
 use crate::source::RelPath;
 use crate::ty::{DocSpec, Layout, Ty};
-use kit_diag::{FileId, SourceMap};
+use crate::wire::encode;
+use kit_diag::{DecodeErrorKind, FileId, SourceMap};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -109,19 +112,18 @@ fn decode_snapshot(raw: &str) -> Value {
 pub(crate) enum DocComposed {
     /// Not yet composed (a lazy document before its first request).
     Pending,
-    /// Materialized composed node (non-compact, patched or overlay-added docs).
+    /// Composed tree of a document without compact storage.
     Node(Node),
-    /// Validated unpatched root family member reconstructed from its compact
-    /// base snapshot; [`super::Content::get`] populates this cache once while
-    /// [`super::Content::value`] and cross-doc checks decode ephemerally.
-    Compact(Arc<OnceLock<Node>>),
+    /// One validated wire snapshot. Patched and added members retain their
+    /// composed node, since they cannot be reconstructed from a base file.
+    /// Root-only members populate the cache on first borrow.
+    Compact {
+        wire: Arc<str>,
+        cache: Arc<OnceLock<Node>>,
+    },
 }
 
 impl DocComposed {
-    pub(crate) fn compact() -> Self {
-        Self::Compact(Arc::new(OnceLock::new()))
-    }
-
     pub(crate) fn is_composed(&self) -> bool {
         !matches!(self, Self::Pending)
     }
@@ -129,7 +131,7 @@ impl DocComposed {
     pub(crate) fn as_node(&self) -> Option<&Node> {
         match self {
             Self::Node(n) => Some(n),
-            Self::Pending | Self::Compact(_) => None,
+            Self::Pending | Self::Compact { .. } => None,
         }
     }
 
@@ -145,6 +147,17 @@ impl DocComposed {
 
     pub(crate) fn clear(&mut self) -> bool {
         !matches!(std::mem::replace(self, Self::Pending), Self::Pending)
+    }
+}
+
+fn decode_wire_str<T: DeserializeOwned>(wire: &str) -> Result<T, serde_json::Error> {
+    match serde_json::from_str(wire) {
+        Ok(v) => Ok(v),
+        // A validated document can reach kit_diag's depth limit (128),
+        // where the streaming parser hits its recursion limit. Use the
+        // same bounded parser as ingestion for these snapshots.
+        Err(err) if err.is_syntax() => serde_json::from_value(decode_snapshot(wire)),
+        Err(err) => Err(err),
     }
 }
 
@@ -193,21 +206,82 @@ impl DocState {
         match &self.composed {
             DocComposed::Pending => None,
             DocComposed::Node(node) => Some(node),
-            DocComposed::Compact(cache) => Some(cache.get_or_init(|| self.base_node(spec))),
+            DocComposed::Compact { cache, .. } => Some(cache.get_or_init(|| self.base_node(spec))),
         }
     }
 
-    /// Exports and reference checks need one member at a time. Reuse an
-    /// existing tree when available and drop a new one as soon as the call ends.
+    /// Reference checks need one member at a time. Reuse an existing tree when
+    /// available and drop a new one as soon as the call ends.
     pub(super) fn view(&self, spec: &DocSpec) -> Option<Cow<'_, Node>> {
         match &self.composed {
             DocComposed::Pending => None,
             DocComposed::Node(node) => Some(Cow::Borrowed(node)),
-            DocComposed::Compact(cache) => Some(match cache.get() {
+            DocComposed::Compact { cache, .. } => Some(match cache.get() {
                 Some(node) => Cow::Borrowed(node),
                 None => Cow::Owned(self.base_node(spec)),
             }),
         }
+    }
+
+    /// Preserve the input for future patching even when the wire form
+    /// normalizes a set, sorts a table, or rounds a number past an f32 bound.
+    /// A compact family member is always a single file.
+    pub(super) fn compact(&mut self, spec: &DocSpec, node: Node) -> DocComposed {
+        let value = encode(&spec.root, &node);
+        let wire = encode_snapshot(&value);
+        let cache = if self.patches.is_empty() && !self.base.is_empty() {
+            OnceLock::new()
+        } else {
+            OnceLock::from(node)
+        };
+        if let Some(base) = self.base.get_mut("") {
+            if matches!(&base.data, BaseData::Value(raw) if *raw == value) {
+                base.data = BaseData::Compact(Arc::clone(&wire));
+            } else {
+                base.compact();
+            }
+        }
+        DocComposed::Compact {
+            wire,
+            cache: Arc::new(cache),
+        }
+    }
+
+    /// Wire form of a composed document. Unpatched compact members parse their
+    /// canonical wire snapshot ephemerally without rebuilding a [`Node`] tree.
+    pub(super) fn wire_value(&self, spec: &DocSpec) -> Option<DocWire> {
+        match &self.composed {
+            DocComposed::Pending => None,
+            DocComposed::Node(node) => Some(encode_doc(spec, node)),
+            DocComposed::Compact { wire, .. } => Some(DocWire::File(decode_snapshot(wire))),
+        }
+    }
+
+    /// Decode from the same wire form as `wire_value`, streaming a compact
+    /// member without materializing another document tree.
+    pub(super) fn decode_as<T: DeserializeOwned>(
+        &self,
+        doc: &str,
+        spec: &DocSpec,
+    ) -> Result<T, KitPackError> {
+        if spec.layout != Layout::File {
+            return Err(KitPackErrorKind::Decode(DecodeErrorKind::InvalidType {
+                found: "merged directory".to_owned(),
+                expected: "single-file document".to_owned(),
+            })
+            .into());
+        }
+        let result = match &self.composed {
+            DocComposed::Pending => {
+                return Err(KitPackErrorKind::UnknownDoc {
+                    doc: doc.to_owned(),
+                }
+                .into());
+            }
+            DocComposed::Node(node) => serde_json::from_value(encode(&spec.root, node)),
+            DocComposed::Compact { wire, .. } => decode_wire_str(wire),
+        };
+        result.map_err(|e| KitPackErrorKind::Decode(DecodeErrorKind::Custom(e.to_string())).into())
     }
 
     /// The patch of overlay `layer`, inserted in layer order if new.

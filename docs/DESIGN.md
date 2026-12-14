@@ -254,13 +254,15 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
 - **Dense file families.** Use `ContentSpecBuilder::compact` for large,
   eager `EachFile` families. The loader composes the shared tables first,
   then checks each family member against them before releasing its tree.
-  It keeps the base as immutable JSON for future patches. Patched and
-  overlay-added members keep their composed trees. For other members,
-  `Content::value` decodes one document at a time and `Content::get`
-  keeps the tree on first borrow. Both use the mounted snapshot. Only an
-  explicit reload changes it. Source text stays in the caller's `SourceMap`
-  for diagnostics. Use `load_checked` when you want the fully validated
-  content, including lazy documents, in one pass.
+  `Content::decode_as` streams a typed record from the validated JSON
+  snapshot. `Content::value` returns the same data as JSON. When normalization
+  changes a value, the original base stays available for future patches.
+  Patched and overlay-added members keep their composed trees. Other members
+  build a tree on the first `Content::get`. Only a reload changes the
+  snapshot. Use `Content::document_sources` to locate the original text
+  in the caller's `SourceMap`, even after files change on disk. Use
+  `load_checked` to validate and retain all documents in one pass,
+  including lazy ones.
 - **What a spec states beyond types.** A string may name its character
   set (`Charset`): the decoder refuses another character at its token
   (`OutsideCharset`). A table may bound its rows (`min_rows`, `max_rows`,

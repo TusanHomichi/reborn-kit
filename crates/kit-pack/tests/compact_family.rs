@@ -6,7 +6,7 @@
 
 mod support;
 
-use kit_diag::SourceMap;
+use kit_diag::{DecodeErrorKind, SourceMap};
 use kit_pack::compose::DocWire;
 use kit_pack::constraints::Violation;
 use kit_pack::content::{ContentSpec, ContentSpecError, Site};
@@ -20,8 +20,10 @@ use kit_pack::report::KitPackErrorKind;
 use kit_pack::source::{MemorySource, PackSource, RelPath, SourceError, SourceErrorKind};
 use kit_pack::ty::{
     DocSpec, Encoding, Extras, FieldDef, Layout, Order, PackSpec, Rows, StructTy, TableSpec, Ty,
+    UnionTy,
 };
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use support::*;
@@ -559,8 +561,15 @@ fn silent_source_mutation_preserves_prior_bytes_and_reload_diagnostics_without_r
     assert_eq!(sources.file(cave).unwrap().text, cave_original);
     assert_eq!(root_src.read_count("maps/cave.json"), 1);
 
-    // Ephemeral `.value()`, `.get()`, and `.doc()` MUST return prior bytes
-    // with ZERO rereads from the mutable source.
+    // Ephemeral `.decode_as()`, `.value()`, `.get()`, and `.doc()` MUST return
+    // prior bytes with ZERO rereads from the mutable source.
+    let decoded: Value = content
+        .decode_as("maps/cave.json")
+        .expect("decode_as before get");
+    assert_eq!(decoded["name"], json!("cave"));
+    assert_eq!(decoded["chest"], json!(2));
+    assert_eq!(root_src.read_count("maps/cave.json"), 1);
+
     let Some(DocWire::File(val)) = content.value("maps/cave.json") else {
         panic!("file value");
     };
@@ -769,3 +778,6 @@ fn one_rule_visit_per_member_in_each_validation_pass() {
         }
     }
 }
+
+#[path = "compact_family/decode.rs"]
+mod decode;

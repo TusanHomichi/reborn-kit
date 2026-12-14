@@ -27,7 +27,7 @@ pub use reload::Reloaded;
 pub use rules::{Finding, Rule, RuleCx};
 
 use crate::apply::History;
-use crate::compose::{DocWire, Provenance, encode_doc};
+use crate::compose::{DocWire, Provenance};
 use crate::content::ContentSpec;
 use crate::discovery::OpenPack;
 use crate::error::Seg;
@@ -208,13 +208,33 @@ impl Content {
     }
 
     /// The wire form of a composed document. For a compact family this
-    /// decodes one member without retaining a new tree. Use [`Self::get`]
-    /// for repeated access to the same member.
+    /// decodes one member without retaining a new tree. Use [`Self::decode_as`]
+    /// to deserialize a single-file document directly into a typed Rust struct,
+    /// or [`Self::get`] for repeated access to the same member's [`Node`].
     #[must_use]
     pub fn value(&self, doc: &str) -> Option<DocWire> {
         let state = self.docs.get(doc)?;
         let spec = self.spec.pack.docs.get(&state.spec)?;
-        state.view(spec).map(|node| encode_doc(spec, &node))
+        state.wire_value(spec)
+    }
+
+    /// Decode one composed file as `T`. Compact family members stream from
+    /// the validated snapshot without rebuilding a document tree or rereading
+    /// the file. Other documents use the same conversion as [`Self::value`].
+    ///
+    /// # Errors
+    ///
+    /// The document is unknown, still pending, a merged directory, or does
+    /// not decode as `T`. Call [`Self::doc`] to compose a lazy file first.
+    pub fn decode_as<T: DeserializeOwned>(&self, doc: &str) -> Result<T, KitPackError> {
+        let state = self.docs.get(doc).ok_or_else(|| unknown_one(doc))?;
+        let spec = self
+            .spec
+            .pack
+            .docs
+            .get(&state.spec)
+            .ok_or_else(|| unknown_one(doc))?;
+        state.decode_as(doc, spec)
     }
 
     /// Every row of a named table in an eager document, decoded as `T`
@@ -239,8 +259,7 @@ impl Content {
         t.order()
             .map(|key| {
                 let row_ty = loc.ty.row_ty(key).unwrap_or(&Ty::Any);
-                let value = encode(row_ty, &t.rows[key]);
-                serde_json::from_value(value)
+                serde_json::from_value(encode(row_ty, &t.rows[key]))
                     .map(|v| (key.clone(), v))
                     .map_err(|e| {
                         KitPackErrorKind::Decode(kit_diag::DecodeErrorKind::Custom(e.to_string()))
@@ -389,15 +408,9 @@ impl Content {
             return Err(Report { errors });
         }
         let compact = self.spec.is_compact(&state.spec);
-        if compact {
-            for base in state.base.values_mut() {
-                base.compact();
-            }
-        }
         state.budget_changes = changes;
-        state.composed = if compact && state.patches.is_empty() && !state.base.is_empty() {
-            drop(node);
-            DocComposed::compact()
+        state.composed = if compact {
+            state.compact(spec, node)
         } else {
             DocComposed::Node(node)
         };

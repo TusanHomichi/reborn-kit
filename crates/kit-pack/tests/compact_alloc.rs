@@ -22,6 +22,35 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct SynthTile {
+    tile: u16,
+    palette: u8,
+    flip_x: bool,
+    flip_y: bool,
+    high_priority: bool,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct SynthLayer {
+    name: String,
+    width: u16,
+    height: u16,
+    tiles: Vec<SynthTile>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct SynthMap {
+    id: String,
+    width: u16,
+    height: u16,
+    tile_size: u16,
+    chest: Option<u16>,
+    layers: Vec<SynthLayer>,
+    collision: Vec<u8>,
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -229,16 +258,45 @@ fn compact_eager_family_memory_bounds_and_negative_controls() {
         plain_load_info.bytes_max
     );
 
-    // --- 3. Ephemeral `.value()` across all maps populates zero caches ---
+    // --- 3. Ephemeral `.decode_as()` vs `.value() + from_value()` across all maps ---
+    let t_decode = Instant::now();
+    let decode_as_info = measure(|| {
+        for (i, name) in map_names.iter().enumerate() {
+            let map: SynthMap = compact_content
+                .decode_as(name)
+                .unwrap_or_else(|e| panic!("decode_as {name}: {e}"));
+            assert_eq!(map.id, format!("map_{i:03}"));
+            assert_eq!(map.layers.len(), 2);
+            assert_eq!(map.layers[0].tiles.len(), WIDTH * HEIGHT);
+            assert_eq!(map.collision.len(), WIDTH * HEIGHT);
+            drop(map);
+        }
+    });
+    let decode_as_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(
+        decode_as_info.bytes_current, 0,
+        "ephemeral .decode_as() across all maps must retain 0 bytes in Content"
+    );
+    assert!(
+        decode_as_info.bytes_max < plain_retained / 6,
+        "ephemeral .decode_as() peak ({} B) must stay O(1 map), far below full DOM ({} B)",
+        decode_as_info.bytes_max,
+        plain_retained
+    );
+
+    // Negative control: `.value() + serde_json::from_value` allocates the intermediate Value DOM.
+    let t_val = Instant::now();
     let value_loop_info = measure(|| {
         for (i, name) in map_names.iter().enumerate() {
             let Some(DocWire::File(v)) = compact_content.value(name) else {
                 panic!("missing {name}");
             };
-            assert_eq!(v["id"], json!(format!("map_{i:03}")));
-            drop(v);
+            let map: SynthMap = serde_json::from_value(v).expect("from_value");
+            assert_eq!(map.id, format!("map_{i:03}"));
+            drop(map);
         }
     });
+    let value_loop_ms = t_val.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(
         value_loop_info.bytes_current, 0,
         "ephemeral .value() across all maps must retain 0 bytes in Content"
@@ -248,6 +306,18 @@ fn compact_eager_family_memory_bounds_and_negative_controls() {
         "ephemeral .value() peak ({} B) must stay O(1 map), far below full DOM ({} B)",
         value_loop_info.bytes_max,
         plain_retained
+    );
+    assert!(
+        decode_as_info.bytes_total * 4 < value_loop_info.bytes_total,
+        ".decode_as() total bytes ({} B) must be >4x smaller than .value()+from_value ({} B)",
+        decode_as_info.bytes_total,
+        value_loop_info.bytes_total
+    );
+    assert!(
+        decode_as_info.count_total * 10 < value_loop_info.count_total,
+        ".decode_as() alloc count ({}) must be >10x smaller than .value()+from_value ({})",
+        decode_as_info.count_total,
+        value_loop_info.count_total
     );
 
     // Check retained bytes of compact Content BEFORE any `.get()`.
@@ -313,20 +383,46 @@ fn compact_eager_family_memory_bounds_and_negative_controls() {
         &mut s_patched,
     )
     .expect("patched loads");
-    let Some(DocWire::File(v0)) = patched_content.value(&map_names[0]) else {
-        panic!("patched map_000");
-    };
-    assert_eq!(v0["tile_size"], json!(32));
+    let patched_decode_as = measure(|| {
+        let map: SynthMap = patched_content
+            .decode_as(&map_names[0])
+            .expect("patched decode_as");
+        assert_eq!(map.tile_size, 32);
+        drop(map);
+    });
+    let patched_value_decode = measure(|| {
+        let Some(DocWire::File(v0)) = patched_content.value(&map_names[0]) else {
+            panic!("patched map_000");
+        };
+        let map: SynthMap = serde_json::from_value(v0).expect("patched from_value");
+        assert_eq!(map.tile_size, 32);
+        drop(map);
+    });
+    assert!(
+        patched_decode_as.bytes_total * 4 < patched_value_decode.bytes_total,
+        "patched member .decode_as() ({} B) must be >4x smaller than .value()+from_value ({} B)",
+        patched_decode_as.bytes_total,
+        patched_value_decode.bytes_total
+    );
     let patched_retained = retained_bytes_of(patched_content);
     println!(
         "maps={MAP_COUNT} ({WIDTH}x{HEIGHT}x2 layers): pretty={total_pretty_bytes} B, \
          plain_retained={plain_retained} B, compact_retained={compact_retained} B, \
-         plain_peak={} B, compact_peak={} B, value_loop_delta={} B, value_loop_peak={} B, \
+         plain_peak={} B, compact_peak={} B, \
+         decode_as_total={} B ({} allocs, {decode_as_ms:.1} ms, peak={} B), \
+         value_loop_total={} B ({} allocs, {value_loop_ms:.1} ms, peak={} B), \
+         patched_decode_as={} B vs patched_value={} B, \
          one_cached_retained={one_cached_retained} B, patched_retained={patched_retained} B",
         plain_load_info.bytes_max,
         compact_load_info.bytes_max,
-        value_loop_info.bytes_current,
+        decode_as_info.bytes_total,
+        decode_as_info.count_total,
+        decode_as_info.bytes_max,
+        value_loop_info.bytes_total,
+        value_loop_info.count_total,
         value_loop_info.bytes_max,
+        patched_decode_as.bytes_total,
+        patched_value_decode.bytes_total,
     );
     assert!(
         patched_retained < plain_retained / 3,
