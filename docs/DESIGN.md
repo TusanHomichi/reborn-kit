@@ -53,7 +53,9 @@ agrees. RMSE is a separate measurement for diagnostics.
 
 A `FrameReceipt` records a one-based `frame`, `width`, `height` and lowercase
 `sha256` of all raw RGB bytes. Check the original file pin separately when
-decoding an encoded image. The recording owns its clock, format version,
+decoding an encoded image. Use `sha256_reader` on an open file to identify
+large artifacts such as a producer executable without buffering the whole
+file. The recording owns its clock, format version,
 input hashes, producer identity and allowed video modes. No emulator links
 into this workspace. The same checks work on a recorded frame and a borrowed
 buffer from a live renderer.
