@@ -15,7 +15,7 @@ use std::fmt;
 pub mod backend;
 pub mod lockstep;
 mod receipt;
-pub use receipt::{FrameReceipt, sha256};
+pub use receipt::{FrameReceipt, sha256, sha256_reader};
 
 /// A nonempty rectangle in pixels, measured from the frame's top left.
 /// Checked against the frame at use time.

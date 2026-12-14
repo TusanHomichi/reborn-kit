@@ -22,6 +22,12 @@ fn the_reader_can_verify_the_full_recording_before_comparing_a_crop() {
     })
     .unwrap();
 
+    // Check an encoded recording independently of its decoded frame pins.
+    let digest = kit_oracle::sha256_reader(export.as_slice()).unwrap();
+    assert_eq!(digest, kit_oracle::sha256(&export));
+    let truncated = &export[..export.len() - 1];
+    assert_ne!(kit_oracle::sha256_reader(truncated).unwrap(), digest);
+
     let read: Recording = serde_json::from_slice(&export).unwrap();
     assert_eq!(read.clock, "after-draw");
     let [receipt] = read.frames.as_slice() else {

@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::io::{self, Read};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,8 +39,28 @@ impl TryFrom<Fields> for FrameReceipt {
 /// images and manifests. For an RGB24 receipt, use [`FrameReceipt::capture`].
 #[must_use]
 pub fn sha256(bytes: &[u8]) -> String {
+    hex_digest(Sha256::digest(bytes))
+}
+
+/// Hash an artifact from the reader's current position to EOF with bounded
+/// memory. This gives the same lowercase digest as [`sha256`] over the bytes
+/// read. Interrupted reads retry. Any other read error discards the digest.
+pub fn sha256_reader(mut reader: impl Read) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(hex_digest(hash.finalize())),
+            Ok(n) => hash.update(&buffer[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn hex_digest(digest: sha2::digest::Output<Sha256>) -> String {
     let mut hex = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
+    for byte in digest {
         write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
     }
     hex
