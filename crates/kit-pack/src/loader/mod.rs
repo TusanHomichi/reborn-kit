@@ -40,7 +40,7 @@ use crate::source::{PackSource, RelPath, read_json};
 use crate::ty::{Ty, named_tables};
 use crate::wire::encode;
 use doc::{BaseData, ComposeCx, DocComposed, DocState};
-use kit_diag::SourceMap;
+use kit_diag::{FileId, SourceMap};
 use mount::{Mounted, mount};
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet};
@@ -164,6 +164,24 @@ impl std::fmt::Debug for Content {
 }
 
 impl Content {
+    /// Parsed inputs to a document, in load order and then member order.
+    /// The IDs refer to the [`SourceMap`] supplied to the loader. This
+    /// skips unread lazy files and never reads a source or materializes a
+    /// compact tree. A missing document has no inputs.
+    pub fn document_sources<'a>(
+        &'a self,
+        doc: &str,
+    ) -> impl DoubleEndedIterator<Item = FileId> + use<'a> {
+        self.docs.get(doc).into_iter().flat_map(|state| {
+            let base = state.base.values().filter_map(|input| input.file);
+            let patches = state
+                .patches
+                .iter()
+                .flat_map(|layer| layer.files.values().map(|patch| patch.file));
+            base.chain(patches)
+        })
+    }
+
     /// A composed document (eager, or lazy and already requested).
     #[must_use]
     pub fn get(&self, doc: &str) -> Option<&Node> {

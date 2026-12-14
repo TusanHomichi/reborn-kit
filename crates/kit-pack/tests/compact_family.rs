@@ -356,6 +356,16 @@ fn compact_matches_non_compact_for_exact_numbers_ordering_extras_and_any() {
             compact.doc_names().collect::<Vec<_>>(),
             plain.doc_names().collect::<Vec<_>>()
         );
+        let paths = |name| {
+            compact
+                .document_sources(name)
+                .map(|id| s_compact.file(id).unwrap().path.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths("maps/a.json"), ["maps/a.json"]);
+        assert_eq!(paths("maps/b.json"), ["maps/b.json", "patches/maps/b.json"]);
+        assert_eq!(paths("maps/added.json"), ["patches/maps/added.json"]);
+        assert!(paths("maps/missing.json").is_empty());
         assert_eq!(compact.history().len(), plain.history().len());
         assert!(compact.history().len() >= 2, "records delete + remove");
         let deleted_key = if floats.allows_floats() {
@@ -541,6 +551,13 @@ fn silent_source_mutation_preserves_prior_bytes_and_reload_diagnostics_without_r
         "maps/cave.json",
         "{\n\"name\": \"corrupted_on_disk_not_reloaded\"\n",
     );
+
+    let cave = content
+        .document_sources("maps/cave.json")
+        .next_back()
+        .unwrap();
+    assert_eq!(sources.file(cave).unwrap().text, cave_original);
+    assert_eq!(root_src.read_count("maps/cave.json"), 1);
 
     // Ephemeral `.value()`, `.get()`, and `.doc()` MUST return prior bytes
     // with ZERO rereads from the mutable source.
