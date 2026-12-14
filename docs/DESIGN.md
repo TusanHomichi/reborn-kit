@@ -251,6 +251,21 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   recomposes one document transactionally after a file changes, and picks
   up a patch file that appeared after mount: a pending lazy document's new
   patch is shape- and conflict-checked and listed, without composing it.
+- **Dense file families.** Use `ContentSpecBuilder::compact` for large,
+  eager `EachFile` families. The loader composes the shared tables first,
+  then checks each family member against them before releasing its tree.
+  `Content::decode_as` streams a typed record from the validated JSON
+  snapshot. Precision-sensitive numbers use the same conversion as
+  `Content::value`. A shorthand expansion reaching the JSON depth limit
+  keeps its tree. When normalization
+  changes a value, the original base stays available for future patches.
+  Patched and overlay-added members keep their composed trees. Other members
+  build a tree on the first `Content::get`. Only a reload changes the
+  snapshot. Use `Content::document_sources` to locate the original text
+  in the caller's `SourceMap`, even after files change on disk. Use
+  `load_checked` to validate all documents in one pass. Lazy documents
+  retain checked input snapshots and publish their trees and provenance
+  on first access. `Content::compose_all` requests every pending document.
 - **What a spec states beyond types.** A string may name its character
   set (`Charset`): the decoder refuses another character at its token
   (`OutsideCharset`). A table may bound its rows (`min_rows`, `max_rows`,

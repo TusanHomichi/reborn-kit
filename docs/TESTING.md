@@ -41,6 +41,10 @@
   author fixes, post-merge constraints only over a whole merged state,
   assets resolved through the content and unordered replacements refused,
   and discovery across several places.
+- **Compact families** (`compact_family.rs`, `compact_alloc.rs`) compare
+  typed and JSON reads, patch ordering, diagnostics and reloads with
+  ordinary eager storage. A counting allocator checks retained bytes
+  and peak allocation on the same dense documents in both modes.
 - **What a game checks** (`consumer_rules.rs`, `family_refs.rs`): row
   counts of every composed table, nested ones included; budgets over
   nested tables, lists, sets and several tables; the game's rules; and
