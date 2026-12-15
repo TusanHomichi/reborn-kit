@@ -133,6 +133,14 @@ progress. The extended run gave each test command 20 seconds.
 | Division in place of `u32::MAX - 1` in `SourceMap::register` | Only reached when the number of registered files no longer fits in a `u32`. The suite does not allocate that many sources. |
 | `<=` in place of `<` in the last tie-break in `closest` | It can pick a different occurrence of the same spelling. The hint promises a spelling, with no identity guarantee. |
 
+A separate encoding regression used a malformed sequence after a
+multibyte key. The old source map dropped the entire file and placed the
+error at byte 0. The test now checks the first invalid byte, the retained
+prefix and the rendered position with and without a byte-order mark.
+The follow-up run limited to `source.rs` caught 22 of 28 mutations.
+Five did not compile. Only the same `SourceMap::register` overflow case
+above survived.
+
 ### Loader, pack seams and settings in v0.1
 
 The original run covered 14 files. The v0.2 fixes also have

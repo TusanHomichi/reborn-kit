@@ -12,7 +12,8 @@ pub struct SourceFile {
     pub source_label: String,
     /// Path inside that source.
     pub path: String,
-    /// File text (empty for path-only entries and invalid UTF-8).
+    /// File text, or the valid prefix up to the first encoding error.
+    /// Empty for path-only entries and after releasing the text.
     pub text: String,
 }
 
@@ -67,7 +68,8 @@ impl SourceMap {
     /// # Errors
     ///
     /// [`SyntaxErrorKind::NotUtf8`] for bytes that are not UTF-8, otherwise
-    /// the parser's [`SyntaxError`].
+    /// the parser's [`SyntaxError`]. An encoding error has a zero-width span
+    /// at the first invalid byte, immediately after the retained prefix.
     pub fn parse(
         &mut self,
         source_label: &str,
@@ -80,18 +82,23 @@ impl SourceMap {
             .parse_counts
             .entry((source_label.to_owned(), path.to_owned()))
             .or_default() += 1;
-        let text = String::from_utf8(bytes);
-        let utf8_ok = text.is_ok();
-        let file = self.register(source_label, path, text.unwrap_or_default());
-        if !utf8_ok {
-            return Err((
-                file,
-                SyntaxError {
-                    kind: SyntaxErrorKind::NotUtf8,
-                    span: Span::default(),
-                },
-            ));
-        }
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => {
+                let end = error.utf8_error().valid_up_to();
+                let prefix = std::str::from_utf8(&error.as_bytes()[..end])
+                    .expect("valid_up_to delimits a complete UTF-8 prefix");
+                let file = self.register(source_label, path, prefix.to_owned());
+                return Err((
+                    file,
+                    SyntaxError {
+                        kind: SyntaxErrorKind::NotUtf8,
+                        span: Span::new(end, end),
+                    },
+                ));
+            }
+        };
+        let file = self.register(source_label, path, text);
         let index = file.0 as usize;
         parse(file, &self.files[index].text)
             .map(|node| (file, node))

@@ -231,3 +231,42 @@ fn signed_exponents_and_number_boundaries_follow_token_rules() {
         assert_eq!(error.span, Span::new(0, text.len()), "{text}");
     }
 }
+
+#[test]
+fn not_utf8_points_to_the_first_bad_byte_after_the_bom() {
+    let mut sources = SourceMap::new();
+    for (prefix, invalid, line, column) in [
+        ("", &[0xff][..], 1, 1),
+        ("{\n  \"café\": \"", &[0xc3, b'x', b'"'][..], 2, 12),
+        ("[\r\n  \"🐈", &[0xf0, 0x9f][..], 2, 5),
+        ("null\n", &[0x80, b'\n'][..], 2, 1),
+    ] {
+        for bom in [b"".as_slice(), kit_diag::UTF8_BOM] {
+            let bytes = [bom, prefix.as_bytes(), invalid].concat();
+            let (file, error) = sources
+                .parse("pack", "bad.json", bytes)
+                .expect_err("invalid encoding must be rejected before JSON parsing");
+            assert_eq!(error.kind, SyntaxErrorKind::NotUtf8);
+            assert_eq!(error.span, Span::new(prefix.len(), prefix.len()));
+            assert_eq!(sources.file(file).unwrap().text, prefix);
+            let diagnostic = Diagnostic::error(
+                error.to_string(),
+                Some(Location {
+                    file,
+                    span: error.span,
+                    pointer: JsonPointer::root(),
+                }),
+            );
+            assert_eq!(
+                diagnostic.render(&sources),
+                format!("error: file is not UTF-8\n  --> pack/bad.json:{line}:{column}")
+            );
+            sources.release_text(file);
+            assert!(sources.file(file).unwrap().text.is_empty());
+        }
+    }
+    assert_eq!(
+        sources.parse_counts()[&("pack".into(), "bad.json".into())],
+        8
+    );
+}
