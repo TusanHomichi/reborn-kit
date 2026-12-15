@@ -299,8 +299,8 @@ fn migrate(
     loaded.settings
 }
 
-/// Issue #4 item 10: a v1 list naming packs that are gone keeps them, so
-/// the resolver, not the migration, says what became of each.
+/// Issue #4 item 10 requires the resolver to account for every migrated
+/// entry. Only a complete scan can prove which ids are gone.
 #[test]
 fn a_migrated_list_naming_missing_packs_mounts_and_reports_each() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -345,15 +345,40 @@ fn a_migrated_list_naming_missing_packs_mounts_and_reports_each() {
     let gone = PackId::new("gone-mod").expect("id");
     assert!(
         plan.adjustments
-            .contains(&Adjustment::StaleEntryDropped { id: gone }),
-        "{:?}",
-        plan.adjustments
+            .contains(&Adjustment::UnverifiedEntryKept { id: gone.clone() })
     );
+    assert!(plan.entries.iter().any(|entry| entry.id == gone));
     let [missing] = plan.invalid.as_slice() else {
         panic!("{:?}", plan.invalid)
     };
     assert_eq!(missing.source, lost.display().to_string());
     assert_eq!(missing.id, None);
+    assert!(missing.is_unreadable());
+
+    // The restored location identifies itself. It cannot be the absent
+    // mod, so a rescan of the persisted list can now drop that id.
+    mod_dir(&dir.path().join("lost"), "pack", &[]);
+    let mut saved = settings.mods;
+    saved.entries.clone_from(&plan.entries);
+    let rescanned = mount(
+        &content_spec(),
+        &[&root],
+        &places,
+        &[],
+        &saved,
+        &mut sources,
+    );
+    let plan = &rescanned.plan;
+    assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.errors);
+    assert!(rescanned.content.is_some(), "{:?}", rescanned.report);
+    assert!(plan.invalid.is_empty());
+    assert!(plan.entries.iter().all(|entry| entry.id != gone));
+    assert!(
+        plan.adjustments
+            .contains(&Adjustment::StaleEntryDropped { id: gone }),
+        "{:?}",
+        plan.adjustments
+    );
 }
 
 #[test]

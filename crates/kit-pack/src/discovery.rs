@@ -76,6 +76,21 @@ pub enum DiscoveryEntry<Ext> {
     },
 }
 
+/// Whether discovery failed before it could identify the candidate.
+/// Until the next complete scan, saved ids unmatched by discovery might
+/// belong to this source. A listed file that vanished during the read
+/// counts as an incomplete scan. A malformed manifest or a disallowed
+/// link inside a pack is a conclusive validation failure.
+#[must_use]
+pub fn is_unreadable(id: Option<&PackId>, error: &KitPackError) -> bool {
+    id.is_none()
+        && matches!(
+            error.kind.as_ref(),
+            KitPackErrorKind::Source(source)
+                if matches!(source.kind, SourceErrorKind::Io(_) | SourceErrorKind::NotFound)
+        )
+}
+
 /// Opens one pack: lists its files once, requires `mod.json`, rejects legacy
 /// descriptor names, and decodes the manifest.
 ///
@@ -295,6 +310,9 @@ fn has_descriptor(path: &Path) -> std::io::Result<bool> {
             Err(e) => return Err(e),
         }
     }
+    // NotFound for every name could also mean the folder disappeared
+    // after its parent was listed.
+    fs::metadata(path)?;
     Ok(false)
 }
 
@@ -330,7 +348,16 @@ fn candidate<Ext: GameExt>(
                 Ok(true) => {}
             }
         }
-        return entry_for(Arc::new(DirectorySource::new(path)), label, sources);
+        let entry = entry_for(Arc::new(DirectorySource::new(path)), label.clone(), sources);
+        // A scanned folder passed has_descriptor. Losing the descriptor
+        // before the source lists its files is also an incomplete scan.
+        if !named
+            && matches!(&entry, DiscoveryEntry::Invalid { error, .. }
+            if matches!(*error.kind, KitPackErrorKind::MissingManifest))
+        {
+            return invalid(std::io::ErrorKind::NotFound.into());
+        }
+        return entry;
     }
     match containers.iter().find(|c| c.claims(&file_name(path))) {
         Some(format) => match format.open(path) {

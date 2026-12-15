@@ -5,6 +5,7 @@
 //! the default, and the messages plan errors print.
 
 mod matrix;
+mod support;
 
 use kit_pack::manifest::PackKind;
 use kit_pack::report::{KitPackError, KitPackErrorKind};
@@ -468,5 +469,248 @@ fn broken_copies_share_the_valid_candidates_flag_without_displacing_it() {
                 (RowState::Invalid, expected)
             );
         }
+    }
+}
+
+// A scan can report the failed source but have no id to associate with it.
+// Until discovery succeeds, no client can distinguish an absent saved mod
+// from one hidden behind that failure.
+fn source_failure(claims: Option<&str>, kind: kit_pack::source::SourceErrorKind) -> Candidate {
+    let source = "mods/unavailable".to_owned();
+    Candidate::Invalid {
+        source: source.clone(),
+        id: claims.map(id),
+        error: KitPackErrorKind::Source(kit_pack::source::SourceError {
+            source_label: source,
+            path: None,
+            kind,
+        })
+        .into(),
+    }
+}
+
+fn partial_scan(candidates: &[Candidate], entries: &str, strategy: Strategy) -> ResolvedPlan {
+    let root = M::base().0;
+    resolve(
+        &ResolveInput {
+            roots: std::slice::from_ref(&root),
+            default_root: Some(&root.id),
+            candidates,
+            entries: &saved(entries),
+        },
+        strategy,
+    )
+}
+
+#[test]
+fn incomplete_scan_distinguishes_a_vanished_manifest_from_an_absent_one() {
+    use kit_diag::SourceMap;
+    use kit_pack::discovery::open_pack;
+    use kit_pack::source::{MemorySource, PackSource, RelPath, SourceError};
+    use std::sync::Arc;
+
+    struct VanishingManifest;
+    impl PackSource for VanishingManifest {
+        fn label(&self) -> &str {
+            "offline"
+        }
+        fn list(&self) -> Result<Vec<RelPath>, SourceError> {
+            Ok(vec![RelPath::parse("mod.json").unwrap()])
+        }
+        fn read(&self, path: &RelPath) -> Result<Vec<u8>, SourceError> {
+            MemorySource::new(self.label()).read(path)
+        }
+    }
+
+    let failed = |source: Arc<dyn PackSource>| Candidate::Invalid {
+        source: source.label().to_owned(),
+        id: None,
+        error: open_pack::<support::TestExt>(source, &mut SourceMap::new()).unwrap_err(),
+    };
+    let vanished = failed(Arc::new(VanishingManifest));
+    let absent = failed(Arc::new(MemorySource::new("empty")));
+    for strategy in BOTH {
+        let retry = partial_scan(std::slice::from_ref(&vanished), "~offline", strategy);
+        assert!(retry.invalid[0].is_unreadable());
+        assert_eq!(retry.entries, saved("~offline"));
+        let complete = partial_scan(std::slice::from_ref(&absent), "~offline", strategy);
+        assert!(!complete.invalid[0].is_unreadable());
+        assert!(complete.entries.is_empty());
+    }
+}
+
+#[test]
+fn incomplete_scan_keeps_a_mod_disabled_when_the_folder_returns() {
+    use kit_diag::SourceMap;
+    use kit_pack::discovery::{DiscoveryEntry, ScanPath, discover};
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("mods");
+    // A non-directory makes read_dir fail even for privileged test runners.
+    fs::write(&folder, b"").unwrap();
+    let scan = || {
+        discover::<support::TestExt>(
+            &[ScanPath::Folder(folder.clone())],
+            &[],
+            &mut SourceMap::new(),
+        )
+        .into_iter()
+        .map(|entry| match entry {
+            DiscoveryEntry::Pack(pack) => Candidate::Valid(ModInfo::of(&pack)),
+            DiscoveryEntry::Invalid { label, id, error } => Candidate::Invalid {
+                source: label,
+                id,
+                error,
+            },
+            DiscoveryEntry::Ignored { .. } => panic!("unexpected ignored path"),
+        })
+        .collect::<Vec<_>>()
+    };
+    let failed = scan();
+    fs::remove_file(&folder).unwrap();
+    let hidden = folder.join("hidden");
+    fs::create_dir_all(&hidden).unwrap();
+    fs::write(
+        hidden.join("mod.json"),
+        support::manifest("hidden", "overlay", serde_json::json!({})),
+    )
+    .unwrap();
+    let restored = scan();
+    let root = M::base().0;
+    for strategy in BOTH {
+        let initial = partial_scan(&failed, "~hidden gone", strategy);
+        assert!(initial.invalid[0].is_unreadable());
+        assert_eq!(initial.entries, saved("~hidden gone"));
+        let plan = resolve(
+            &ResolveInput {
+                roots: std::slice::from_ref(&root),
+                default_root: Some(&root.id),
+                candidates: &restored,
+                entries: &initial.entries,
+            },
+            strategy,
+        );
+        assert!(plan.invalid.is_empty());
+        assert_eq!(plan.entries, saved("~hidden"));
+        assert_eq!(plan.load_order, [id("base")]);
+        assert_eq!(
+            plan.adjustments,
+            [Adjustment::StaleEntryDropped { id: id("gone") }]
+        );
+    }
+}
+
+#[test]
+fn incomplete_scan_preserves_unknown_flags_and_slots_without_loading_them() {
+    use kit_pack::source::SourceErrorKind::Io;
+    for strategy in BOTH {
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::NotADirectory,
+        ] {
+            let mods = [
+                Candidate::Valid(M::overlay("a").0),
+                Candidate::Valid(M::overlay("new").0),
+                source_failure(None, Io(kind)),
+            ];
+            let plan = partial_scan(&mods, "hidden a ~offline hidden", strategy);
+            assert_eq!(plan.status, PlanStatus::Ready);
+            assert_eq!(plan.entries, saved("hidden a ~offline new"));
+            assert_eq!(plan.load_order, [id("base"), id("a"), id("new")]);
+            assert_eq!(plan.rows.len(), 4);
+            assert_eq!(plan.rows.last().unwrap().state, RowState::Invalid);
+            assert!(!plan.rows.last().unwrap().enabled);
+            assert_eq!(
+                plan.adjustments,
+                [
+                    Adjustment::UnverifiedEntryKept { id: id("hidden") },
+                    Adjustment::UnverifiedEntryKept { id: id("offline") },
+                    Adjustment::DuplicateEntryDropped { id: id("hidden") },
+                    Adjustment::NewModEnabled { id: id("new") },
+                ]
+            );
+            // Revalidate after the folder is readable. A restored pack
+            // keeps its previous flag, while a genuine removal is now known.
+            let restored = [
+                Candidate::Valid(M::overlay("offline").0),
+                Candidate::Valid(M::overlay("a").0),
+                Candidate::Valid(M::overlay("new").0),
+            ];
+            let root = M::base().0;
+            let next = resolve(
+                &ResolveInput {
+                    roots: std::slice::from_ref(&root),
+                    default_root: Some(&root.id),
+                    candidates: &restored,
+                    entries: &plan.entries,
+                },
+                strategy,
+            );
+            assert_eq!(next.entries, saved("a ~offline new"));
+            assert_eq!(next.load_order, plan.load_order);
+            assert_eq!(
+                next.adjustments,
+                [Adjustment::StaleEntryDropped { id: id("hidden") }]
+            );
+        }
+    }
+}
+
+#[test]
+fn incomplete_scan_preserves_slots_in_suggestions_and_never_satisfies_a_dependency() {
+    use kit_pack::source::SourceErrorKind::Io;
+    let unreadable = source_failure(None, Io(std::io::ErrorKind::PermissionDenied));
+    for strategy in BOTH {
+        let plan = partial_scan(
+            &[
+                Candidate::Valid(M::overlay("a").after("b").0),
+                Candidate::Valid(M::overlay("b").0),
+                unreadable.clone(),
+            ],
+            "a ~z b",
+            strategy,
+        );
+        assert_eq!(plan.status, PlanStatus::NeedsReorder);
+        assert_eq!(plan.entries, saved("a ~z b"));
+        assert_eq!(plan.suggestion.unwrap().entries, saved("b ~z a"));
+
+        let blocked = partial_scan(
+            &[
+                Candidate::Valid(M::overlay("a").requires("hidden", "*").0),
+                unreadable.clone(),
+            ],
+            "hidden a",
+            strategy,
+        );
+        assert_eq!(blocked.status, PlanStatus::Blocked);
+        assert_eq!(blocked.entries, saved("hidden a"));
+        assert_eq!(
+            blocked.missing[0].problem,
+            kit_pack::resolver::MissingProblem::Absent
+        );
+    }
+}
+
+#[test]
+fn identified_and_non_io_failures_still_allow_stale_entry_cleanup() {
+    use kit_pack::source::SourceErrorKind::{Io, Symlink};
+    for strategy in BOTH {
+        let candidates = [
+            source_failure(Some("known"), Io(std::io::ErrorKind::PermissionDenied)),
+            source_failure(None, Symlink),
+            Candidate::Invalid {
+                source: "mods/malformed".to_owned(),
+                id: None,
+                error: KitPackErrorKind::MissingManifest.into(),
+            },
+        ];
+        let plan = partial_scan(&candidates, "gone ~known", strategy);
+        assert_eq!(plan.entries, saved("~known"));
+        assert_eq!(
+            plan.adjustments,
+            [Adjustment::StaleEntryDropped { id: id("gone") }]
+        );
     }
 }
