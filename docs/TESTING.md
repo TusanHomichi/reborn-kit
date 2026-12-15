@@ -96,7 +96,7 @@
 - **Settings** (`kit-settings/tests/settings.rs`, `edges.rs`): fail-closed
   loading, atomic saves, backups that never overwrite, and the migration
   chain, including versions outside it and a damaged file behind a symlink.
-- **Diagnostics** (`kit-diag/tests/edges.rs`): every string escape, `\u`
+- **Diagnostics** (`kit-diag/tests/`): every string escape, `\u`
   escapes and surrogate pairs, strict decoding of unknown fields and
   malformed enums, and which serde shapes keep strictness and lenient
   reports (struct variants do; buffered shapes do not, see
@@ -104,13 +104,39 @@
 
 ## Mutation testing [local]
 
-This run is from v0.1 and was not repeated for v0.2 or v0.3; v0.2's
-changes were each checked with the targeted mutants below.
+### Diagnostics in v0.4
 
-The mutated scope is the code with the fewest property tests: the loader,
-the pack seams and the settings store (14 files). The patch engine,
-resolver and `kit-diag` were not mutated; their laws, fuzz and matrix
-suites cover them instead.
+The local run used `cargo-mutants` 27.1.0 and the `kit-diag` suite alone.
+The same 378 mutations ran before and after extending the tests on
+`09ca26b`. The new cases check diagnostic text, token spans, escaped
+pointers, source lifetimes, collection size hints, numeric limits, nesting,
+duplicate keys and spelling suggestions.
+
+```sh
+cargo mutants -p kit-diag --test-package kit-diag \
+  --file 'crates/kit-diag/src/**/*.rs' --no-shuffle --timeout 20
+```
+
+| Suite | Caught | Missed | Did not compile | Timed out |
+|---|---:|---:|---:|---:|
+| Original | 260 | 51 | 62 | 5 |
+| Extended | 306 | 5 | 62 | 5 |
+
+The five timeouts change cursor movement while reading whitespace,
+arrays, strings, escapes or digits. Each can stop the parser making
+progress. The extended run gave each test command 20 seconds.
+
+| Surviving mutation | What the tests can observe |
+|---|---|
+| Two changes to the duplicate index condition in `Parser::object` | They change when the index is built. Both lookup paths still report the same duplicate and first key, including at the size threshold. |
+| Multiplication in place of `start + 1` in `Parser::number` | The error span ends at the greater of this value and the cursor. Every failing number has already consumed a sign or digit. |
+| Division in place of `u32::MAX - 1` in `SourceMap::register` | Only reached when the number of registered files no longer fits in a `u32`. The suite does not allocate that many sources. |
+| `<=` in place of `<` in the last tie-break in `closest` | It can pick a different occurrence of the same spelling. The hint promises a spelling, with no identity guarantee. |
+
+### Loader, pack seams and settings in v0.1
+
+The original run covered 14 files. The v0.2 fixes also have
+[targeted mutants](#targeted-mutants).
 
 ```sh
 cargo mutants --test-workspace=true -j 2 \

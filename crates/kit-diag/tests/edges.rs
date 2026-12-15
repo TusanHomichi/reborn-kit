@@ -104,6 +104,29 @@ fn an_unknown_field_of_a_struct_that_allows_them_names_its_fields_when_strict() 
 }
 
 #[test]
+fn displayed_decode_errors_keep_the_reason_and_the_escaped_pointer() {
+    let input = node(r#"{"speed": 1, "inner": {"a/b~c": 2}}"#);
+    let error = decode::<Loose>(&input).expect_err("unknown nested key");
+    assert_eq!(error.kind.to_string(), "unknown field `a/b~c`");
+    assert_eq!(
+        error.to_string(),
+        "unknown field `a/b~c` at `/inner/a~1b~0c`"
+    );
+}
+
+#[test]
+fn explicit_null_decodes_as_an_absent_option_in_both_modes() {
+    let absent = node(r#"{"speed": 1, "inner": null, "mode": null}"#);
+    let value = decode::<Loose>(&absent).expect("strict");
+    assert_eq!(value.inner, None);
+    assert_eq!(value.mode, None);
+    let (lenient, skipped) = decode_lenient::<Loose>(&absent).expect("lenient");
+    assert_eq!(lenient, value);
+    assert!(skipped.is_empty());
+    assert_eq!(decode::<Option<u8>>(&node("0")).unwrap(), Some(0));
+}
+
+#[test]
 fn lenient_decoding_still_skips_unknown_fields_of_struct_variants() {
     let (value, skipped) = decode_lenient::<Loose>(&node(
         r#"{"speed": 1, "mode": {"slow": {"factor": 2, "y": 0}}}"#,
