@@ -123,7 +123,7 @@ pub enum PlanStatus {
     Blocked,
 }
 
-/// A change the resolver made to the saved entries (always reported).
+/// How the resolver handled new, missing or repeated entries and root changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Adjustment {
@@ -147,6 +147,12 @@ pub enum Adjustment {
     },
     /// A saved entry names a pack that is no longer present.
     StaleEntryDropped {
+        /// Pack id.
+        id: PackId,
+    },
+    /// An incomplete scan could not verify an unmatched saved entry.
+    /// Its flag and position are preserved for the next scan.
+    UnverifiedEntryKept {
         /// Pack id.
         id: PackId,
     },
@@ -217,6 +223,14 @@ pub struct InvalidPack {
     pub id: Option<PackId>,
     /// Why.
     pub error: KitPackError,
+}
+
+impl InvalidPack {
+    /// An I/O failure prevented discovery from identifying this candidate.
+    #[must_use]
+    pub fn is_unreadable(&self) -> bool {
+        crate::discovery::is_unreadable(self.id.as_ref(), &self.error)
+    }
 }
 
 /// Errors no reordering can fix.
@@ -334,12 +348,15 @@ pub struct ResolvedPlan {
     pub root: Option<PackId>,
     /// Root then overlays, in load order (empty unless `Ready`).
     pub load_order: Vec<PackId>,
-    /// Normalized entries to persist (new packs added, stale ones dropped;
-    /// an entry whose pack is invalid is kept, with its flag and place).
+    /// Normalized entries to persist. New packs are added and invalid ones
+    /// retain their flags and positions. Unmatched saved ids stay in place
+    /// while any candidate is [unreadable](InvalidPack::is_unreadable).
+    /// The next complete scan drops any entries that are still absent.
     pub entries: Vec<ModEntry>,
-    /// Rows to display, in entry order, invalid candidates last.
+    /// Rows for discovered packs in entry order, then unclaimed invalid
+    /// candidates. Unmatched saved ids have no source to display.
     pub rows: Vec<PlanRow>,
-    /// Every change made to the saved entries.
+    /// Every change to the saved entries and any entries kept pending a rescan.
     pub adjustments: Vec<Adjustment>,
     /// Player-order violations, each a minimal cycle naming its edges.
     pub violations: Vec<Vec<Edge>>,

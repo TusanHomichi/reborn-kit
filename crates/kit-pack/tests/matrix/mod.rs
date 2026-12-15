@@ -222,6 +222,7 @@ pub fn outcome(plan: &ResolvedPlan) -> String {
             Adjustment::NewModDisabled { id } => format!("+~{id}"),
             Adjustment::NewModPlaced { id, index } => format!("placed {id}@{index}"),
             Adjustment::StaleEntryDropped { id } => format!("stale {id}"),
+            Adjustment::UnverifiedEntryKept { id } => format!("unverified {id}"),
             Adjustment::DuplicateEntryDropped { id } => format!("dup-entry {id}"),
             Adjustment::RootReplaced { default, by } => format!("root {default}->{by}"),
             _ => "other".to_owned(),

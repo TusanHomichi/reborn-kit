@@ -31,10 +31,17 @@ pub use types::{
     RowState, Strategy, Suggestion,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Saved,
+    Unverified,
+    New,
+}
+
 struct Draft {
     id: PackId,
     enabled: bool,
-    from_player: bool,
+    origin: Origin,
 }
 
 /// Resolves `input` with tie-breaker `strategy`.
@@ -108,20 +115,29 @@ pub fn resolve(input: &ResolveInput<'_>, strategy: Strategy) -> ResolvedPlan {
 
     // Draft: saved entries first (normalized), then new packs: enabled,
     // except total conversions.
+    let incomplete = invalid.iter().any(InvalidPack::is_unreadable);
     let mut draft: Vec<Draft> = Vec::new();
     let mut seen = BTreeSet::new();
     for e in input.entries {
         if !seen.insert(e.id.clone()) {
             adjustments.push(Adjustment::DuplicateEntryDropped { id: e.id.clone() });
-        } else if !is_root_id(&e.id) && (by_id.contains_key(&e.id) || broken.contains_key(&e.id)) {
-            draft.push(Draft {
-                id: e.id.clone(),
-                enabled: e.enabled,
-                from_player: true,
-            });
-        } else {
-            adjustments.push(Adjustment::StaleEntryDropped { id: e.id.clone() });
+            continue;
         }
+        let known = by_id.contains_key(&e.id) || broken.contains_key(&e.id);
+        if is_root_id(&e.id) || (!known && !incomplete) {
+            adjustments.push(Adjustment::StaleEntryDropped { id: e.id.clone() });
+            continue;
+        }
+        draft.push(Draft {
+            id: e.id.clone(),
+            enabled: e.enabled,
+            origin: if known {
+                Origin::Saved
+            } else {
+                adjustments.push(Adjustment::UnverifiedEntryKept { id: e.id.clone() });
+                Origin::Unverified
+            },
+        });
     }
     for (id, list) in &by_id {
         if seen.contains(id) || is_root_id(id) {
@@ -136,7 +152,7 @@ pub fn resolve(input: &ResolveInput<'_>, strategy: Strategy) -> ResolvedPlan {
         draft.push(Draft {
             id: id.clone(),
             enabled,
-            from_player: false,
+            origin: Origin::New,
         });
     }
 
@@ -372,7 +388,7 @@ fn order_plan(
     let draft_pos: Vec<usize> = active.iter().map(|(i, _)| *i).collect();
     let player_pos: Vec<Option<usize>> = active
         .iter()
-        .map(|(i, _)| draft[*i].from_player.then_some(*i))
+        .map(|(i, _)| (draft[*i].origin == Origin::Saved).then_some(*i))
         .collect();
     let by_draft: Vec<usize> = {
         let mut v: Vec<usize> = (0..active.len()).collect();
@@ -409,7 +425,7 @@ fn order_plan(
             let moved_new = draft
                 .iter()
                 .position(|d| d.id == e.id)
-                .is_some_and(|i| !draft[i].from_player && i != index);
+                .is_some_and(|i| draft[i].origin == Origin::New && i != index);
             if moved_new {
                 plan.adjustments.push(Adjustment::NewModPlaced {
                     id: e.id.clone(),
@@ -466,8 +482,8 @@ fn merged_entries(draft: &[Draft], active: &[(usize, &ModInfo)], order: &[usize]
     out
 }
 
-/// Strategy A over every entry (disabled ones included, as a typical
-/// auto-sort does): a canonical order that forgets the player's arrangement. Only the
+/// Strategy A gives every identified entry (disabled ones included)
+/// a canonical order that forgets the player's arrangement. Only the
 /// active packs' rules constrain it; a disabled pack's rules do not load, so
 /// they can neither block nor bend the suggestion.
 fn lexicographic_entries(
@@ -482,11 +498,24 @@ fn lexicographic_entries(
     }
     let order = order::lexicographic(&ids, &preds)
         .expect("active rules are acyclic once rule cycles are ruled out");
-    let entries: Vec<ModEntry> = order
+    // Sort only identified packs. A suggestion must leave unverified
+    // entries in their original slots so accepting it is safe during an outage.
+    let mut sorted = order
         .iter()
-        .map(|&i| ModEntry {
-            id: ids[i].clone(),
-            enabled: draft[i].enabled,
+        .copied()
+        .filter(|&i| draft[i].origin != Origin::Unverified);
+    let entries = draft
+        .iter()
+        .map(|slot| {
+            let item = if slot.origin == Origin::Unverified {
+                slot
+            } else {
+                &draft[sorted.next().expect("one sorted item per identified pack")]
+            };
+            ModEntry {
+                id: item.id.clone(),
+                enabled: item.enabled,
+            }
         })
         .collect();
     let active_order: Vec<usize> = order
@@ -534,24 +563,25 @@ fn rows(
         if enabled && broken.contains_key(&id) {
             enabled_claims.insert(&entry.id);
         }
-        let first = by_id.get(&id).and_then(|l| l.first());
-        if first.is_none()
-            && let Some(&ix) = broken.get(&id)
-        {
-            listed.insert(ix);
-            rows.push(PlanRow {
-                id: Some(id),
-                source: plan.invalid[ix].source.clone(),
-                version: None,
-                kind: None,
-                enabled,
-                state: RowState::Invalid,
-            });
+        let Some(first) = by_id.get(&id).and_then(|l| l.first()) else {
+            // An unverified entry has no source. The failed scan already
+            // has its own diagnostic row and cannot claim this id.
+            if let Some(&ix) = broken.get(&id) {
+                listed.insert(ix);
+                rows.push(PlanRow {
+                    id: Some(id),
+                    source: plan.invalid[ix].source.clone(),
+                    version: None,
+                    kind: None,
+                    enabled,
+                    state: RowState::Invalid,
+                });
+            }
             continue;
-        }
+        };
         let state = if duplicates.contains(&id) {
             RowState::Duplicate
-        } else if first.is_some_and(|m| matches!(m.kind, PackKind::Base | PackKind::Sandbox)) {
+        } else if matches!(first.kind, PackKind::Base | PackKind::Sandbox) {
             RowState::Misplaced
         } else if !enabled {
             RowState::Disabled
@@ -563,9 +593,9 @@ fn rows(
             RowState::Waiting
         };
         rows.push(PlanRow {
-            source: first.map_or_else(String::new, |m| m.source.clone()),
-            version: first.map(|m| m.version.clone()),
-            kind: first.map(|m| m.kind),
+            source: first.source.clone(),
+            version: Some(first.version.clone()),
+            kind: Some(first.kind),
             id: Some(id),
             enabled,
             state,

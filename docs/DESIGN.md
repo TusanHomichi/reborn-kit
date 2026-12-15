@@ -373,7 +373,7 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
 `resolve` turns the game's roots, discovered candidates and the player's
 saved entries into a UI-ready plan: the load order, rows to display,
 adjustments (new packs are added enabled, except a total conversion, which
-would replace the root and is added disabled; stale entries are dropped),
+would replace the root and is added disabled),
 violations of the player's order with a one-click suggestion, missing
 dependencies, declared conflicts, and errors no reorder can fix. Disabled
 entries keep their slots and their rules are ignored.
@@ -391,6 +391,16 @@ entries keep their slots and their rules are ignored.
   a valid pack does not shadow it. Saves follow what loads
   ([`save_plan`](#packs)), so a broken total conversion's saves are never
   opened under the base.
+- **Missing packs and incomplete scans.** A complete scan drops stale saved
+  ids. If an I/O error prevents discovery from identifying a candidate,
+  including a manifest that disappears between listing and reading,
+  `InvalidPack::is_unreadable()` marks the gap. The resolver reports each
+  unmatched saved id as `UnverifiedEntryKept`. Those entries keep their
+  positions and flags, including in reorder suggestions. They supply
+  no content, satisfy no dependencies and have no source row of their own.
+  The next complete scan either restores the pack or drops the stale entry.
+  Malformed manifests and links refused inside a pack still count as
+  completed checks.
 - **A missing root is one error.** A default root that is not among the
   roots is `UnknownRoot` alone; `NoRoot` means none was named and no
   total conversion is enabled.
