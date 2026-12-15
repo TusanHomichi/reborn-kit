@@ -204,7 +204,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn special_bits_are_removed_even_in_a_sandbox_that_forbids_setgid() {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
         // Some build sandboxes deny chmod with either set-ID bit. Exercise
         // every mode decision there and the same correction on a real sticky
@@ -220,12 +220,37 @@ mod tests {
         normalize_new_directory(&sticky, &created).unwrap();
         assert_eq!(fs::metadata(&sticky).unwrap().mode() & 0o7777, 0o700);
 
-        if let Err(error) = fs::set_permissions(root.path(), fs::Permissions::from_mode(0o2700)) {
-            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        // Linux ignores setgid in mkdir's mode. Establish inheritance with
+        // chmod and prove it on an ordinary sibling before testing the API.
+        // On systems forbidding set-ID changes, exercise a real mode repair
+        // through create_private_dir in the mask integration test.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o7777;
+            let before = mode(root.path());
+            match fs::set_permissions(root.path(), fs::Permissions::from_mode(0o2700)) {
+                Ok(()) => {
+                    assert_eq!(mode(root.path()), 0o2700);
+                    let sibling = root.path().join("control");
+                    fs::DirBuilder::new().mode(0o700).create(&sibling).unwrap();
+                    assert_eq!(mode(&sibling), 0o2700);
+                    let child = root.path().join("capture");
+                    create_private_dir(&child).unwrap();
+                    assert_eq!(mode(&child), 0o700);
+                    assert_eq!(mode(&sibling), 0o2700);
+                    assert_eq!(mode(root.path()), 0o2700);
+                }
+                Err(error) => {
+                    assert_eq!(
+                        error.raw_os_error(),
+                        Some(rustix::io::Errno::PERM.raw_os_error())
+                    );
+                    assert_eq!(mode(root.path()), before);
+                    eprintln!("kernel denied the setgid fixture: {error}");
+                }
+            }
         }
-        let child = root.path().join("capture");
-        create_private_dir(&child).unwrap();
-        assert_eq!(fs::metadata(&child).unwrap().mode() & 0o7777, 0o700);
     }
 
     #[cfg(unix)]
