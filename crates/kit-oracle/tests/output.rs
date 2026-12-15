@@ -22,7 +22,7 @@ fn leaves(dir: &Path) -> Vec<OsString> {
 
 #[cfg(unix)]
 fn mode(path: &Path) -> u32 {
-    fs::metadata(path).unwrap().permissions().mode() & 0o777
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
 }
 
 #[cfg(unix)]
@@ -169,4 +169,46 @@ fn simultaneous_publishers_have_one_complete_winner_without_staging_leaks() {
     assert_eq!(fs::read(&target).unwrap(), payloads[*winners[0]]);
     assert_eq!(leaves(root.path()), vec![OsString::from("shared.bin")]);
     assert_no_staging(root.path());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_writer_restores_owner_access_masked_at_creation() {
+    // Limit the mask to a child process. Other tests create files concurrently.
+    const CHILD: &str = "KIT_ORACLE_TEST_MASKED_DIR";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let dir = Path::new(&path);
+        create_private_dir(dir).unwrap();
+        assert_eq!(mode(dir), 0o700);
+        let frame = dir.join("frame");
+        publish_new(&frame, b"private").unwrap();
+        assert_eq!(mode(&frame), 0o600);
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    for mask in ["0200", "0400", "0777"] {
+        let dir = root.path().join(mask);
+        let status = std::process::Command::new("sh")
+            .args(["-c", r#"umask "$1" && shift && exec "$@""#, "sh", mask])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_writer_restores_owner_access_masked_at_creation",
+            ])
+            .env(CHILD, &dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "umask {mask}");
+        assert_eq!(fs::read(dir.join("frame")).unwrap(), b"private");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_directories_clear_inherited_special_bits() {
+    let root = tempfile::tempdir().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o2700)).unwrap();
+    let dir = root.path().join("capture");
+    create_private_dir(&dir).unwrap();
+    assert_eq!(mode(&dir), 0o700);
 }

@@ -24,16 +24,62 @@ pub fn is_staging_name(leaf: &OsStr) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case(STAGING_PREFIX.as_bytes()))
 }
 
-/// Create one new directory. On Unix its initial mode is at most 0700.
+/// Create one new directory. On Unix its initial mode is at most 0700,
+/// with owner access restored before success if masked by the process.
 /// Existing entries, including symlinks, fail without changing permissions.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+        let created = fs::symlink_metadata(path)?;
+        if !created.is_dir() {
+            return Err(io::Error::other("expected the new capture directory"));
+        }
+        if created.mode() & 0o7777 != 0o700 {
+            set_owner_access(path, &created)?;
+            let ready = fs::symlink_metadata(path)?;
+            if (ready.dev(), ready.ino()) != (created.dev(), created.ino())
+                || ready.mode() & 0o7777 != 0o700
+            {
+                return Err(io::Error::other(
+                    "capture directory was replaced or is not private",
+                ));
+            }
+        }
+        Ok(())
     }
-    builder.create(path)
+    #[cfg(not(unix))]
+    fs::create_dir(path)
+}
+
+// A mask can even prohibit opening the directory for reading. Linux lacks a
+// portable no-follow chmodat, so pin the directory without read access and
+// address that descriptor via procfs. Never chmod a replacement symlink.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_owner_access(path: &Path, created: &fs::Metadata) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = File::from(open(path, flags, Mode::empty())?);
+    let opened = dir.metadata()?;
+    if (opened.dev(), opened.ino()) != (created.dev(), created.ino()) {
+        return Err(io::Error::other("capture directory was replaced"));
+    }
+    fs::set_permissions(
+        format!("/proc/self/fd/{}", dir.as_raw_fd()),
+        fs::Permissions::from_mode(0o700),
+    )
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn set_owner_access(path: &Path, _created: &fs::Metadata) -> io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, Mode, chmodat};
+
+    chmodat(CWD, path, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(())
 }
 
 /// Write all bytes to a private sibling, sync the file and publish it with
@@ -59,7 +105,15 @@ fn publish_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) ->
         ));
     }
     let parent = path.parent().expect("path has a file name");
-    let (staged, mut file) = Stage::create(parent)?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (staged, mut file) = Stage::create(parent, &NEXT)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
     let result = write(&mut file).and_then(|()| file.sync_all());
     drop(file);
     result?;
@@ -80,8 +134,7 @@ fn publish_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) ->
 struct Stage(PathBuf);
 
 impl Stage {
-    fn create(parent: &Path) -> io::Result<(Self, File)> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
+    fn create(parent: &Path, next: &AtomicU64) -> io::Result<(Self, File)> {
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
@@ -91,7 +144,7 @@ impl Stage {
         }
         let pid = std::process::id();
         for _ in 0..64 {
-            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let seq = next.fetch_add(1, Ordering::Relaxed);
             let name = parent.join(format!("{STAGING_PREFIX}{pid}-{seq}.tmp"));
             match options.open(&name) {
                 Ok(file) => return Ok((Self(name), file)),
@@ -121,6 +174,21 @@ impl Drop for Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_staging_collision_is_skipped_and_never_owned() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir
+            .path()
+            .join(format!("{STAGING_PREFIX}{}-0.tmp", std::process::id()));
+        fs::write(&other, b"still in use").unwrap();
+        let (stage, file) = Stage::create(dir.path(), &AtomicU64::new(0)).unwrap();
+        assert_ne!(stage.0, other);
+        drop(file);
+        drop(stage);
+        assert_eq!(fs::read(other).unwrap(), b"still in use");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn incomplete_bytes_never_reach_the_output_name() {
