@@ -60,6 +60,12 @@ input hashes, producer identity and allowed video modes. No emulator links
 into this workspace. The same checks work on a recorded frame and a borrowed
 buffer from a live renderer.
 
+The `output` module creates fresh private directories and publishes complete
+files under new names. Callers validate their output roots and isolate
+them from input trees. Each artifact is staged and synced in that directory
+before a hard link makes it visible. The recorder publishes its seal only
+after validating the complete set of artifacts.
+
 ## Offscreen rendering
 
 [`kit-bevy-host`](../shell/crates/kit-bevy-host/src/lib.rs) lives in its own
