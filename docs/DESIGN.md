@@ -60,9 +60,11 @@ input hashes, producer identity and allowed video modes. No emulator links
 into this workspace. The same checks work on a recorded frame and a borrowed
 buffer from a live renderer.
 
-The `output` module creates fresh private directories and publishes complete
-files under new names. Callers validate their output roots and isolate
-them from input trees. Each artifact is staged and synced in that directory
+The `output` module creates fresh directories and publishes complete files
+under new names. Callers control their output roots and isolate them from
+input trees. Unix modes are 0700 for directories and 0600 for files. On
+Windows the parent must already have private inheritable access controls.
+Each artifact is staged and synced in that directory
 before a hard link makes it visible. The recorder publishes its seal only
 after validating the complete set of artifacts.
 

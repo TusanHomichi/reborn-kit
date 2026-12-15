@@ -202,13 +202,3 @@ fn the_writer_restores_owner_access_masked_at_creation() {
         assert_eq!(fs::read(dir.join("frame")).unwrap(), b"private");
     }
 }
-
-#[cfg(unix)]
-#[test]
-fn private_directories_clear_inherited_special_bits() {
-    let root = tempfile::tempdir().unwrap();
-    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o2700)).unwrap();
-    let dir = root.path().join("capture");
-    create_private_dir(&dir).unwrap();
-    assert_eq!(mode(&dir), 0o700);
-}

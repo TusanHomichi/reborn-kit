@@ -24,50 +24,74 @@ pub fn is_staging_name(leaf: &OsStr) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case(STAGING_PREFIX.as_bytes()))
 }
 
-/// Create one new directory. On Unix its initial mode is at most 0700,
-/// with owner access restored before success if masked by the process.
-/// Existing entries, including symlinks, fail without changing permissions.
+/// Create one new directory inside a caller-controlled parent. Unix creation
+/// grants no group or other access and restores mode 0700 before success.
+/// Other systems inherit access control from the parent, which must be
+/// private already. An occupied name fails without changing permissions.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().mode(0o700).create(path)?;
-        let created = fs::symlink_metadata(path)?;
-        if !created.is_dir() {
-            return Err(io::Error::other("expected the new capture directory"));
-        }
-        if created.mode() & 0o7777 != 0o700 {
-            set_owner_access(path, &created)?;
-            let ready = fs::symlink_metadata(path)?;
-            if (ready.dev(), ready.ino()) != (created.dev(), created.ino())
-                || ready.mode() & 0o7777 != 0o700
-            {
-                return Err(io::Error::other(
-                    "capture directory was replaced or is not private",
-                ));
-            }
-        }
-        Ok(())
+        normalize_new_directory(path, &fs::symlink_metadata(path)?)
     }
     #[cfg(not(unix))]
     fs::create_dir(path)
 }
 
-// A mask can even prohibit opening the directory for reading. Linux lacks a
-// portable no-follow chmodat, so pin the directory without read access and
-// address that descriptor via procfs. Never chmod a replacement symlink.
+#[cfg(unix)]
+fn private_mode(mode: u32) -> bool {
+    mode & 0o7777 == 0o700
+}
+
+#[cfg(unix)]
+fn same_directory(created: &fs::Metadata, other: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !other.is_dir() || (other.dev(), other.ino()) != (created.dev(), created.ino()) {
+        return Err(io::Error::other("capture directory was replaced"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn normalize_new_directory(path: &Path, created: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if !created.is_dir() {
+        return Err(io::Error::other("expected the new capture directory"));
+    }
+    if private_mode(created.mode()) {
+        return Ok(());
+    }
+
+    if created.mode() & 0o400 != 0 {
+        // Pin a readable directory even if the mask removed write or search.
+        let dir = File::open(path)?;
+        same_directory(created, &dir.metadata()?)?;
+        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+    } else {
+        restore_unreadable_directory(path, created)?;
+    }
+
+    let ready = fs::symlink_metadata(path)?;
+    same_directory(created, &ready)?;
+    if !private_mode(ready.mode()) {
+        return Err(io::Error::other("capture directory is not private"));
+    }
+    Ok(())
+}
+
+// The mask can even prohibit opening the directory for reading. Linux lacks
+// a portable no-follow chmodat, so address a pinned O_PATH handle via procfs.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn set_owner_access(path: &Path, created: &fs::Metadata) -> io::Result<()> {
+fn restore_unreadable_directory(path: &Path, created: &fs::Metadata) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags, open};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let dir = File::from(open(path, flags, Mode::empty())?);
-    let opened = dir.metadata()?;
-    if (opened.dev(), opened.ino()) != (created.dev(), created.ino()) {
-        return Err(io::Error::other("capture directory was replaced"));
-    }
+    same_directory(created, &dir.metadata()?)?;
     fs::set_permissions(
         format!("/proc/self/fd/{}", dir.as_raw_fd()),
         fs::Permissions::from_mode(0o700),
@@ -75,9 +99,11 @@ fn set_owner_access(path: &Path, created: &fs::Metadata) -> io::Result<()> {
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-fn set_owner_access(path: &Path, _created: &fs::Metadata) -> io::Result<()> {
+fn restore_unreadable_directory(path: &Path, created: &fs::Metadata) -> io::Result<()> {
     use rustix::fs::{AtFlags, CWD, Mode, chmodat};
 
+    // As with publication, the caller controls the parent and its entries.
+    same_directory(created, &fs::symlink_metadata(path)?)?;
     chmodat(CWD, path, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)?;
     Ok(())
 }
@@ -174,6 +200,51 @@ impl Drop for Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn special_bits_are_removed_even_in_a_sandbox_that_forbids_setgid() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        // Some build sandboxes deny chmod with either set-ID bit. Exercise
+        // every mode decision there and the same correction on a real sticky
+        // directory. Also exercise inherited setgid wherever it can be set.
+        for bits in 1..=7 {
+            assert!(!private_mode(0o700 | (bits << 9)));
+        }
+        let root = tempfile::tempdir().unwrap();
+        let sticky = root.path().join("sticky");
+        fs::DirBuilder::new().mode(0o1700).create(&sticky).unwrap();
+        let created = fs::symlink_metadata(&sticky).unwrap();
+        assert_eq!(created.mode() & 0o1000, 0o1000);
+        normalize_new_directory(&sticky, &created).unwrap();
+        assert_eq!(fs::metadata(&sticky).unwrap().mode() & 0o7777, 0o700);
+
+        if let Err(error) = fs::set_permissions(root.path(), fs::Permissions::from_mode(0o2700)) {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+        let child = root.path().join("capture");
+        create_private_dir(&child).unwrap();
+        assert_eq!(fs::metadata(&child).unwrap().mode() & 0o7777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_directory_cannot_receive_the_originals_permissions() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        for mode in [0o500, 0o300] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("capture");
+            fs::DirBuilder::new().mode(mode).create(&dir).unwrap();
+            let created = fs::symlink_metadata(&dir).unwrap();
+            fs::rename(&dir, root.path().join("old")).unwrap();
+            fs::DirBuilder::new().mode(0o500).create(&dir).unwrap();
+            let before = fs::metadata(&dir).unwrap().mode();
+            assert!(normalize_new_directory(&dir, &created).is_err());
+            assert_eq!(fs::metadata(&dir).unwrap().mode(), before);
+        }
+    }
 
     #[test]
     fn a_staging_collision_is_skipped_and_never_owned() {
