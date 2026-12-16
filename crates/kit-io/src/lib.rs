@@ -1,11 +1,15 @@
 //! Publish a complete file once, in a directory controlled by the caller.
 //!
-//! The caller owns the choice and validation of the directory, including
-//! separation from input trees and protection against ancestor replacement.
+//! Use [`fresh_dir_path`] to separate an output directory from mounted
+//! inputs. The caller must control the parent and prevent ancestor swaps.
 //! These operations never create intermediate directories or replace a leaf.
 //! A recording with several artifacts should publish its seal last.
 
 #![forbid(unsafe_code)]
+
+mod mounts;
+
+pub use mounts::{MountedDir, fresh_dir_path};
 
 use std::{
     ffi::OsStr,

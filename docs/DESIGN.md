@@ -64,8 +64,13 @@ buffer from a live renderer.
 ## Private output
 
 `kit-io` creates fresh directories and publishes complete files
-under new names. Callers control their output roots and isolate them from
-input trees. Unix modes are 0700 for directories and 0600 for files. On
+under new names. `MountedDir` records each input and the links used to
+reach it. `fresh_dir_path` checks the physical parent and proposed leaf
+against every mount without writing. Callers use the returned path in a
+parent they control and still require exclusive creation. Each client
+defines which mounted bytes to hash and when to recheck them.
+
+Unix modes are 0700 for directories and 0600 for files. On
 Windows the parent must already have private inheritable access controls.
 Each artifact is staged and synced in that directory
 before a hard link makes it visible. The recorder publishes its seal only

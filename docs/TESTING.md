@@ -26,6 +26,8 @@
 - **Capture output** (`kit-io/tests/output.rs` and the module tests)
   rejects existing files, directories and links, races writers to one
   target and injects a partial write and a competing publication.
+  [Mount tests](../crates/kit-io/tests/mounts.rs) cover multiple inputs,
+  chained links, overlapping outputs and a name claimed after preflight.
 - **Frame checks** (`kit-oracle/tests/frames.rs`): region comparisons agree
   with an independent walk over complete synthetic images. Wrong sizes,
   empty crops, overflowing coordinates, shifted sample numbers and altered
