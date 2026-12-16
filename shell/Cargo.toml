@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/kit-bevy-host"]
+members = ["crates/kit-audio", "crates/kit-bevy-host"]
 resolver = "3"
 
 [workspace.metadata.crane]
@@ -14,8 +14,13 @@ repository = "https://github.com/TusanHomichi/reborn-kit"
 publish = false
 
 [workspace.dependencies]
-# Pinned to one Bevy release; no audio codecs, no kit-oracle/kit-pack/kit-settings.
+# Bevy supplies the display. Clients can use the audio sources without Bevy.
 bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui"] }
+# Select the permissive decoders directly. The stream layer opens no device.
+hound = "3.5.1"
+rodio = { version = "0.22.2", default-features = false, features = ["hound", "lewton"] }
+thiserror = "2"
+tempfile = "3.27.0"
 serde = { version = "1", features = ["derive"] }
 # Match the major version used by bevy_render. Cargo.lock pins the tested patch.
 wgpu-types = { version = "30", default-features = false }

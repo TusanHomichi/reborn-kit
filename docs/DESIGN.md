@@ -71,6 +71,29 @@ Each artifact is staged and synced in that directory
 before a hard link makes it visible. The recorder publishes its seal only
 after validating the complete set of artifacts.
 
+## Desktop audio
+
+[`kit-audio`](../shell/crates/kit-audio/src/lib.rs) supplies audio sources
+in the desktop workspace. A client chooses the sample rate, owns the
+synthesizer, and fills complete left/right pairs. `StereoStream` calls it
+only when the next sample needs a new 512-frame block. There is no
+simulation clock or device in this layer.
+
+Short external sounds use independent cursors over one decoded PCM buffer.
+Long tracks stream from an open file and seek on each loop. Play a looping
+source once in the host so the host never caches the history of an infinite
+stream. The desktop workspace uses the permissive WAV and Ogg Vorbis
+decoders in Rodio, with FLAC available through the `flac` feature. A failed
+open or decode comes back to the caller, which decides what to play.
+
+Each short effect has a 64 MiB limit on both its encoded file and its
+decoded samples. Streams have no duration limit. External sources accept
+one through eight channels at 2,400 to 192,000 Hz and reject ratios that
+overflow Rodio's interpolation at common desktop rates. WAV payloads must
+fit in the file. The first music frame must be complete. A format change
+or a sample outside finite interpolation range ends the stream before the
+invalid sample reaches the mixer.
+
 ## Offscreen rendering
 
 [`kit-bevy-host`](../shell/crates/kit-bevy-host/src/lib.rs) lives in its own
