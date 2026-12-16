@@ -14,6 +14,7 @@ use std::fmt;
 
 pub mod backend;
 pub mod lockstep;
+pub mod output;
 mod receipt;
 pub use receipt::{FrameReceipt, sha256, sha256_reader};
 

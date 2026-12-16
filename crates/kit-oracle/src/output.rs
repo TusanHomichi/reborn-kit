@@ -1,0 +1,324 @@
+//! Publish a complete capture once, in a directory controlled by the caller.
+//!
+//! The caller owns the choice and validation of the directory, including
+//! separation from input trees and protection against ancestor replacement.
+//! These operations never create intermediate directories or replace a leaf.
+//! A recording with several artifacts should publish its seal last.
+
+use std::{
+    ffi::OsStr,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+/// Reserved sibling names used while a capture is being written.
+pub const STAGING_PREFIX: &str = ".kit-evidence-";
+
+/// Case-insensitive even on case-sensitive hosts so a plan stays portable.
+#[must_use]
+pub fn is_staging_name(leaf: &OsStr) -> bool {
+    leaf.as_encoded_bytes()
+        .get(..STAGING_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(STAGING_PREFIX.as_bytes()))
+}
+
+/// Create one new directory inside a caller-controlled parent. Unix creation
+/// grants no group or other access and restores mode 0700 before success.
+/// Other systems inherit access control from the parent, which must be
+/// private already. An occupied name fails without changing permissions.
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+        normalize_new_directory(path, &fs::symlink_metadata(path)?)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)
+}
+
+#[cfg(unix)]
+fn private_mode(mode: u32) -> bool {
+    mode & 0o7777 == 0o700
+}
+
+#[cfg(unix)]
+fn same_directory(created: &fs::Metadata, other: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !other.is_dir() || (other.dev(), other.ino()) != (created.dev(), created.ino()) {
+        return Err(io::Error::other("capture directory was replaced"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn normalize_new_directory(path: &Path, created: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if !created.is_dir() {
+        return Err(io::Error::other("expected the new capture directory"));
+    }
+    if private_mode(created.mode()) {
+        return Ok(());
+    }
+
+    if created.mode() & 0o400 != 0 {
+        // Pin a readable directory even if the mask removed write or search.
+        let dir = File::open(path)?;
+        same_directory(created, &dir.metadata()?)?;
+        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+    } else {
+        restore_unreadable_directory(path, created)?;
+    }
+
+    let ready = fs::symlink_metadata(path)?;
+    same_directory(created, &ready)?;
+    if !private_mode(ready.mode()) {
+        return Err(io::Error::other("capture directory is not private"));
+    }
+    Ok(())
+}
+
+// The mask can even prohibit opening the directory for reading. Linux lacks
+// a portable no-follow chmodat, so address a pinned O_PATH handle via procfs.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn restore_unreadable_directory(path: &Path, created: &fs::Metadata) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = File::from(open(path, flags, Mode::empty())?);
+    same_directory(created, &dir.metadata()?)?;
+    fs::set_permissions(
+        format!("/proc/self/fd/{}", dir.as_raw_fd()),
+        fs::Permissions::from_mode(0o700),
+    )
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn restore_unreadable_directory(path: &Path, created: &fs::Metadata) -> io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, Mode, chmodat};
+
+    // As with publication, the caller controls the parent and its entries.
+    same_directory(created, &fs::symlink_metadata(path)?)?;
+    chmodat(CWD, path, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(())
+}
+
+/// Write all bytes to a private sibling, sync the file and publish it with
+/// one no-replace hard link. A reader opening the final path can never see a
+/// partial write. On Unix the new file's initial mode is at most 0600.
+///
+/// The filesystem must support hard links. A failed write or link leaves
+/// any prior target intact. If removing the temporary link fails *after*
+/// publication, the error explicitly reports that the target exists.
+/// There is no guarantee of directory durability across a power loss.
+pub fn publish_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    publish_with(path, |file| file.write_all(bytes))
+}
+
+fn publish_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a file name"))?;
+    if is_staging_name(leaf) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reserved staging name",
+        ));
+    }
+    let parent = path.parent().expect("path has a file name");
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (staged, mut file) = Stage::create(parent, &NEXT)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    let result = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    result?;
+    fs::hard_link(&staged.0, path)?;
+    staged.unlink().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "published {} but could not remove the temporary link: {error}",
+                path.display()
+            ),
+        )
+    })
+}
+
+/// Only constructed after exclusive creation. Never remove a colliding
+/// sibling, even if a different process died while publishing it.
+struct Stage(PathBuf);
+
+impl Stage {
+    fn create(parent: &Path, next: &AtomicU64) -> io::Result<(Self, File)> {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = next.fetch_add(1, Ordering::Relaxed);
+            let name = parent.join(format!("{STAGING_PREFIX}{pid}-{seq}.tmp"));
+            match options.open(&name) {
+                Ok(file) => return Ok((Self(name), file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no unused capture staging name",
+        ))
+    }
+
+    fn unlink(mut self) -> io::Result<()> {
+        fs::remove_file(std::mem::take(&mut self.0))
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn special_bits_are_removed_even_in_a_sandbox_that_forbids_setgid() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        // Some build sandboxes deny chmod with either set-ID bit. Exercise
+        // every mode decision there and the same correction on a real sticky
+        // directory. Also exercise inherited setgid wherever it can be set.
+        for bits in 1..=7 {
+            assert!(!private_mode(0o700 | (bits << 9)));
+        }
+        let root = tempfile::tempdir().unwrap();
+        let sticky = root.path().join("sticky");
+        fs::DirBuilder::new().mode(0o1700).create(&sticky).unwrap();
+        let created = fs::symlink_metadata(&sticky).unwrap();
+        assert_eq!(created.mode() & 0o1000, 0o1000);
+        normalize_new_directory(&sticky, &created).unwrap();
+        assert_eq!(fs::metadata(&sticky).unwrap().mode() & 0o7777, 0o700);
+
+        // Linux ignores setgid in mkdir's mode. Establish inheritance with
+        // chmod and prove it on an ordinary sibling before testing the API.
+        // On systems forbidding set-ID changes, exercise a real mode repair
+        // through create_private_dir in the mask integration test.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o7777;
+            let before = mode(root.path());
+            match fs::set_permissions(root.path(), fs::Permissions::from_mode(0o2700)) {
+                Ok(()) => {
+                    assert_eq!(mode(root.path()), 0o2700);
+                    let sibling = root.path().join("control");
+                    fs::DirBuilder::new().mode(0o700).create(&sibling).unwrap();
+                    assert_eq!(mode(&sibling), 0o2700);
+                    let child = root.path().join("capture");
+                    create_private_dir(&child).unwrap();
+                    assert_eq!(mode(&child), 0o700);
+                    assert_eq!(mode(&sibling), 0o2700);
+                    assert_eq!(mode(root.path()), 0o2700);
+                }
+                Err(error) => {
+                    assert_eq!(
+                        error.raw_os_error(),
+                        Some(rustix::io::Errno::PERM.raw_os_error())
+                    );
+                    assert_eq!(mode(root.path()), before);
+                    eprintln!("kernel denied the setgid fixture: {error}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_directory_cannot_receive_the_originals_permissions() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        for mode in [0o500, 0o300] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("capture");
+            fs::DirBuilder::new().mode(mode).create(&dir).unwrap();
+            let created = fs::symlink_metadata(&dir).unwrap();
+            fs::rename(&dir, root.path().join("old")).unwrap();
+            fs::DirBuilder::new().mode(0o500).create(&dir).unwrap();
+            let before = fs::metadata(&dir).unwrap().mode();
+            assert!(normalize_new_directory(&dir, &created).is_err());
+            assert_eq!(fs::metadata(&dir).unwrap().mode(), before);
+        }
+    }
+
+    #[test]
+    fn a_staging_collision_is_skipped_and_never_owned() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir
+            .path()
+            .join(format!("{STAGING_PREFIX}{}-0.tmp", std::process::id()));
+        fs::write(&other, b"still in use").unwrap();
+        let (stage, file) = Stage::create(dir.path(), &AtomicU64::new(0)).unwrap();
+        assert_ne!(stage.0, other);
+        drop(file);
+        drop(stage);
+        assert_eq!(fs::read(other).unwrap(), b"still in use");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn incomplete_bytes_never_reach_the_output_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("frame");
+        let err = publish_with(&target, |file| {
+            file.write_all(b"prefix")?;
+            assert!(!target.try_exists()?);
+            Err(io::Error::other("injected write failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "injected write failure");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        publish_with(&target, |file| {
+            file.write_all(b"complete")?;
+            assert!(!target.try_exists()?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"complete");
+    }
+
+    #[test]
+    fn a_file_created_during_staging_wins_without_any_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("frame");
+        let error = publish_with(&target, |file| {
+            file.write_all(b"ours")?;
+            fs::write(&target, b"peer")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), b"peer");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}

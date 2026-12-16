@@ -23,6 +23,9 @@
   stalls, missing inputs, clock jumps, failed reads, one-time setup and
   early termination. The consumer test in `kit-test-consumers/tests/oracle.rs`
   locates a changed pixel across two different host frame counts.
+- **Capture output** (`kit-oracle/tests/output.rs` and the module tests)
+  rejects existing files, directories and links, races writers to one
+  target and injects a partial write and a competing publication.
 - **Frame checks** (`kit-oracle/tests/frames.rs`): region comparisons agree
   with an independent walk over complete synthetic images. Wrong sizes,
   empty crops, overflowing coordinates, shifted sample numbers and altered
