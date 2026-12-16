@@ -1,9 +1,11 @@
-//! Publish a complete capture once, in a directory controlled by the caller.
+//! Publish a complete file once, in a directory controlled by the caller.
 //!
 //! The caller owns the choice and validation of the directory, including
 //! separation from input trees and protection against ancestor replacement.
 //! These operations never create intermediate directories or replace a leaf.
 //! A recording with several artifacts should publish its seal last.
+
+#![forbid(unsafe_code)]
 
 use std::{
     ffi::OsStr,
