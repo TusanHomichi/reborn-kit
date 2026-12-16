@@ -86,6 +86,14 @@ stream. The desktop workspace uses the permissive WAV and Ogg Vorbis
 decoders in Rodio, with FLAC available through the `flac` feature. A failed
 open or decode comes back to the caller, which decides what to play.
 
+Each short effect has a 64 MiB limit on both its encoded file and its
+decoded samples. Streams have no duration limit. External sources accept
+one through eight channels at 2,400 to 192,000 Hz and reject ratios that
+overflow Rodio's interpolation at common desktop rates. WAV payloads must
+fit in the file. The first music frame must be complete. A format change
+or a sample outside finite interpolation range ends the stream before the
+invalid sample reaches the mixer.
+
 ## Offscreen rendering
 
 [`kit-bevy-host`](../shell/crates/kit-bevy-host/src/lib.rs) lives in its own

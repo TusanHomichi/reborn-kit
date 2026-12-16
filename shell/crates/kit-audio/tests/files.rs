@@ -2,7 +2,9 @@
 
 use std::{fs, path::Path};
 
-use kit_audio::{AudioError, ExternalMusicSource, Source, decode_audio_bytes, decode_audio_file};
+use kit_audio::{
+    AudioError, DecodedPcm, ExternalMusicSource, Source, decode_audio_bytes, decode_audio_file,
+};
 
 fn wave(samples: &[i16]) -> Vec<u8> {
     let len = (2 * samples.len()) as u32;
@@ -78,6 +80,128 @@ fn vorbis_stream_loops_the_same_frames_as_the_buffered_decoder() {
 #[test]
 fn flac_stream_loops_the_same_frames_as_the_buffered_decoder() {
     compressed_track(include_bytes!("synthetic/tone.flac"), "tone.flac");
+}
+
+fn format_wave(channels: u16, rate: u32, frames: usize) -> Vec<u8> {
+    let mut bytes = wave(&vec![1; frames * usize::from(channels)]);
+    bytes[22..24].copy_from_slice(&channels.to_le_bytes());
+    bytes[24..28].copy_from_slice(&rate.to_le_bytes());
+    bytes[28..32].copy_from_slice(&(rate * 2 * u32::from(channels)).to_le_bytes());
+    bytes[32..34].copy_from_slice(&(2 * channels).to_le_bytes());
+    bytes
+}
+
+fn reject_effect_and_track(bytes: &[u8]) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.wav");
+    fs::write(&path, bytes).unwrap();
+    assert!(matches!(
+        ExternalMusicSource::open(&path),
+        Err(AudioError::Decode(_))
+    ));
+    assert!(matches!(
+        decode_audio_bytes(bytes),
+        Err(AudioError::Decode(_))
+    ));
+    assert!(matches!(
+        decode_audio_file(&path),
+        Err(AudioError::Decode(_))
+    ));
+}
+
+#[test]
+fn truncated_tracks_cannot_loop_across_a_partial_frame() {
+    let mut bytes = format_wave(2, 44_100, 1);
+    bytes.truncate(bytes.len() - 2);
+    reject_effect_and_track(&bytes);
+    // Keep an audible first frame. Neither the file nor the RIFF size
+    // contains the data chunk's claimed number of samples.
+    let mut oversized = wave(&[8192]);
+    oversized[40..44].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+    reject_effect_and_track(&oversized);
+}
+
+#[test]
+fn invalid_resampling_formats_never_reach_the_device() {
+    for (channels, rate) in [
+        (1, 1_000_000_001),
+        (1, 100_001),
+        (32_767, 1),
+        (9, 44_100),
+        (1, 1),
+    ] {
+        let bytes = format_wave(channels, rate, 1);
+        reject_effect_and_track(&bytes);
+        assert!(DecodedPcm::new(channels, rate, vec![0.0; usize::from(channels)]).is_err());
+    }
+    for rate in [
+        8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000,
+    ] {
+        let bytes = format_wave(2, rate, 1);
+        assert_eq!(decode_audio_bytes(&bytes).unwrap().sample_rate(), rate);
+    }
+}
+
+#[test]
+fn ratios_that_overflow_at_32khz_or_high_resolution_outputs_are_refused() {
+    for rate in [191_997, 22_369] {
+        assert!(DecodedPcm::new(1, rate, vec![0.25]).is_err());
+        reject_effect_and_track(&format_wave(1, rate, 1));
+    }
+}
+
+#[test]
+fn extreme_finite_samples_cannot_overflow_linear_interpolation() {
+    for value in [f32::MAX, 3.0e37] {
+        let samples = [-value, -value, value, value];
+        assert!(DecodedPcm::new(2, 44_100, samples.to_vec()).is_err());
+        reject_effect_and_track(&float_wave(&samples));
+        reject_effect_and_track(&float_wave(&[0.0, value]));
+    }
+}
+
+fn float_wave(samples: &[f32]) -> Vec<u8> {
+    let mut bytes = format_wave(2, 44_100, samples.len());
+    bytes[20..22].copy_from_slice(&3_u16.to_le_bytes());
+    bytes[28..32].copy_from_slice(&(44_100_u32 * 8).to_le_bytes());
+    bytes[32..34].copy_from_slice(&8_u16.to_le_bytes());
+    bytes[34..36].copy_from_slice(&32_u16.to_le_bytes());
+    for (out, sample) in bytes[44..].as_chunks_mut::<4>().0.iter_mut().zip(samples) {
+        out.copy_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn nonfinite_music_is_refused_in_either_channel_or_stopped_during_streaming() {
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        reject_effect_and_track(&float_wave(&[0.25, value]));
+        reject_effect_and_track(&float_wave(&[value, 0.25]));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("late.wav");
+        fs::write(&path, float_wave(&[0.5, 0.25, value, 0.75])).unwrap();
+        let mut track = ExternalMusicSource::open(&path).unwrap();
+        assert_eq!(track.next(), Some(0.5));
+        assert_eq!(track.next(), Some(0.25));
+        assert_eq!(track.next(), None);
+        assert_eq!(track.next(), None);
+        assert_eq!(track.current_span_len(), Some(0));
+    }
+}
+
+#[test]
+fn short_effect_input_limit_does_not_limit_streamed_music() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.wav");
+    fs::write(&path, wave(&[8192])).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+    assert!(matches!(
+        decode_audio_file(&path),
+        Err(AudioError::Decode(_))
+    ));
+    assert_eq!(ExternalMusicSource::open(&path).unwrap().next(), Some(0.25));
 }
 
 fn check_missing(path: &Path) {
