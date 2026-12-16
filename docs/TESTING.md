@@ -196,6 +196,17 @@ reverted code; every such mutant fails them except this equivalent one:
 
 ## Desktop checks
 
+The [audio tests](../shell/crates/kit-audio/tests/) pull samples directly
+without opening a device. They split stereo pairs across reads, cross
+several synthesis blocks at two rates, and check independent playback
+cursors. Device conversion tests resample a 32 kHz stream to 48 kHz and
+expand a looping mono effect into stereo. Small in-memory WAV files cover
+decoding, disk looping, empty tracks and invalid sample rates. Synthetic
+Ogg Vorbis and FLAC tones check two full loops against the buffered
+decoder, including the first sample on the next pass. Run
+`cargo test --manifest-path shell/Cargo.toml -p kit-audio --all-features`
+to include the optional FLAC decoder.
+
 Nix checks the [desktop workspace](../shell/Cargo.toml) separately with
 the same Rust toolchain. The `shell-test` check runs the ordinary suite
 and then the opt-in display tests on Mesa software Vulkan in the same build.
