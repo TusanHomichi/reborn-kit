@@ -196,6 +196,9 @@ reverted code; every such mutant fails them except this equivalent one:
 
 ## Desktop checks
 
+The [portable consumer](../crates/kit-test-consumers/tests/shell.rs) checks
+that Cargo exposes the audio library in the desktop workspace with device
+playback off and FLAC opt-in, even if a missing member would hide its tests.
 The [audio tests](../shell/crates/kit-audio/tests/) pull samples directly
 without opening a device. They split stereo pairs across reads, cross
 several synthesis blocks at two rates, and check independent playback
