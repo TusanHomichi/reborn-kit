@@ -1,6 +1,6 @@
 //! Private output directories and no-overwrite file publication.
 
-use kit_oracle::output::{STAGING_PREFIX, create_private_dir, is_staging_name, publish_new};
+use kit_io::{STAGING_PREFIX, create_private_dir, is_staging_name, publish_new};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -175,7 +175,7 @@ fn simultaneous_publishers_have_one_complete_winner_without_staging_leaks() {
 #[test]
 fn the_writer_restores_owner_access_masked_at_creation() {
     // Limit the mask to a child process. Other tests create files concurrently.
-    const CHILD: &str = "KIT_ORACLE_TEST_MASKED_DIR";
+    const CHILD: &str = "KIT_IO_TEST_MASKED_DIR";
     if let Some(path) = std::env::var_os(CHILD) {
         let dir = Path::new(&path);
         create_private_dir(dir).unwrap();

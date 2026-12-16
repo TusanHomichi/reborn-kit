@@ -28,7 +28,16 @@ fn the_reader_can_verify_the_full_recording_before_comparing_a_crop() {
     let truncated = &export[..export.len() - 1];
     assert_ne!(kit_oracle::sha256_reader(truncated).unwrap(), digest);
 
-    let read: Recording = serde_json::from_slice(&export).unwrap();
+    // A competing exporter must leave the sealed recording readable.
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("recording");
+    kit_io::create_private_dir(&dir).unwrap();
+    let manifest = dir.join("frames.json");
+    kit_io::publish_new(&manifest, &export).unwrap();
+    assert!(kit_io::publish_new(&manifest, truncated).is_err());
+    let saved = std::fs::read(manifest).unwrap();
+    assert_eq!(kit_oracle::sha256(&saved), digest);
+    let read: Recording = serde_json::from_slice(&saved).unwrap();
     assert_eq!(read.clock, "after-draw");
     let [receipt] = read.frames.as_slice() else {
         panic!("expected a single frame")

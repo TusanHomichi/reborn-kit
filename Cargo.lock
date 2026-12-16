@@ -428,17 +428,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kit-io"
+version = "0.4.0"
+dependencies = [
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "kit-oracle"
 version = "0.4.0"
 dependencies = [
  "jsonschema",
  "proptest",
- "rustix",
  "schemars",
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
 ]
 
 [[package]]
@@ -473,6 +479,7 @@ name = "kit-test-consumers"
 version = "0.4.0"
 dependencies = [
  "kit-diag",
+ "kit-io",
  "kit-oracle",
  "kit-pack",
  "kit-settings",
