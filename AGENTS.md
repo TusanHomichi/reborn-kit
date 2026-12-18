@@ -4,7 +4,7 @@
 diagnostics (`kit-diag`), pack/mod composition (`kit-pack`), and fail-closed
 settings persistence (`kit-settings`) for clean-room retro game engines.
 
-<!-- house:rules v1 begin. Copied from FieldmouseWorks/burrow house/rules.md, verbatim. Change it there, not here: burrow's house sync rewrites everything between these markers. -->
+<!-- house:rules v1 begin. Copied from FieldmouseWorks/burrow house/rules.md, verbatim. Change it there, not here. -->
 ## House rules
 
 Repo-specific sections add to these and win where they are more specific.
@@ -16,11 +16,7 @@ Repo-specific sections add to these and win where they are more specific.
 - Keep going on authorized work without re-asking for what was already asked.
 - Never commit secrets, tokens, personal data, or anything listed under this file's `Private` section.
 - Use `Closes #N` only when an issue is fully done; otherwise `Refs #N`.
-
-Preferences enforced by CI's house check (if a PR needs an exception, CI will ask for the matching `Why ...:` line in the PR body):
-- Rust by default for durable tools, scripts, and services unless the platform picks the language.
-- Event-driven over timers/cron; keep code files modular (1,000 non-test lines backstop) and `AGENTS.md` concise as a map (100 own lines backstop).
-- No model names in tracked files.
+- Keep code files modular (1,000 non-test lines backstop, enforced by CI's `house/file-size` check unless waived in `file-size-allow`).
 
 ### Commits
 
@@ -69,17 +65,16 @@ cargo test --workspace
 cargo deny check licenses sources
 ```
 
-<!-- house:prs v1 begin. Copied from FieldmouseWorks/burrow house/prs.md, verbatim. Change it there, not here: burrow's house sync rewrites everything between these markers. -->
+<!-- house:prs v1 begin. Copied from FieldmouseWorks/burrow house/prs.md, verbatim. Change it there, not here. -->
 ## Pull requests
 
-- One task, one PR: finish the task and open one ready-for-review PR (never draft, no stacks). Pipeline or rule changes land in their own PR first.
-- Leave merging to `conaryd`: once review is clean, all threads are resolved, and CI is green, it merges automatically. Answer every finding, push fixes or explain why not, and resolve the thread.
-- Nothing repairs a red default branch on its own yet: fix it from `autoland/red-<commit>`, in a PR of its own.
+- One task, one PR: finish the task and open one ready-for-review PR (never draft, no stacks). Rule or workflow changes land in their own PR first.
+- Answer every review finding, push fixes or explain why not, resolve all threads, and merge once CI is green.
 <!-- house:prs end -->
 
 ## Code Review Rules
 
-<!-- house:review v1 begin. Copied from FieldmouseWorks/burrow house/review.md, verbatim. Change it there, not here: burrow's house sync rewrites everything between these markers. -->
+<!-- house:review v1 begin. Copied from FieldmouseWorks/burrow house/review.md, verbatim. Change it there, not here. -->
 For reviewers, the review bot included. Flag as P1:
 
 - a change that makes a check pass without fixing the thing it checks
