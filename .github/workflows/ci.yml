@@ -46,9 +46,9 @@ jobs:
           XDG_RUNTIME_DIR=$(mktemp -d)
           export XDG_RUNTIME_DIR
           export XDG_CACHE_HOME="$XDG_RUNTIME_DIR/cache"
-          export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          export VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d /etc/vulkan/icd.d -name 'lvp_icd*.json' 2>/dev/null | head -n 1)
           export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
-          test -r "$VK_DRIVER_FILES"
+          test -n "$VK_DRIVER_FILES" && test -r "$VK_DRIVER_FILES"
           cargo test --locked -p kit-bevy-host --test display -- --ignored --test-threads=1
           cargo deny --locked check licenses sources
   links:
