@@ -1,0 +1,73 @@
+{
+  "conary": "note v1",
+  "change": "277d8e1k0hkgjbf8k6kb5azx0j",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "reborn-kit"
+  },
+  "pr": 40,
+  "url": "https://github.com/TusanHomichi/reborn-kit/pull/40",
+  "summary": "docs: align docs with native ci and bump house pin",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "db36f170ab44bb19d97cc2ce8836352b6b5c9aed7ec62ccc0b48c00eef749be0",
+    "before": "84ff1b7157aae3109241c6f91e9f6a890938aa5f",
+    "after": "046f853c7a9972b7afcc78af686395a46c79d9aa",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797637288000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50411028089/job/155537208115"
+    },
+    {
+      "kind": "ci",
+      "check": "links",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50411027954/job/155537208108"
+    },
+    {
+      "kind": "ci",
+      "check": "rust",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50411027954/job/155537207689"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#40)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50411028089"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#40)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50411028089"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#40)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50411028089"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#40)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50411028089"
+    }
+  ]
+}
