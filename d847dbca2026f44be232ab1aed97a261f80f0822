@@ -1,0 +1,121 @@
+{
+  "conary": "note v1",
+  "change": "5pgv1cdpkp475sdrnh2yrv138k",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "reborn-kit"
+  },
+  "pr": 16,
+  "url": "https://github.com/TusanHomichi/reborn-kit/pull/16",
+  "summary": "kit-pack: attribute byte overruns to the layer that crossed the limit",
+  "task": "tusanhomichi/reborn-kit#6",
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "bec7b725539ecb168e556093b043db114c2ae81eaaed0751bdc3ea68bfebd9bd",
+    "before": "cc011b7b0b9b6f690226ac4603ff8b7eb390c8f6",
+    "after": "d847dbca2026f44be232ab1aed97a261f80f0822",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797164220000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "check / check",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260825/job/151061458727"
+    },
+    {
+      "kind": "ci",
+      "check": "check / leg 1 of 1",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260825/job/151059235185"
+    },
+    {
+      "kind": "ci",
+      "check": "check / plan",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260825/job/151058665768"
+    },
+    {
+      "kind": "ci",
+      "check": "check / lane into main",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260825/job/151058624848"
+    },
+    {
+      "kind": "ci",
+      "check": "check / negative",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260825/job/151058624836"
+    },
+    {
+      "kind": "ci",
+      "check": "check / commits",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260825/job/151058624643"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260354/job/151058622783"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#16)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260354"
+    },
+    {
+      "kind": "ci",
+      "check": "house/rust-first (#16)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260354"
+    },
+    {
+      "kind": "ci",
+      "check": "house/timers (#16)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260354"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#16)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260354"
+    },
+    {
+      "kind": "ci",
+      "check": "house/guide-size (#16)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260354"
+    },
+    {
+      "kind": "ci",
+      "check": "house/model-names (#16)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260354"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#16)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260354"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#16)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/49107260354"
+    }
+  ]
+}
