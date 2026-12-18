@@ -9,10 +9,10 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1797564066,
-        "narHash": "sha256-F47ZM45Qr0uMqXgEcsJqKrBYLmxzh1g9aOdjsxZrbPA=",
+        "lastModified": 1797577869,
+        "narHash": "sha256-0OmvbPYVOnaDKItOe3nMOMg3SgpKdxfm/TVFO6gBoiM=",
         "ref": "refs/heads/main",
-        "rev": "0f0a7ce1787791ea4369fa98ef616e6b24c4b623",
+        "rev": "dcaef6c5a3811939c075f2ae4e4b11310ded8b9d",
         "shallow": true,
         "type": "git",
         "url": "https://github.com/FieldmouseWorks/burrow"
