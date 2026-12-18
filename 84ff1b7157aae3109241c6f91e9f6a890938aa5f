@@ -1,0 +1,73 @@
+{
+  "conary": "note v1",
+  "change": "243k50zm9tvy79qh7mcvdcdyxr",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "reborn-kit"
+  },
+  "pr": 39,
+  "url": "https://github.com/TusanHomichi/reborn-kit/pull/39",
+  "summary": "ci: replace Nix and burrow flake-check workflows with native CI",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "a1df92fde3ad03e8b74446d82b10cb01c2ea9e1bc11caacecc408bcca88b5bc1",
+    "before": "9284079b4b9c26b502f6815c084708f638fd549b",
+    "after": "84ff1b7157aae3109241c6f91e9f6a890938aa5f",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797629085000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "links",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50388889687/job/155461367749"
+    },
+    {
+      "kind": "ci",
+      "check": "rust",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50388889687/job/155461367122"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50388889583/job/155461210134"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#39)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50388889583"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#39)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50388889583"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#39)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50388889583"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#39)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/50388889583"
+    }
+  ]
+}
