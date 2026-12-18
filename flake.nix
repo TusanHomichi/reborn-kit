@@ -1,8 +1,9 @@
 {
   description = "reborn-kit: MIT-licensed, game-agnostic diagnostics, pack/mod composition and settings persistence for clean-room retro game engines";
 
-  # Pinned by commit, so Renovate moves it with the workflows' pins on burrow.
-  inputs.burrow.url = "git+https://github.com/FieldmouseWorks/burrow?ref=main&rev=395c0161a8d7505f95f88edd6136e7a8a9a68a7b";
+  # Tracks burrow's main; `flake.lock` pins the commit (`nix flake update
+  # burrow`).
+  inputs.burrow.url = "git+https://github.com/FieldmouseWorks/burrow?shallow=1";
 
   # `nix develop` for the tools, `nix flake check` for the gate: rustfmt,
   # clippy, workspace tests on rust-toolchain.toml's toolchain, secrets scan,
