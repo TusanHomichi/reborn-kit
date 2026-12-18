@@ -213,17 +213,18 @@ decoder, including the first sample on the next pass. Run
 to include the optional FLAC decoder.
 
 Nix checks the [desktop workspace](../shell/Cargo.toml) separately with
-the same Rust toolchain. The `shell-test` check runs the ordinary suite
-and then the opt-in display tests on Mesa software Vulkan in the same build.
-It selects the `display` integration test by name and needs no display server
-or user cache. The portable crates and the desktop workspace each have
-their own lockfile and licence allowlist.
+the same Rust toolchain. The `shell-test-kit-bevy-host` check runs
+`kit-bevy-host`'s ordinary suite and then the opt-in display tests on Mesa
+software Vulkan in the same build, while `shell-test-kit-audio` runs `kit-audio`'s
+suite separately. It selects the `display` integration test by name and needs no
+display server or user cache. The portable crates and the desktop workspace each
+have their own lockfile and licence allowlist.
 
 Run the GPU checks with the pinned Mesa driver and an isolated cache on
 Linux.
 
 ```sh
-nix build --no-link -L ".#checks.$(nix eval --impure --raw --expr builtins.currentSystem).shell-test"
+nix build --no-link -L ".#checks.$(nix eval --impure --raw --expr builtins.currentSystem).shell-test-kit-bevy-host"
 ```
 
 The [display tests](../shell/crates/kit-bevy-host/tests/display.rs)
