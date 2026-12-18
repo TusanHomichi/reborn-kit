@@ -35,16 +35,22 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
-          cargo deny --frozen check licenses sources
+          cargo deny --locked check licenses sources
       - name: Format, clippy, test, and deny (shell workspace)
         working-directory: shell
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
-            cargo test --locked -p kit-bevy-host --test display -- --ignored --test-threads=1
-          cargo deny --frozen check licenses sources
+          unset DISPLAY WAYLAND_DISPLAY WGPU_ADAPTER_NAME WGPU_ADAPTER_NAME_SECONDARY
+          XDG_RUNTIME_DIR=$(mktemp -d)
+          export XDG_RUNTIME_DIR
+          export XDG_CACHE_HOME="$XDG_RUNTIME_DIR/cache"
+          export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
+          test -r "$VK_DRIVER_FILES"
+          cargo test --locked -p kit-bevy-host --test display -- --ignored --test-threads=1
+          cargo deny --locked check licenses sources
   links:
     runs-on: ubuntu-latest
     steps:
