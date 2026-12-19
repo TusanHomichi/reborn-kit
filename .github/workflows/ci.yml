@@ -15,6 +15,7 @@ jobs:
     outputs:
       root: ${{ steps.filter.outputs.root }}
       shell: ${{ steps.filter.outputs.shell }}
+      ci: ${{ steps.filter.outputs.ci }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request'
@@ -25,18 +26,26 @@ jobs:
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "root=true" >> "$GITHUB_OUTPUT"
             echo "shell=true" >> "$GITHUB_OUTPUT"
+            echo "ci=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if ! git rev-parse --verify -q HEAD^2 >/dev/null || ! files=$(git diff --name-only --no-renames HEAD^1 HEAD) || [ -z "$files" ]; then
             echo "Could not determine changed files; running both jobs."
             echo "root=true" >> "$GITHUB_OUTPUT"
             echo "shell=true" >> "$GITHUB_OUTPUT"
+            echo "ci=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           root=false
           shell=false
+          ci=false
           while IFS= read -r f; do
             [ -z "$f" ] && continue
+            case "$f" in
+              .github/*)
+                ci=true
+                ;;
+            esac
             case "$f" in
               *.md|docs/*|.github/workflows/house.yml|LICENSE*)
                 ;;
@@ -54,9 +63,10 @@ jobs:
           done <<< "$files"
           echo "root=$root" >> "$GITHUB_OUTPUT"
           echo "shell=$shell" >> "$GITHUB_OUTPUT"
+          echo "ci=$ci" >> "$GITHUB_OUTPUT"
           echo "Changed files:"
           echo "$files"
-          echo "Selected: root=$root shell=$shell"
+          echo "Selected: root=$root shell=$shell ci=$ci"
 
   rust-root:
     needs: changes
@@ -132,3 +142,14 @@ jobs:
         with:
           args: --offline --no-progress --include-fragments --root-dir "${{ github.workspace }}" './**/*.md'
           fail: true
+
+  attest:
+    needs: [changes, rust-root, rust-shell, links]
+    if: always() && needs.changes.result == 'success' && needs.rust-root.result == 'success' && needs.rust-shell.result == 'success' && needs.links.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.ci != 'true')
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@9d14f651927c06f7cbe202e33fa6f46725e78e09
+    with:
+      jobs: ${{ toJSON(needs) }}
