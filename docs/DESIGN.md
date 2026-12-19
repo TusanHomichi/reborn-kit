@@ -131,6 +131,18 @@ minimum continuous scale. `AxisClamp` centres a small map and keeps the
 view within a larger one. Each engine supplies its dimensions, chooses
 when to widen or shrink the view, and rounds its own margins.
 
+## Desktop shell utilities
+
+[`kit-bevy-shell`](../shell/crates/kit-bevy-shell/src/lib.rs) lives in the
+desktop workspace and provides shared Bevy UI utilities without game-specific
+strings or assets. Its `pixel_font` module synthesizes a crisp 5×7 monospace
+bitmap TrueType font in pure Rust (`UNITS_PER_EM = 512`, `PX_UNIT = 64`,
+`ADVANCE_WIDTH = 384`, printable ASCII `0x20..=0x7E` plus extended UI glyphs),
+parameterized by `PixelFontMeta` for the font family, unique ID, PostScript
+name, and `OS/2` vendor tag. `PixelFont::load` registers the generated font in
+Bevy's `Assets<Font>` and constructs `TextFont` values with
+`FontSmoothing::None`.
+
 ## Hot reload path filtering
 
 `kit-watch` filters paths from filesystem events. A rename triggers a
@@ -145,6 +157,14 @@ That lets a pack under `target/` reload when its files change. Paths
 outside the roots and paths that climb out through `..` get the full
 path check. The filter performs no filesystem lookups, so a deleted
 file can still trigger a reload.
+
+[`kit-watch-notify`](../shell/crates/kit-watch-notify/src/lib.rs) lives in
+the desktop workspace with no Bevy dependency. It pairs `kit-watch` with
+`notify` to classify mutating event kinds (`is_mutating_event_kind`), check
+event relevance relative to registered roots (`is_relevant_event`), and manage
+a recursive `DirWatcher` that canonicalizes roots, skips missing directories,
+reuses unchanged watchers, and drains queued events non-blockingly into a
+`DrainOutcome`.
 
 ## Tiled 1.10 primitives
 

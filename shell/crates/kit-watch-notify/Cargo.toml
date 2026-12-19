@@ -1,0 +1,19 @@
+[package]
+name = "kit-watch-notify"
+description = "Bevy-free filesystem directory watcher built on notify and kit-watch."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kit-watch.workspace = true
+notify.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -22,11 +22,16 @@ and mutation results: [docs/TESTING.md](docs/TESTING.md). Local measurements on
 real packs: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 The separate [desktop workspace](shell/) contains
-[`kit-bevy-host`](shell/crates/kit-bevy-host/). It drives a Bevy app one
-input step at a time and reads pixels back from the display target.
-[`kit-audio`](shell/crates/kit-audio/) turns synthesized frames, short effects
-and streaming tracks into audio sources a desktop client can play.
-See [offscreen rendering](docs/DESIGN.md#offscreen-rendering) and the
+[`kit-bevy-host`](shell/crates/kit-bevy-host/), which drives a Bevy app one
+input step at a time and reads pixels back from the display target;
+[`kit-bevy-shell`](shell/crates/kit-bevy-shell/), which provides the pure-Rust
+5×7 bitmap pixel TrueType font synthesizer and Bevy `PixelFont` resource;
+[`kit-audio`](shell/crates/kit-audio/), which turns synthesized frames, short
+effects and streaming tracks into audio sources a desktop client can play; and
+[`kit-watch-notify`](shell/crates/kit-watch-notify/), a Bevy-free recursive
+directory watcher built on `notify` and `kit-watch`.
+See [offscreen rendering](docs/DESIGN.md#offscreen-rendering),
+[desktop shell utilities](docs/DESIGN.md#desktop-shell-utilities), and the
 [software Vulkan tests](docs/TESTING.md#desktop-checks). The portable
 workspace has no Bevy dependency.
 

@@ -1,0 +1,15 @@
+[package]
+name = "kit-bevy-shell"
+description = "Shared Bevy desktop shell utilities, including the pure-Rust 5x7 bitmap pixel TrueType font synthesizer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bevy.workspace = true
+
+[lints]
+workspace = true
