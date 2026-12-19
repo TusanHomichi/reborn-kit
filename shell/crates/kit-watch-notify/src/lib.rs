@@ -319,7 +319,80 @@ mod tests {
     }
 
     #[test]
-    fn detects_real_file_changes_and_filters_ignored_writes() {
+    fn drain_relevant_filters_ignored_events_under_watched_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("target/pack");
+        fs::create_dir_all(&root).expect("create pack root");
+
+        let mut watcher = DirWatcher::new();
+        watcher
+            .sync_roots(std::slice::from_ref(&root))
+            .expect("sync pack root");
+        let canonical = watcher.watched_roots()[0].clone();
+
+        // Replace the live OS channel so filtering assertions stay deterministic
+        // and immune to delayed watcher setup events (e.g. macOS FSEvents).
+        let (tx, rx) = mpsc::channel();
+        watcher.rx = Some(Mutex::new(rx));
+
+        let filter = WatchFilter::new().with_ignored_filenames(&["ignored_meta.json"]);
+
+        let ignored_events = [
+            Event::new(EventKind::Create(CreateKind::File)).add_path(canonical.join("draft.tmp")),
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+                .add_path(canonical.join("ignored_meta.json")),
+            Event::new(EventKind::Create(CreateKind::File))
+                .add_path(canonical.join("target/build.json")),
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+                .add_path(canonical.join(".git/HEAD")),
+            Event::new(EventKind::Access(AccessKind::Open(AccessMode::Read)))
+                .add_path(canonical.join("data.json")),
+            Event::new(EventKind::Modify(ModifyKind::Metadata(
+                MetadataKind::WriteTime,
+            )))
+            .add_path(canonical.join("data.json")),
+        ];
+        for event in ignored_events {
+            tx.send(Ok(event)).expect("send ignored event");
+        }
+        assert_eq!(
+            watcher.drain_relevant(&filter),
+            DrainOutcome {
+                changed: false,
+                errors: Vec::new(),
+            }
+        );
+
+        tx.send(Ok(Event::new(EventKind::Modify(ModifyKind::Data(
+            DataChange::Content,
+        )))
+        .add_path(canonical.join("data.json"))))
+            .expect("send data write");
+        assert_eq!(
+            watcher.drain_relevant(&filter),
+            DrainOutcome {
+                changed: true,
+                errors: Vec::new(),
+            }
+        );
+
+        tx.send(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            RenameMode::Both,
+        )))
+        .add_path(canonical.join("data.json"))
+        .add_path(canonical.join(".tmp"))))
+            .expect("send rename event");
+        assert_eq!(
+            watcher.drain_relevant(&filter),
+            DrainOutcome {
+                changed: true,
+                errors: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn detects_real_file_changes_through_os_watcher() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("target/pack");
         fs::create_dir_all(&root).expect("create pack root");
@@ -330,21 +403,6 @@ mod tests {
             .expect("sync pack root");
 
         let filter = WatchFilter::new().with_ignored_filenames(&["ignored_meta.json"]);
-
-        // Ignored writes should not trigger a relevant change.
-        fs::write(root.join("draft.tmp"), "noise").expect("write tmp");
-        fs::write(root.join("ignored_meta.json"), "{}").expect("write ignored");
-        std::thread::sleep(Duration::from_millis(150));
-        let ignored_outcome = watcher.drain_relevant(&filter);
-        assert!(
-            ignored_outcome.errors.is_empty(),
-            "unexpected watcher errors: {:?}",
-            ignored_outcome.errors
-        );
-        assert!(
-            !ignored_outcome.changed,
-            "ignored files must not trigger drain_relevant"
-        );
 
         // Real write inside `target/pack` must be detected via drain_relevant.
         fs::write(root.join("data.json"), "{\"ok\":true}").expect("write data");
