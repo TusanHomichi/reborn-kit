@@ -189,7 +189,10 @@ impl<RE, CE, C> std::error::Error for SaveObserveError<RE, CE, C> {}
 pub type SaveVerifyError<RE, CE, C = ()> = RunError<RE, CE, SaveObserveError<RE, CE, C>>;
 
 /// Summary returned when every `SaveRam` observation matches byte-for-byte.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// [`fmt::Debug`] redacts [`Self::final_classification`] so save-derived
+/// values cannot leak into logs; callers may inspect the field directly.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SaveRamVerified<C = ()> {
     /// Final verified lockstep position.
     pub position: Position,
@@ -197,6 +200,19 @@ pub struct SaveRamVerified<C = ()> {
     pub final_sha256: Option<String>,
     /// Final classification when a classifier was supplied.
     pub final_classification: Option<C>,
+}
+
+impl<C> fmt::Debug for SaveRamVerified<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaveRamVerified")
+            .field("position", &self.position)
+            .field("final_sha256", &self.final_sha256)
+            .field(
+                "final_classification",
+                &self.final_classification.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Verifies byte-for-byte [`SaveRam`] equality at every host boundary in

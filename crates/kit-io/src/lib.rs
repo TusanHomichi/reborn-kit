@@ -190,6 +190,13 @@ impl StagedFile {
             let candidate = target.with_file_name(temp_name);
             match options.open(&candidate) {
                 Ok(file) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
+                            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                        }
+                    }
                     return Ok(Self {
                         path: candidate,
                         file: Some(file),

@@ -137,10 +137,11 @@ fn save_ram_comparison_and_lockstep_verification() {
         &mut c,
         [1, 2, 3],
         Some(4),
-        Some(|bytes: Option<&[u8]>| Ok(bytes.map_or(0u8, |b| b[0]))),
+        Some(|bytes: Option<&[u8]>| Ok(format!("SECRET_{}", bytes.map_or(0u8, |b| b[0])))),
     )
     .expect("matching save ram");
-    assert_eq!(ok.final_classification, Some(6));
+    assert_eq!(ok.final_classification.as_deref(), Some("SECRET_6"));
+    assert!(!format!("{ok:?}").contains("SECRET_"));
     assert_eq!(ok.final_sha256, Some(sha256(&[6, 0, 0, 0])));
 
     let mut r2 = ToyHost::new(8, Some(vec![0; 4]));

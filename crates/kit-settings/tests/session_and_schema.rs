@@ -144,4 +144,16 @@ fn inline_game_schema_inlines_subschemas_and_rebases_recursive_refs() {
         }
     });
     assert!(!validator.is_valid(&invalid_doc));
+
+    // Literal JSON inside `default` containing `{"$ref": "#"}` must NOT be rewritten.
+    fn literal_ref_default() -> serde_json::Value {
+        serde_json::json!({ "$ref": "#" })
+    }
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+    struct WithLiteralDefault {
+        #[serde(default = "literal_ref_default")]
+        raw: serde_json::Value,
+    }
+    let lit = kit_settings::inline_game_schema::<WithLiteralDefault>();
+    assert_eq!(lit["properties"]["raw"]["default"]["$ref"], "#");
 }
