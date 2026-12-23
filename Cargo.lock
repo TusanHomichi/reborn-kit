@@ -456,6 +456,7 @@ dependencies = [
  "kit-diag",
  "kit-pack",
  "proptest",
+ "schemars",
  "semver",
  "serde",
  "serde_json",

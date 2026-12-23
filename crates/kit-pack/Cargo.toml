@@ -24,6 +24,7 @@ allocation-counter.workspace = true
 jsonschema.workspace = true
 kit-pack = { path = ".", features = ["testkit"] }
 proptest.workspace = true
+schemars.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -514,6 +514,10 @@ pub enum SpecProblem {
     BadBudget,
 }
 
+mod from_schema;
+pub use from_schema::{
+    DerivedTy, SchemaDeriveOptions, SchemaFloats, TyUnionError, ty_from_schema, union_ty,
+};
 mod validate;
 pub use validate::validate_spec;
 pub(crate) use validate::validate_spec_with;
