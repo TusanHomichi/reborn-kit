@@ -74,6 +74,53 @@ fn replace_atomic_overwrites_and_refuses_dir_or_readonly() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("chmod rw");
     }
+
+    // Reserved `.kit-evidence-` staging targets are rejected by StagedFile and replace_atomic.
+    let reserved = dir
+        .path()
+        .join(format!("{}123-0.tmp", kit_io::STAGING_PREFIX));
+    assert_eq!(
+        replace_atomic(&reserved, b"hijack").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        StagedFile::create(&reserved).err().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    let mut normal_stage = StagedFile::create(&target).expect("stage");
+    normal_stage.file_mut().write_all(b"x").expect("write");
+    assert_eq!(
+        normal_stage.commit_replace(&reserved).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+
+    // Unix: new staged files start private (0600) and symlinks are refused by replace_atomic.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fresh = dir.path().join("private.bin");
+        let staged_path = stage_file(&fresh, b"secret").expect("stage");
+        let mode = fs::metadata(&staged_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        fs::remove_file(&staged_path).expect("cleanup");
+
+        let dangling = dir.path().join("dangling-link");
+        std::os::unix::fs::symlink(dir.path().join("nonexistent"), &dangling).expect("symlink");
+        assert_eq!(
+            replace_atomic(&dangling, b"nope").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .expect("meta")
+                .file_type()
+                .is_symlink()
+        );
+    }
 }
 
 #[test]
@@ -119,6 +166,11 @@ fn paths_resolve_user_data_dirs_and_portable_root() {
     );
     assert_eq!(user_data_dir("", HostOs::Linux, &env, None), None);
     assert_eq!(user_data_dir("../bad", HostOs::Linux, &env, None), None);
+    assert_eq!(user_data_dir("C:other", HostOs::Windows, &env, None), None);
+    assert_eq!(
+        user_data_dir("app:stream", HostOs::Windows, &env, None),
+        None
+    );
 
     let dir = tempfile::tempdir().expect("tempdir");
     let exe = dir.path().join("demo-bin");
@@ -133,4 +185,6 @@ fn paths_resolve_user_data_dirs_and_portable_root() {
         Some(dir.path().to_path_buf())
     );
     assert_eq!(portable_root(None, Some(&exe), "../bad"), None);
+    assert_eq!(portable_root(None, Some(&exe), "C:portable.txt"), None);
+    assert_eq!(portable_root(None, Some(&exe), "portable.txt:ads"), None);
 }

@@ -77,12 +77,36 @@ pub trait GameSettings: Serialize + DeserializeOwned + Default + Clone + 'static
 }
 
 /// Builds a Draft 2020-12 JSON Schema for a [`GameSettings`] block `T` with
-/// all subschemas inlined (no root `$defs` references) and the top-level
-/// `$schema` key stripped so it embeds cleanly under `"game"` inside
-/// [`settings_schema`].
+/// subschemas inlined where possible, top-level `$schema` stripped, and any
+/// remaining local JSON Pointer `$ref`s (such as `"#"` or `"#/$defs/…"` from
+/// recursive types) rebased under `"#/properties/game"` so the result embeds
+/// cleanly inside [`settings_schema`].
 #[cfg(feature = "schema")]
 #[must_use]
 pub fn inline_game_schema<T: schemars::JsonSchema>() -> serde_json::Value {
+    fn rebase_local_refs(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::String(r)) = map.get_mut("$ref") {
+                    if r == "#" {
+                        *r = "#/properties/game".to_owned();
+                    } else if let Some(rest) = r.strip_prefix("#/") {
+                        *r = format!("#/properties/game/{rest}");
+                    }
+                }
+                for v in map.values_mut() {
+                    rebase_local_refs(v);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for v in items {
+                    rebase_local_refs(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut schema = schemars::generate::SchemaSettings::draft2020_12()
         .with(|s| s.inline_subschemas = true)
         .into_generator()
@@ -91,6 +115,7 @@ pub fn inline_game_schema<T: schemars::JsonSchema>() -> serde_json::Value {
     if let Some(obj) = schema.as_object_mut() {
         obj.remove("$schema");
     }
+    rebase_local_refs(&mut schema);
     schema
 }
 

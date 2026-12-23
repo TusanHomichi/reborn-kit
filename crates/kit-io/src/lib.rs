@@ -161,24 +161,34 @@ pub struct StagedFile {
 }
 
 impl StagedFile {
-    /// Creates a fresh sibling temporary file beside `target` using
-    /// `OpenOptions::create_new(true)`. Never reuses or clobbers an existing
-    /// sibling temporary file.
+    /// Creates a fresh private (mode `0o600` on Unix) sibling temporary file
+    /// beside `target` using `OpenOptions::create_new(true)`. Never reuses or
+    /// clobbers an existing sibling temporary file, and refuses reserved
+    /// [`STAGING_PREFIX`] targets.
     pub fn create(target: &Path) -> io::Result<Self> {
         let name = target.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "target path has no file name")
         })?;
+        if is_staging_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reserved staging name",
+            ));
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
         let pid = std::process::id();
         for _ in 0..64 {
             let mut temp_name = name.to_os_string();
             let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
             temp_name.push(format!(".{pid}-{seq}.tmp"));
             let candidate = target.with_file_name(temp_name);
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
+            match options.open(&candidate) {
                 Ok(file) => {
                     return Ok(Self {
                         path: candidate,
@@ -209,9 +219,19 @@ impl StagedFile {
     }
 
     /// Syncs the staged file, closes it, and atomically renames it over
-    /// `target`. Does not sync the parent directory; call [`sync_dir`] if
-    /// directory durability is required.
+    /// `target`. Refuses reserved [`STAGING_PREFIX`] targets. Does not sync
+    /// the parent directory; call [`sync_dir`] if directory durability is
+    /// required.
     pub fn commit_replace(mut self, target: &Path) -> io::Result<()> {
+        let leaf = target.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "target path has no file name")
+        })?;
+        if is_staging_name(leaf) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reserved staging name",
+            ));
+        }
         if let Some(file) = self.file.take() {
             file.sync_all()?;
         }
@@ -249,19 +269,42 @@ pub fn stage_file(target: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 }
 
 /// Atomically replaces `target` with `bytes` inside an existing parent
-/// directory: refuses a directory or read-only target, preserves existing
-/// permissions when `target` exists, writes and syncs a unique sibling
-/// temporary file, renames it over `target`, and syncs the parent directory.
+/// directory: refuses reserved [`STAGING_PREFIX`] targets, symlinks,
+/// directories, non-regular files (such as FIFOs or sockets), and read-only
+/// targets; preserves existing permissions when `target` exists (mode `0o600`
+/// on Unix for new files); writes and syncs a unique sibling temporary file,
+/// renames it over `target`, and syncs the parent directory.
 pub fn replace_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let leaf = target.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "target path has no file name")
+    })?;
+    if is_staging_name(leaf) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reserved staging name",
+        ));
+    }
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let perms = match fs::metadata(target) {
+    let perms = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target path is a symlink",
+            ));
+        }
         Ok(meta) if meta.is_dir() => {
             return Err(io::Error::new(
                 io::ErrorKind::IsADirectory,
                 "target path is a directory",
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target path is not a regular file",
             ));
         }
         Ok(meta) if meta.permissions().readonly() => {

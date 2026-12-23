@@ -71,6 +71,7 @@ fn is_single_name(name: &str) -> bool {
         && name != ".."
         && !name.contains('/')
         && !name.contains('\\')
+        && !name.contains(':')
         && !name.contains('\0')
 }
 

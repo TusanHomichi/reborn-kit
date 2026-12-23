@@ -14,7 +14,11 @@ use std::num::NonZeroU32;
 
 /// First difference between reference (`expected`) and candidate (`actual`)
 /// battery-backed save-RAM snapshots.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Both [`fmt::Debug`] and [`fmt::Display`] redact classification values so
+/// private save contents can never leak into logs or error diagnostics;
+/// callers that need typed inspection can match on the enum fields directly.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SaveRamMismatch<C = ()> {
     /// One side reported `Some(save)` while the other reported `None`.
     Presence {
@@ -45,7 +49,33 @@ pub enum SaveRamMismatch<C = ()> {
     },
 }
 
-impl<C: fmt::Debug> fmt::Display for SaveRamMismatch<C> {
+impl<C> fmt::Debug for SaveRamMismatch<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Presence {
+                expected_present,
+                actual_present,
+            } => f
+                .debug_struct("Presence")
+                .field("expected_present", expected_present)
+                .field("actual_present", actual_present)
+                .finish(),
+            Self::Length { expected, actual } => f
+                .debug_struct("Length")
+                .field("expected", expected)
+                .field("actual", actual)
+                .finish(),
+            Self::Byte { offset } => f.debug_struct("Byte").field("offset", offset).finish(),
+            Self::Classification { .. } => f
+                .debug_struct("Classification")
+                .field("expected", &"<redacted>")
+                .field("actual", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+impl<C> fmt::Display for SaveRamMismatch<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Presence {
@@ -60,10 +90,7 @@ impl<C: fmt::Debug> fmt::Display for SaveRamMismatch<C> {
                 "save RAM length mismatch: expected {expected} bytes, actual {actual} bytes"
             ),
             Self::Byte { offset } => write!(f, "save RAM byte mismatch at offset {offset:#06x}"),
-            Self::Classification { expected, actual } => write!(
-                f,
-                "save classification mismatch: expected {expected:?}, actual {actual:?}"
-            ),
+            Self::Classification { .. } => f.write_str("save classification mismatch"),
         }
     }
 }
@@ -112,7 +139,11 @@ pub fn compare_save_ram(
 }
 
 /// Failure during [`verify_save_ram`] observation or comparison.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Both [`fmt::Debug`] and [`fmt::Display`] redact backend and classifier
+/// error details so save contents cannot leak into logs; callers may inspect
+/// the enum variants directly when needed.
+#[derive(Clone, PartialEq, Eq)]
 pub enum SaveObserveError<RE, CE, C = ()> {
     /// Reading reference save RAM failed.
     ReferenceSaveRam(RE),
@@ -124,23 +155,35 @@ pub enum SaveObserveError<RE, CE, C = ()> {
     Mismatch(SaveRamMismatch<C>),
 }
 
-impl<RE: fmt::Display, CE: fmt::Display, C: fmt::Debug> fmt::Display
-    for SaveObserveError<RE, CE, C>
-{
+impl<RE, CE, C> fmt::Debug for SaveObserveError<RE, CE, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ReferenceSaveRam(err) => write!(f, "reference save_ram failed: {err}"),
-            Self::CandidateSaveRam(err) => write!(f, "candidate save_ram failed: {err}"),
-            Self::Classify(err) => write!(f, "save classification failed: {err}"),
+            Self::ReferenceSaveRam(_) => f
+                .debug_tuple("ReferenceSaveRam")
+                .field(&"<redacted>")
+                .finish(),
+            Self::CandidateSaveRam(_) => f
+                .debug_tuple("CandidateSaveRam")
+                .field(&"<redacted>")
+                .finish(),
+            Self::Classify(_) => f.debug_tuple("Classify").field(&"<redacted>").finish(),
+            Self::Mismatch(m) => f.debug_tuple("Mismatch").field(m).finish(),
+        }
+    }
+}
+
+impl<RE, CE, C> fmt::Display for SaveObserveError<RE, CE, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReferenceSaveRam(_) => f.write_str("reference save_ram failed"),
+            Self::CandidateSaveRam(_) => f.write_str("candidate save_ram failed"),
+            Self::Classify(_) => f.write_str("save classification failed"),
             Self::Mismatch(m) => m.fmt(f),
         }
     }
 }
 
-impl<RE: std::error::Error, CE: std::error::Error, C: fmt::Debug> std::error::Error
-    for SaveObserveError<RE, CE, C>
-{
-}
+impl<RE, CE, C> std::error::Error for SaveObserveError<RE, CE, C> {}
 
 /// Error returned by [`verify_save_ram`].
 pub type SaveVerifyError<RE, CE, C = ()> = RunError<RE, CE, SaveObserveError<RE, CE, C>>;
@@ -174,7 +217,7 @@ pub fn verify_save_ram<R, C, Cls, F>(
 where
     R: SaveRam,
     C: SaveRam<Input = R::Input>,
-    Cls: Eq + fmt::Debug,
+    Cls: Eq,
     F: FnMut(Option<&[u8]>) -> Result<Cls, String>,
 {
     let mut final_sha256 = None;

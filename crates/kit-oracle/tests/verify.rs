@@ -161,6 +161,43 @@ fn save_ram_comparison_and_lockstep_verification() {
             SaveObserveError::Mismatch(SaveRamMismatch::Byte { offset: 1 })
         )
     ));
+
+    // Redaction check: neither Display nor Debug may expose classifier payloads or errors.
+    let mut r3 = ToyHost::new(8, Some(vec![1; 4]));
+    let mut c3 = ToyHost::new(8, Some(vec![1; 4]));
+    let mut calls = 0usize;
+    let cls_mismatch = verify_save_ram(
+        &mut r3,
+        &mut c3,
+        [0],
+        Some(4),
+        Some(|_: Option<&[u8]>| {
+            calls += 1;
+            Ok(if calls == 1 {
+                "SECRET_EXPECTED_PAYLOAD".to_owned()
+            } else {
+                "SECRET_ACTUAL_PAYLOAD".to_owned()
+            })
+        }),
+    )
+    .expect_err("classification mismatch");
+    let disp = cls_mismatch.to_string();
+    let dbg = format!("{cls_mismatch:?}");
+    assert!(!disp.contains("SECRET_"));
+    assert!(!dbg.contains("SECRET_"));
+
+    let mut r4 = ToyHost::new(8, Some(vec![1; 4]));
+    let mut c4 = ToyHost::new(8, Some(vec![1; 4]));
+    let cls_err = verify_save_ram(
+        &mut r4,
+        &mut c4,
+        [0],
+        Some(4),
+        Some(|_: Option<&[u8]>| -> Result<u8, String> { Err("SECRET_ERR_DETAIL".to_owned()) }),
+    )
+    .expect_err("classifier error");
+    assert!(!cls_err.to_string().contains("SECRET_"));
+    assert!(!format!("{cls_err:?}").contains("SECRET_"));
 }
 
 #[test]

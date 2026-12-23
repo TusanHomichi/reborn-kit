@@ -288,7 +288,7 @@ impl<G: GameSettings> Store<G> {
                 dirty: s.dirty,
                 from_file: s.from_file,
                 notices: s.notices,
-                last_save_error: None,
+                last_save_error: s.last_save_error,
                 state: Locked(lock),
             });
         }
@@ -349,7 +349,7 @@ impl<G: GameSettings> Store<G> {
     pub fn last_save_error(&self) -> Option<&SaveError> {
         match self {
             Self::Writable(s) => s.last_save_error(),
-            Self::Locked(_) => None,
+            Self::Locked(s) => s.last_save_error(),
         }
     }
 
