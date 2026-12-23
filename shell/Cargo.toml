@@ -22,12 +22,14 @@ publish = false
 # Bevy supplies the display. Clients can use the audio sources without Bevy.
 bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui"] }
 # Pure hot-reload path filtering from the root workspace.
+kit-audio = { path = "crates/kit-audio" }
 kit-watch = { path = "../crates/kit-watch" }
 # Cross-platform filesystem event watcher for kit-watch-notify (no Bevy dependency).
 notify = "9"
 # Select the permissive decoders directly. The stream layer opens no device.
 hound = "3.5.1"
 rodio = { version = "0.22.2", default-features = false, features = ["hound", "lewton"] }
+sha2 = "0.11"
 thiserror = "2"
 tempfile = "3.27.0"
 serde = { version = "1", features = ["derive"] }
