@@ -8,8 +8,12 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+audio = ["dep:kit-audio", "bevy/bevy_audio"]
+
 [dependencies]
 bevy.workspace = true
+kit-audio = { workspace = true, optional = true }
 
 [lints]
 workspace = true

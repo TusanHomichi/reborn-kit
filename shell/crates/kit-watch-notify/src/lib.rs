@@ -8,10 +8,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod debounce;
+
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Mutex, mpsc};
 
+pub use debounce::{DebouncePoll, DebouncedDirWatcher};
 pub use kit_watch::WatchFilter;
 use notify::event::ModifyKind;
 pub use notify::{Event, EventKind};
