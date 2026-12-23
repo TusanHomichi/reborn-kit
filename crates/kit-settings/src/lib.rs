@@ -76,6 +76,79 @@ pub trait GameSettings: Serialize + DeserializeOwned + Default + Clone + 'static
     }
 }
 
+/// Builds a Draft 2020-12 JSON Schema for a [`GameSettings`] block `T` with
+/// subschemas inlined where possible, top-level `$schema` stripped, and any
+/// remaining local JSON Pointer `$ref`s (such as `"#"` or `"#/$defs/…"` from
+/// recursive types) rebased under `"#/properties/game"` so the result embeds
+/// cleanly inside [`settings_schema`].
+#[cfg(feature = "schema")]
+#[must_use]
+pub fn inline_game_schema<T: schemars::JsonSchema>() -> serde_json::Value {
+    fn rebase_schema(value: &mut serde_json::Value) {
+        let Some(map) = value.as_object_mut() else {
+            return;
+        };
+        if let Some(serde_json::Value::String(r)) = map.get_mut("$ref") {
+            if r == "#" {
+                *r = "#/properties/game".to_owned();
+            } else if let Some(rest) = r.strip_prefix("#/") {
+                *r = format!("#/properties/game/{rest}");
+            }
+        }
+        // Traverse only schema-bearing Draft 2020-12 keywords so literal
+        // values inside `const`, `enum`, `default`, and `examples` are never
+        // rewritten.
+        for key in [
+            "additionalProperties",
+            "unevaluatedProperties",
+            "items",
+            "contains",
+            "unevaluatedItems",
+            "not",
+            "if",
+            "then",
+            "else",
+            "propertyNames",
+            "contentSchema",
+        ] {
+            if let Some(sub) = map.get_mut(key) {
+                rebase_schema(sub);
+            }
+        }
+        for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+            if let Some(serde_json::Value::Array(items)) = map.get_mut(key) {
+                for sub in items {
+                    rebase_schema(sub);
+                }
+            }
+        }
+        for key in [
+            "$defs",
+            "definitions",
+            "properties",
+            "patternProperties",
+            "dependentSchemas",
+        ] {
+            if let Some(serde_json::Value::Object(entries)) = map.get_mut(key) {
+                for sub in entries.values_mut() {
+                    rebase_schema(sub);
+                }
+            }
+        }
+    }
+
+    let mut schema = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|s| s.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<T>()
+        .to_value();
+    if let Some(obj) = schema.as_object_mut() {
+        obj.remove("$schema");
+    }
+    rebase_schema(&mut schema);
+    schema
+}
+
 /// The unified file at the current version of `G`'s chain: the mod list
 /// with the kit's id rules, and the game block as [`GameSettings::schema`]
 /// describes it.

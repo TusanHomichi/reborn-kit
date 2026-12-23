@@ -12,10 +12,10 @@
 //!   candidate name.
 
 use crate::{GameSettings, Settings};
-use std::fs::{self, File};
+use kit_io::{StagedFile, sync_dir};
+use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Why a save failed (the previous file is intact).
 #[derive(Debug)]
@@ -168,37 +168,6 @@ pub(crate) fn resolve_target(path: &Path) -> io::Result<PathBuf> {
     ))
 }
 
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-/// A fresh sibling `<name>.<pid>-<seq>.tmp`, created exclusively.
-fn create_unique_temp(target: &Path) -> io::Result<(PathBuf, File)> {
-    let name = target.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "settings path has no file name",
-        )
-    })?;
-    for _ in 0..64 {
-        let mut temp_name = name.to_os_string();
-        let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        temp_name.push(format!(".{}-{seq}.tmp", std::process::id()));
-        let candidate = target.with_file_name(temp_name);
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => return Ok((candidate, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "no free temporary name",
-    ))
-}
-
 /// Replaces `target` with `bytes`. An error means `target` is untouched; a
 /// warning means it was replaced but `sync` failed on its directory.
 fn write_atomic(target: &Path, bytes: &[u8], sync: SyncOp) -> io::Result<Option<SaveWarning>> {
@@ -224,38 +193,18 @@ fn write_atomic(target: &Path, bytes: &[u8], sync: SyncOp) -> io::Result<Option<
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let (temp, mut file) = create_unique_temp(target)?;
-    let written = (|| {
-        if let Some(perms) = perms {
-            file.set_permissions(perms)?;
-        }
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, target)
-    })();
-    if let Err(e) = written {
-        // The original is untouched; drop only our partial copy.
-        let _ = fs::remove_file(&temp);
-        return Err(e);
+    let mut staged = StagedFile::create(target)?;
+    if let Some(perms) = perms {
+        staged.file_mut().set_permissions(perms)?;
     }
+    staged.file_mut().write_all(bytes)?;
+    staged.commit_replace(target)?;
     Ok(sync(parent)
         .err()
         .map(|error| SaveWarning::DirectoryNotSynced {
             dir: parent.to_path_buf(),
             error,
         }))
-}
-
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> io::Result<()> {
-    // Directory handles cannot be synced here; the rename is still atomic.
-    Ok(())
 }
 
 /// Candidate backup names: `<name><suffix>`, `<name><suffix>-2`, ...

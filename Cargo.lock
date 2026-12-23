@@ -469,7 +469,9 @@ version = "0.4.0"
 dependencies = [
  "jsonschema",
  "kit-diag",
+ "kit-io",
  "kit-pack",
+ "schemars",
  "serde",
  "serde_json",
  "tempfile",

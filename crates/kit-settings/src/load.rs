@@ -97,6 +97,12 @@ pub enum LockReason {
         /// The move error.
         error: io::ErrorKind,
     },
+    /// Saving was explicitly disabled by the host for this session (for
+    /// example an in-memory session or a host-level boot guard).
+    Session {
+        /// Human-readable reason shown in status notes.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for LockReason {
@@ -136,6 +142,7 @@ impl std::fmt::Display for LockReason {
             Self::BackupFailed { error, .. } => {
                 write!(f, "damaged settings could not be moved aside ({error})")
             }
+            Self::Session { reason } => f.write_str(reason),
         }
     }
 }
