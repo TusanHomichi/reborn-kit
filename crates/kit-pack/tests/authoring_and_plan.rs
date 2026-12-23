@@ -334,6 +334,32 @@ fn scaffold_helpers_compute_relative_paths_resolve_root_and_render_vscode() {
     );
     assert_eq!(discovered_missing, "../../docs/schemas");
 
+    // Symlinked ancestor followed by `..` and missing tail resolves against
+    // the symlink target's real parent rather than collapsing `..` lexically.
+    #[cfg(unix)]
+    {
+        let real_root = tempfile::tempdir().expect("real_root");
+        let real_schemas = real_root.path().join("schemas");
+        let real_sub = real_root.path().join("sub");
+        fs::create_dir_all(&real_schemas).expect("mkdir real_schemas");
+        fs::create_dir_all(&real_sub).expect("mkdir real_sub");
+        fs::write(real_schemas.join("probe.schema.json"), "{}\n").expect("probe");
+
+        let link_holder = tempfile::tempdir().expect("link_holder");
+        let link = link_holder.path().join("link");
+        std::os::unix::fs::symlink(&real_sub, &link).expect("symlink");
+
+        let via_link = link.join("../future-mod");
+        let resolved = resolve_schema_root(
+            &via_link,
+            None,
+            &["schemas"],
+            "probe.schema.json",
+            "fallback",
+        );
+        assert_eq!(resolved, "../schemas");
+    }
+
     let fallback = resolve_schema_root(
         &mod_dir,
         None,
@@ -463,7 +489,8 @@ fn schema_set_writes_checks_prunes_stale_and_rejects_traversal() {
     assert!(bad.write(tmp.path()).is_err());
     assert!(bad.check(tmp.path()).is_err());
 
-    // Hidden symlink directory must be rejected by both `write` and `check`.
+    // Hidden symlink directory AND symlinked root with trailing `/` or `/.`
+    // must be rejected by both `write` and `check`.
     #[cfg(unix)]
     {
         let outside = tempfile::tempdir().expect("outside");
@@ -475,5 +502,18 @@ fn schema_set_writes_checks_prunes_stale_and_rejects_traversal() {
         assert!(hidden_set.write(sym_root.path()).is_err());
         assert!(!outside.path().join("escape.schema.json").exists());
         assert!(hidden_set.check(sym_root.path()).is_err());
+
+        let linked_root_holder = tempfile::tempdir().expect("linked_root_holder");
+        let linked_root = linked_root_holder.path().join("schemas-link");
+        std::os::unix::fs::symlink(outside.path(), &linked_root).expect("root symlink");
+        let mut single = SchemaSet::new();
+        single.insert("a.schema.json", json!({}));
+        let trailing_slash = Path::new(&format!("{}/", linked_root.display())).to_path_buf();
+        let trailing_dot = linked_root.join(".");
+        assert!(single.write(&trailing_slash).is_err());
+        assert!(single.write(&trailing_dot).is_err());
+        assert!(single.check(&trailing_slash).is_err());
+        assert!(single.check(&trailing_dot).is_err());
+        assert!(!outside.path().join("a.schema.json").exists());
     }
 }

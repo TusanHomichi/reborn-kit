@@ -211,48 +211,59 @@ impl SchemaSet {
     /// beneath `dir`, or if a directory/file operation fails.
     pub fn write(&self, dir: &Path) -> io::Result<Vec<String>> {
         let validated = self.validated_rendered()?;
-        // Pre-validate destinations and scan existing files before mutating disk.
-        if dir.exists() {
-            let meta = fs::symlink_metadata(dir)?;
+        // Strip trailing `/` and `/.` so `symlink_metadata` inspects the
+        // directory entry itself rather than following a symlinked root.
+        let clean_dir = clean_root_path(dir);
+        if let Ok(meta) = fs::symlink_metadata(&clean_dir) {
             if meta.file_type().is_symlink() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("schema directory `{}` is a symlink", dir.display()),
                 ));
             }
-        }
-        for rel in validated.keys() {
-            ensure_no_symlink_components(dir, rel)?;
-            let target = dir.join(rel);
-            if let Ok(meta) = fs::symlink_metadata(&target)
-                && meta.is_dir()
-            {
+            if !meta.is_dir() {
                 return Err(io::Error::new(
-                    io::ErrorKind::IsADirectory,
-                    format!("schema target `{rel}` is a directory"),
+                    io::ErrorKind::InvalidInput,
+                    format!("schema directory `{}` is not a directory", dir.display()),
                 ));
             }
         }
-        let existing = existing_schemas(dir)?;
+        for rel in validated.keys() {
+            ensure_safe_target(&clean_dir, rel)?;
+        }
+        let existing = existing_schemas(&clean_dir)?;
 
-        fs::create_dir_all(dir)?;
+        fs::create_dir_all(&clean_dir)?;
         for (rel, body) in &validated {
-            ensure_no_symlink_components(dir, rel)?;
-            let target = dir.join(rel);
+            ensure_safe_target(&clean_dir, rel)?;
+            let target = clean_dir.join(rel);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
-                ensure_no_symlink_components(dir, rel)?;
+                ensure_safe_target(&clean_dir, rel)?;
             }
             fs::write(&target, body)?;
         }
 
-        // Prune stale schemas only after every write succeeded.
+        // Prune stale schemas only after every write succeeded, preserving
+        // case-only renames on case-insensitive filesystems.
         let expected_keys: BTreeSet<&str> = validated.keys().map(String::as_str).collect();
         for stale in existing {
-            if !expected_keys.contains(stale.as_str()) {
-                ensure_no_symlink_components(dir, &stale)?;
-                fs::remove_file(dir.join(&stale))?;
+            if expected_keys.contains(stale.as_str()) {
+                continue;
             }
+            ensure_no_symlink_components(&clean_dir, &stale)?;
+            let stale_path = clean_dir.join(&stale);
+            if let Some(new_key) = validated
+                .keys()
+                .find(|k| k.to_lowercase() == stale.to_lowercase())
+            {
+                let new_path = clean_dir.join(new_key);
+                if same_file_entry(&stale_path, &new_path) {
+                    let _ = fs::rename(&stale_path, &new_path);
+                    continue;
+                }
+            }
+            fs::remove_file(&stale_path)?;
         }
         Ok(validated.into_keys().collect())
     }
@@ -274,16 +285,22 @@ impl SchemaSet {
                 }]);
             }
         };
-        if dir.exists()
-            && let Ok(meta) = fs::symlink_metadata(dir)
-            && meta.file_type().is_symlink()
-        {
-            return Err(vec![SchemaCheckIssue::Io {
-                path: dir.display().to_string(),
-                detail: "schema directory is a symlink".to_owned(),
-            }]);
+        let clean_dir = clean_root_path(dir);
+        if let Ok(meta) = fs::symlink_metadata(&clean_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(vec![SchemaCheckIssue::Io {
+                    path: dir.display().to_string(),
+                    detail: "schema directory is a symlink".to_owned(),
+                }]);
+            }
+            if !meta.is_dir() {
+                return Err(vec![SchemaCheckIssue::Io {
+                    path: dir.display().to_string(),
+                    detail: "schema directory is not a directory".to_owned(),
+                }]);
+            }
         }
-        let found = match existing_schemas(dir) {
+        let found = match existing_schemas(&clean_dir) {
             Ok(set) => set,
             Err(e) => {
                 return Err(vec![SchemaCheckIssue::Io {
@@ -294,14 +311,14 @@ impl SchemaSet {
         };
         let mut issues = Vec::new();
         for (rel, body) in &validated {
-            if let Err(e) = ensure_no_symlink_components(dir, rel) {
+            if let Err(e) = ensure_safe_target(&clean_dir, rel) {
                 issues.push(SchemaCheckIssue::Io {
                     path: rel.clone(),
                     detail: e.to_string(),
                 });
                 continue;
             }
-            match fs::read_to_string(dir.join(rel)) {
+            match fs::read_to_string(clean_dir.join(rel)) {
                 Ok(actual) if actual == *body => {}
                 Ok(_) => issues.push(SchemaCheckIssue::OutOfDate(rel.clone())),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -342,6 +359,55 @@ impl SchemaSet {
             out.insert(normalized, render_schema(value));
         }
         Ok(out)
+    }
+}
+
+/// Strips trailing separators and `/.` so `symlink_metadata` inspects a
+/// symlinked root directory itself rather than following it.
+fn clean_root_path(dir: &Path) -> PathBuf {
+    let cleaned: PathBuf = dir.components().collect();
+    if cleaned.as_os_str().is_empty() {
+        dir.to_path_buf()
+    } else {
+        cleaned
+    }
+}
+
+/// Checks whether two paths refer to the same underlying file entry (used to
+/// avoid deleting freshly written files during case-only renames on
+/// case-insensitive filesystems).
+fn same_file_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => true,
+        }
+    }
+}
+
+/// Checks every path component of `rel` beneath `root` without following
+/// symlinks, and rejects any existing non-regular destination file (directory,
+/// FIFO, socket, device) so opening it can never hang or clobber a directory.
+fn ensure_safe_target(root: &Path, rel: &str) -> io::Result<()> {
+    ensure_no_symlink_components(root, rel)?;
+    let target = root.join(rel);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if !meta.file_type().is_file() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("schema target `{rel}` is not a regular file"),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

@@ -86,9 +86,10 @@ pub fn relative_posix_path(from: &Path, to: &Path) -> String {
     }
 }
 
-/// Canonicalizes `path` if it exists, or canonicalizes its nearest existing
-/// ancestor and re-appends the non-existent normalized tail so discovery works
-/// even before `start_dir` is created on disk.
+/// Canonicalizes `path` if it exists, or resolves each existing prefix
+/// component before applying any remaining `..` or non-existent tail segments
+/// so symlinks in existing ancestors are respected even before `start_dir` is
+/// created on disk.
 fn canonicalize_allowing_missing(path: &Path) -> Option<PathBuf> {
     if let Ok(c) = fs::canonicalize(path) {
         return Some(c);
@@ -98,26 +99,32 @@ fn canonicalize_allowing_missing(path: &Path) -> Option<PathBuf> {
     } else {
         std::env::current_dir().ok()?.join(path)
     };
-    let normalized_comps = normalize_lexical(&abs);
-    let mut normalized = PathBuf::new();
-    for c in normalized_comps {
-        normalized.push(c.as_os_str());
-    }
 
-    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = normalized.as_path();
-    loop {
-        if let Ok(canon) = fs::canonicalize(cur) {
-            let mut full = canon;
-            for seg in missing_tail.into_iter().rev() {
-                full.push(seg);
+    let mut resolved = PathBuf::new();
+    let mut still_existing = true;
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if still_existing && let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+                resolved.pop();
+                still_existing = resolved.exists();
             }
-            return Some(full);
+            other => {
+                resolved.push(other.as_os_str());
+                if still_existing {
+                    if let Ok(canon) = fs::canonicalize(&resolved) {
+                        resolved = canon;
+                    } else {
+                        still_existing = false;
+                    }
+                }
+            }
         }
-        let name = cur.file_name()?.to_os_string();
-        missing_tail.push(name);
-        cur = cur.parent()?;
     }
+    Some(resolved)
 }
 
 /// Renders a `.vscode/settings.json` document mapping each `(schema_file,
