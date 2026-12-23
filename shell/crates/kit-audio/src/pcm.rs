@@ -29,18 +29,11 @@ pub fn i16_stereo_to_f32(input: &[[i16; 2]], out: &mut [f32]) -> usize {
     frames
 }
 
-/// Encodes interleaved signed 16-bit PCM samples as a standard RIFF/WAVE byte
-/// buffer.
-///
-/// # Errors
-///
-/// Returns [`AudioError::Decode`] if `channels == 0`, `sample_rate == 0`,
-/// `samples.len()` is not a multiple of `channels`, or WAV finalization fails.
-pub fn encode_wav_pcm16(
+fn validate_wav_pcm16_params(
     channels: u16,
     sample_rate: u32,
-    samples: &[i16],
-) -> Result<Vec<u8>, AudioError> {
+    sample_count: usize,
+) -> Result<usize, AudioError> {
     if channels == 0 {
         return Err(AudioError::Decode(
             "WAV channel count must be non-zero".to_owned(),
@@ -51,10 +44,9 @@ pub fn encode_wav_pcm16(
             "WAV sample rate must be non-zero".to_owned(),
         ));
     }
-    if !samples.len().is_multiple_of(usize::from(channels)) {
+    if !sample_count.is_multiple_of(usize::from(channels)) {
         return Err(AudioError::Decode(format!(
-            "WAV sample count {} is not divisible by channel count {channels}",
-            samples.len()
+            "WAV sample count {sample_count} is not divisible by channel count {channels}"
         )));
     }
     let Some(block_align) = channels.checked_mul(2) else {
@@ -67,26 +59,46 @@ pub fn encode_wav_pcm16(
             "WAV sample rate {sample_rate} with {channels} channels overflows 32-bit byte rate"
         )));
     }
-    let Some(data_bytes) = samples.len().checked_mul(2) else {
+    let Some(data_bytes) = sample_count.checked_mul(2) else {
         return Err(AudioError::Decode(
             "WAV sample payload overflows size".to_owned(),
         ));
     };
+    // Standard PCM16 header has 36 bytes after the 8-byte RIFF prefix (44 total);
+    // >2 channels uses WAVEFORMATEXTENSIBLE with 60 bytes after RIFF (68 total).
+    let riff_overhead: usize = if channels > 2 { 60 } else { 36 };
     if data_bytes
-        .checked_add(36)
+        .checked_add(riff_overhead)
         .is_none_or(|total| total > u32::MAX as usize)
     {
         return Err(AudioError::Decode(
             "WAV payload exceeds 32-bit RIFF chunk limit".to_owned(),
         ));
     }
+    Ok(riff_overhead + 8)
+}
+
+/// Encodes interleaved signed 16-bit PCM samples as a standard RIFF/WAVE byte
+/// buffer.
+///
+/// # Errors
+///
+/// Returns [`AudioError::Decode`] if `channels == 0`, `sample_rate == 0`,
+/// `samples.len()` is not a multiple of `channels`, or WAV header/chunk limits
+/// would overflow.
+pub fn encode_wav_pcm16(
+    channels: u16,
+    sample_rate: u32,
+    samples: &[i16],
+) -> Result<Vec<u8>, AudioError> {
+    let header_bytes = validate_wav_pcm16_params(channels, sample_rate, samples.len())?;
     let spec = WavSpec {
         channels,
         sample_rate,
         bits_per_sample: 16,
         sample_format: SampleFormat::Int,
     };
-    let mut cursor = Cursor::new(Vec::with_capacity(44 + samples.len() * 2));
+    let mut cursor = Cursor::new(Vec::with_capacity(header_bytes + samples.len() * 2));
     {
         let mut writer = WavWriter::new(&mut cursor, spec)
             .map_err(|e| AudioError::Decode(format!("WAV header failed: {e}")))?;
@@ -167,6 +179,24 @@ mod tests {
         assert!(encode_wav_pcm16(2, 44_100, &[0, 1, 2]).is_err());
         assert!(encode_wav_pcm16(2, u32::MAX, &[]).is_err());
         assert!(encode_wav_pcm16(u16::MAX, 44_100, &[]).is_err());
+
+        // Verify actual Hound header sizes match our RIFF overhead table and
+        // check the exact 32-bit RIFF payload boundary without allocating GiBs.
+        assert_eq!(
+            encode_wav_pcm16(2, 44_100, &[]).expect("2ch empty").len(),
+            44
+        );
+        assert_eq!(
+            encode_wav_pcm16(4, 44_100, &[]).expect("4ch empty").len(),
+            68
+        );
+        let max_2ch_samples = ((u32::MAX as usize - 36) / 2) & !1;
+        assert!(validate_wav_pcm16_params(2, 44_100, max_2ch_samples).is_ok());
+        assert!(validate_wav_pcm16_params(2, 44_100, max_2ch_samples + 2).is_err());
+        let max_4ch_samples = ((u32::MAX as usize - 60) / 2) & !3;
+        assert!(validate_wav_pcm16_params(4, 44_100, max_4ch_samples).is_ok());
+        assert!(validate_wav_pcm16_params(4, 44_100, max_4ch_samples + 4).is_err());
+        assert!(validate_wav_pcm16_params(4, 44_100, 2_147_483_620).is_err());
     }
 
     #[test]

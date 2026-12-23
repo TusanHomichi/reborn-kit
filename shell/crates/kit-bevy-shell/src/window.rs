@@ -150,12 +150,29 @@ mod tests {
         assert_eq!(win.title, "Demo");
         assert_eq!(win.mode, WindowMode::Windowed);
         assert_eq!(win.present_mode, PresentMode::AutoVsync);
+        assert_eq!(win.resolution.scale_factor_override(), None);
         assert_eq!(
             win.position,
             WindowPosition::Centered(MonitorSelection::Index(1))
         );
         assert_eq!(win.resize_constraints.min_width, 320.0);
         assert_eq!(win.resize_constraints.min_height, 224.0);
+
+        spec.scale_factor_override = Some(1.0);
+        assert_eq!(
+            spec.to_bevy_window().resolution.scale_factor_override(),
+            Some(1.0)
+        );
+        spec.scale_factor_override = Some(0.0);
+        assert_eq!(
+            spec.to_bevy_window().resolution.scale_factor_override(),
+            None
+        );
+        spec.scale_factor_override = Some(f32::NAN);
+        assert_eq!(
+            spec.to_bevy_window().resolution.scale_factor_override(),
+            None
+        );
 
         spec.fullscreen = true;
         spec.vsync = false;
