@@ -8,11 +8,12 @@
 //!
 //! Conversion by JSON Schema construct:
 //!
-//! - object with `properties` (optionally combined with a `#/$defs/…` `$ref`)
-//!   and no open `additionalProperties`/`patternProperties`: [`Ty::Struct`]
-//!   (required as the schema declares);
+//! - object with `properties` (optionally combined with a `#/$defs/…` `$ref`
+//!   chain with non-overlapping properties) and no open
+//!   `additionalProperties`/`patternProperties`: [`Ty::Struct`] (required as
+//!   the schema declares);
 //! - object with open `additionalProperties` or `patternProperties`: [`Ty::Any`]
-//!   (written whole unless promoted to a table, with floats still scanned);
+//!   (written whole unless promoted to a table);
 //! - `"integer"`: [`Ty::Int`] within `minimum`/`maximum`/`exclusiveMinimum`/
 //!   `exclusiveMaximum` (else its `format`), intersected with `±SAFE_INT`;
 //! - `"number"`: under [`SchemaFloats::Allow`], [`Ty::Float`] (`F32` for
@@ -26,13 +27,18 @@
 //!   violate [`validate_spec`](super::validate_spec));
 //! - `anyOf`/`oneOf` of objects sharing one required constant string tag field
 //!   with agreeing shared fields: [`Ty::Union`];
-//! - single-element `allOf` without `properties`: unwrapped to its element;
+//! - single-element `allOf` without sibling structural/type constraints:
+//!   unwrapped to its element;
 //! - `"array"` with `items` and no `prefixItems`: [`Ty::List`];
 //! - anything else (untagged/externally tagged enums, tuples, multi-clause
 //!   `allOf`, recursive `$ref`s, empty enums, `$`-prefixed property names, or
-//!   objects marked with [`SchemaDeriveOptions::opaque_marker`]): [`Ty::Any`],
-//!   still scanning the subtree for floats so [`DerivedTy::floats`] and
-//!   [`DerivedTy::float_paths`] remain sound for [`wire::decode`](crate::wire::decode).
+//!   objects marked with [`SchemaDeriveOptions::opaque_marker`]): [`Ty::Any`].
+//!
+//! Float discovery runs as an independent, exhaustive pass over every
+//! reachable subschema (`allOf`, `anyOf`, `oneOf`, `$ref`, `type`, literals,
+//! arrays, and objects) so [`DerivedTy::floats`] and [`DerivedTy::float_paths`]
+//! stay sound for [`wire::decode`](crate::wire::decode) even when a construct
+//! falls back to [`Ty::Any`].
 
 use super::{FieldDef, StructTy, Ty, UnionTy};
 use crate::num::{FloatPolicy, FloatWidth, SAFE_INT};
@@ -105,8 +111,8 @@ pub struct DerivedTy {
     /// seen or [`SchemaFloats::Disallow`] was configured; `Allow { width }`
     /// otherwise).
     pub floats: FloatPolicy,
-    /// Schema paths (`"/field/sub"`, with `"*"` for list/map elements) where
-    /// `"number"` (or fractional literal) nodes were encountered.
+    /// Sorted unique schema paths (`"/field/sub"`, with `"*"` for list/map
+    /// elements) where `"number"` or fractional literal nodes were encountered.
     pub float_paths: Vec<String>,
 }
 
@@ -168,19 +174,26 @@ pub fn ty_from_schema(schema: &Value, options: &SchemaDeriveOptions<'_>) -> Deri
         defs,
         options,
         stack: Vec::new(),
-        at: Vec::new(),
-        float_width: None,
-        float_paths: Vec::new(),
     };
     let ty = cx.ty(schema);
-    let floats = match (options.floats, cx.float_width) {
+
+    let mut scanner = FloatScanner {
+        defs,
+        stack: Vec::new(),
+        at: Vec::new(),
+        float_width: None,
+        float_paths: BTreeSet::new(),
+    };
+    scanner.scan(schema);
+
+    let floats = match (options.floats, scanner.float_width) {
         (SchemaFloats::Allow, Some(width)) => FloatPolicy::Allow { width },
         _ => FloatPolicy::Disallow,
     };
     DerivedTy {
         ty,
         floats,
-        float_paths: cx.float_paths,
+        float_paths: scanner.float_paths.into_iter().collect(),
     }
 }
 
@@ -255,12 +268,6 @@ struct Derive<'a> {
     options: &'a SchemaDeriveOptions<'a>,
     /// Definitions currently being visited (a recursive `$ref` becomes `Ty::Any`).
     stack: Vec<String>,
-    /// Current path segments, for float reports.
-    at: Vec<String>,
-    /// Widest float width seen so far (`F64` dominates `F32`).
-    float_width: Option<FloatWidth>,
-    /// Paths where a float node was encountered.
-    float_paths: Vec<String>,
 }
 
 impl Derive<'_> {
@@ -275,33 +282,36 @@ impl Derive<'_> {
             return Ty::Any;
         };
         if self.is_opaque(obj) {
-            self.scan_floats_obj(obj);
             return Ty::Any;
         }
         if let Some(Value::Array(parts)) = obj.get("allOf") {
             if let [one] = parts.as_slice()
                 && !obj.contains_key("properties")
                 && !obj.contains_key("type")
+                && !obj.contains_key("$ref")
+                && !obj.contains_key("anyOf")
+                && !obj.contains_key("oneOf")
                 && !is_open_object(obj)
             {
                 return self.ty(one);
             }
-            self.scan_floats_obj(obj);
             return Ty::Any;
         }
-        if let Some(alts) = obj.get("anyOf").or_else(|| obj.get("oneOf")) {
-            let saved_width = self.float_width;
-            let saved_paths_len = self.float_paths.len();
-            if let Some(alts) = alts.as_array() {
-                let ty = self.alternatives(alts);
-                if ty != Ty::Any {
-                    return ty;
-                }
+        let has_any_of = obj.contains_key("anyOf");
+        let has_one_of = obj.contains_key("oneOf");
+        if has_any_of || has_one_of {
+            if has_any_of && has_one_of
+                || obj.contains_key("type")
+                || obj.contains_key("properties")
+                || obj.contains_key("$ref")
+                || is_open_object(obj)
+            {
+                return Ty::Any;
             }
-            self.float_width = saved_width;
-            self.float_paths.truncate(saved_paths_len);
-            self.scan_floats_obj(obj);
-            return Ty::Any;
+            let alts = obj.get("anyOf").or_else(|| obj.get("oneOf"));
+            return alts
+                .and_then(Value::as_array)
+                .map_or(Ty::Any, |alts| self.alternatives(alts));
         }
         if let Some(target) = target(obj)
             && !obj.contains_key("properties")
@@ -310,38 +320,24 @@ impl Derive<'_> {
             return self.with_def(target, |cx, def| cx.ty(def));
         }
         if let Some(c) = obj.get("const") {
-            let ty = closed(std::slice::from_ref(c));
-            if ty == Ty::Any {
-                self.scan_floats_obj(obj);
-            }
-            return ty;
+            return closed(std::slice::from_ref(c));
         }
         if let Some(Value::Array(values)) = obj.get("enum") {
-            let ty = closed(values);
-            if ty == Ty::Any {
-                self.scan_floats_obj(obj);
-            }
-            return ty;
+            return closed(values);
         }
         match obj.get("type") {
             Some(Value::String(t)) => self.typed(t, obj),
             Some(Value::Array(types)) => self.nullable_type(types, obj),
-            _ => {
-                self.scan_floats_obj(obj);
-                Ty::Any
-            }
+            _ => Ty::Any,
         }
     }
 
-    fn with_def<R>(&mut self, name: &str, f: impl FnOnce(&mut Self, &Value) -> R) -> R
-    where
-        R: DefaultAny,
-    {
+    fn with_def(&mut self, name: &str, f: impl FnOnce(&mut Self, &Value) -> Ty) -> Ty {
         let Some(def) = self.defs.get(name) else {
-            return R::fallback();
+            return Ty::Any;
         };
         if self.stack.iter().any(|n| n == name) {
-            return R::fallback();
+            return Ty::Any;
         }
         self.stack.push(name.to_owned());
         let out = f(self, def);
@@ -359,19 +355,7 @@ impl Derive<'_> {
                 charset: None,
             },
             "array" => self.list(obj),
-            "object" => {
-                let saved_width = self.float_width;
-                let saved_paths_len = self.float_paths.len();
-                match self.fields(obj) {
-                    Some(st) => Ty::Struct(st),
-                    None => {
-                        self.float_width = saved_width;
-                        self.float_paths.truncate(saved_paths_len);
-                        self.scan_floats_obj(obj);
-                        Ty::Any
-                    }
-                }
-            }
+            "object" => self.fields(obj).map_or(Ty::Any, Ty::Struct),
             _ => Ty::Any,
         }
     }
@@ -384,34 +368,15 @@ impl Derive<'_> {
             .collect();
         match inner.as_slice() {
             [Value::String(t)] if types.len() == 2 => nullable(self.typed(t, obj)),
-            _ => {
-                self.scan_floats_obj(obj);
-                Ty::Any
-            }
+            _ => Ty::Any,
         }
     }
 
-    fn record_float(&mut self, obj: &Map<String, Value>) -> FloatWidth {
-        let width = match obj.get("format").and_then(Value::as_str) {
-            Some("float") => FloatWidth::F32,
-            _ => FloatWidth::F64,
-        };
-        let ptr = format_pointer(&self.at);
-        if self.float_paths.last() != Some(&ptr) {
-            self.float_paths.push(ptr);
-        }
-        self.float_width = Some(match (self.float_width, width) {
-            (Some(FloatWidth::F64), _) | (_, FloatWidth::F64) => FloatWidth::F64,
-            _ => FloatWidth::F32,
-        });
-        width
-    }
-
-    fn number(&mut self, obj: &Map<String, Value>) -> Ty {
-        let width = self.record_float(obj);
+    fn number(&self, obj: &Map<String, Value>) -> Ty {
         if self.options.floats == SchemaFloats::Disallow {
             return Ty::Any;
         }
+        let width = float_width_of(obj);
         let limit = match width {
             FloatWidth::F32 => f64::from(f32::MAX),
             FloatWidth::F64 => f64::MAX,
@@ -434,7 +399,6 @@ impl Derive<'_> {
 
     fn list(&mut self, obj: &Map<String, Value>) -> Ty {
         if obj.contains_key("prefixItems") {
-            self.scan_floats_obj(obj);
             return Ty::Any;
         }
         let Some(items) = obj.get("items") else {
@@ -445,61 +409,74 @@ impl Derive<'_> {
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(u32::MAX);
-        self.at.push("*".to_owned());
-        let item = self.ty(items);
-        self.at.pop();
         Ty::List {
-            item: Box::new(item),
+            item: Box::new(self.ty(items)),
             max_items,
         }
     }
 
-    /// The fields of an object schema (its own and a `$ref`'d struct's);
-    /// `None` for an opaque-marked object, a map/open object, recursive `$ref`,
-    /// invalid field name, or non-struct reference.
-    fn fields(&mut self, obj: &Map<String, Value>) -> Option<StructTy> {
-        if self.is_opaque(obj) {
+    /// Collects properties and required names from `obj` and any chained
+    /// `#/$defs/…` `$ref`s. Rejects opaque markers, open objects, `$ref`
+    /// cycles, and overlapping property definitions across `$ref` hops.
+    fn collect_object_chain(
+        &self,
+        obj: &Map<String, Value>,
+        props: &mut Map<String, Value>,
+        required: &mut BTreeSet<String>,
+        ref_chain: &mut Vec<String>,
+    ) -> Option<()> {
+        if self.is_opaque(obj) || is_open_object(obj) {
             return None;
         }
-        let mut props: Map<String, Value> = Map::new();
-        let mut required: BTreeSet<String> = BTreeSet::new();
-        let ref_name = target(obj).map(str::to_owned);
-        if let Some(ref name) = ref_name {
-            if self.stack.iter().any(|n| n == name) {
+        let has_ref = if let Some(name) = target(obj) {
+            if self.stack.iter().any(|n| n == name) || ref_chain.iter().any(|n| n == name) {
                 return None;
             }
             let def = self.defs.get(name)?.as_object()?;
-            if self.is_opaque(def) {
+            ref_chain.push(name.to_owned());
+            self.collect_object_chain(def, props, required, ref_chain)?;
+            true
+        } else {
+            false
+        };
+        if let Some(p) = obj.get("properties") {
+            let p = p.as_object()?;
+            if has_ref && p.keys().any(|k| props.contains_key(k)) {
                 return None;
             }
-            collect(def, &mut props, &mut required, false)?;
+            props.extend(p.clone());
         }
-        collect(obj, &mut props, &mut required, ref_name.is_some())?;
+        if let Some(r) = obj.get("required") {
+            required.extend(
+                r.as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        Some(())
+    }
+
+    /// The fields of an object schema (its own and any chained `$ref`'d
+    /// structs); `None` for an opaque-marked object, a map/open object,
+    /// recursive `$ref`, overlapping `$ref` properties, invalid field name, or
+    /// non-struct reference.
+    fn fields(&mut self, obj: &Map<String, Value>) -> Option<StructTy> {
+        let mut props: Map<String, Value> = Map::new();
+        let mut required: BTreeSet<String> = BTreeSet::new();
+        let mut ref_chain: Vec<String> = Vec::new();
+        self.collect_object_chain(obj, &mut props, &mut required, &mut ref_chain)?;
         if props
             .keys()
             .any(|name| name.is_empty() || name.starts_with('$'))
         {
             return None;
         }
-        if let Some(name) = ref_name {
-            self.stack.push(name);
-            let out = self.build_fields(&props, &required);
-            self.stack.pop();
-            return Some(out);
-        }
-        Some(self.build_fields(&props, &required))
-    }
-
-    fn build_fields(
-        &mut self,
-        props: &Map<String, Value>,
-        required: &BTreeSet<String>,
-    ) -> StructTy {
+        let pushed = ref_chain.len();
+        self.stack.extend(ref_chain);
         let mut fields = BTreeMap::new();
-        for (name, schema) in props {
-            self.at.push(name.clone());
+        for (name, schema) in &props {
             let ty = self.ty(schema);
-            self.at.pop();
             let field = if required.contains(name) {
                 FieldDef::req(ty)
             } else {
@@ -507,7 +484,8 @@ impl Derive<'_> {
             };
             fields.insert(name.clone(), field);
         }
-        StructTy { fields }
+        self.stack.truncate(self.stack.len() - pushed);
+        Some(StructTy { fields })
     }
 
     /// `anyOf`/`oneOf`: nullable, closed string set, tagged union, or opaque.
@@ -594,28 +572,55 @@ impl Derive<'_> {
             variants,
         })
     }
+}
 
-    /// Walks an opaque schema subtree solely to collect float policy / paths
-    /// so `Ty::Any` stays consistent with `wire::decode`'s float check.
-    fn scan_floats(&mut self, schema: &Value) {
-        if let Some(obj) = schema.as_object() {
-            self.scan_floats_obj(obj);
-        }
+/// Exhaustive float scanner over every reachable subschema from the root.
+/// Running independently of type derivation guarantees no combinator, sibling
+/// constraint, or opaque fallback can hide a float.
+struct FloatScanner<'a> {
+    defs: &'a Map<String, Value>,
+    stack: Vec<String>,
+    at: Vec<String>,
+    float_width: Option<FloatWidth>,
+    float_paths: BTreeSet<String>,
+}
+
+impl FloatScanner<'_> {
+    fn record_float(&mut self, obj: &Map<String, Value>) {
+        let width = float_width_of(obj);
+        self.float_paths.insert(format_pointer(&self.at));
+        self.float_width = Some(match (self.float_width, width) {
+            (Some(FloatWidth::F64), _) | (_, FloatWidth::F64) => FloatWidth::F64,
+            _ => FloatWidth::F32,
+        });
     }
 
-    fn scan_floats_obj(&mut self, obj: &Map<String, Value>) {
+    fn scan(&mut self, schema: &Value) {
+        let Some(obj) = schema.as_object() else {
+            return;
+        };
         if let Some(Value::Array(parts)) = obj.get("allOf") {
             for p in parts {
-                self.scan_floats(p);
+                self.scan(p);
             }
         }
-        if let Some(Value::Array(alts)) = obj.get("anyOf").or_else(|| obj.get("oneOf")) {
+        if let Some(Value::Array(alts)) = obj.get("anyOf") {
             for alt in alts {
-                self.scan_floats(alt);
+                self.scan(alt);
             }
         }
-        if let Some(ref_name) = target(obj) {
-            self.with_def(ref_name, |cx, def| cx.scan_floats(def));
+        if let Some(Value::Array(alts)) = obj.get("oneOf") {
+            for alt in alts {
+                self.scan(alt);
+            }
+        }
+        if let Some(ref_name) = target(obj)
+            && !self.stack.iter().any(|n| n == ref_name)
+            && let Some(def) = self.defs.get(ref_name)
+        {
+            self.stack.push(ref_name.to_owned());
+            self.scan(def);
+            self.stack.pop();
         }
         let type_is_number = match obj.get("type") {
             Some(Value::String(t)) => t == "number",
@@ -632,24 +637,20 @@ impl Derive<'_> {
         }
         if let Some(items) = obj.get("items") {
             self.at.push("*".to_owned());
-            self.scan_floats(items);
+            self.scan(items);
             self.at.pop();
         }
         if let Some(Value::Array(prefix)) = obj.get("prefixItems") {
             for (i, item) in prefix.iter().enumerate() {
                 self.at.push(i.to_string());
-                self.scan_floats(item);
+                self.scan(item);
                 self.at.pop();
             }
         }
-        self.scan_object_floats(obj);
-    }
-
-    fn scan_object_floats(&mut self, obj: &Map<String, Value>) {
         if let Some(Value::Object(props)) = obj.get("properties") {
             for (name, sub) in props {
                 self.at.push(name.clone());
-                self.scan_floats(sub);
+                self.scan(sub);
                 self.at.pop();
             }
         }
@@ -657,31 +658,24 @@ impl Derive<'_> {
             && addl.is_object()
         {
             self.at.push("*".to_owned());
-            self.scan_floats(addl);
+            self.scan(addl);
             self.at.pop();
         }
         if let Some(Value::Object(patterns)) = obj.get("patternProperties") {
             for sub in patterns.values() {
                 self.at.push("*".to_owned());
-                self.scan_floats(sub);
+                self.scan(sub);
                 self.at.pop();
             }
         }
     }
 }
 
-trait DefaultAny {
-    fn fallback() -> Self;
-}
-
-impl DefaultAny for Ty {
-    fn fallback() -> Self {
-        Self::Any
+fn float_width_of(obj: &Map<String, Value>) -> FloatWidth {
+    match obj.get("format").and_then(Value::as_str) {
+        Some("float") => FloatWidth::F32,
+        _ => FloatWidth::F64,
     }
-}
-
-impl DefaultAny for () {
-    fn fallback() -> Self {}
 }
 
 /// Whether a JSON literal value contains a non-integer number (including
@@ -736,36 +730,6 @@ fn is_open_object(obj: &Map<String, Value>) -> bool {
     open || obj.contains_key("patternProperties")
 }
 
-/// Adds an object schema's `properties` and `required` (`None` for any open
-/// map, object with dynamic `additionalProperties`/`patternProperties`, or
-/// overlapping property definitions when merging with a `$ref`).
-fn collect(
-    obj: &Map<String, Value>,
-    props: &mut Map<String, Value>,
-    required: &mut BTreeSet<String>,
-    reject_overlap: bool,
-) -> Option<()> {
-    if is_open_object(obj) {
-        return None;
-    }
-    if let Some(p) = obj.get("properties") {
-        let p = p.as_object()?;
-        if reject_overlap && p.keys().any(|k| props.contains_key(k)) {
-            return None;
-        }
-        props.extend(p.clone());
-    }
-    if let Some(r) = obj.get("required") {
-        required.extend(
-            r.as_array()?
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned),
-        );
-    }
-    Some(())
-}
-
 /// A closed set of string constants (opaque if empty or if any value is not a
 /// string).
 fn closed(values: &[Value]) -> Ty {
@@ -780,8 +744,7 @@ fn closed(values: &[Value]) -> Ty {
 }
 
 /// Parses an integer lower bound (`>= v` if `inclusive`, else `> v`) as an
-/// `i128`, returning `None` if `v` is not a finite number or overflows beyond
-/// `SAFE_INT`.
+/// `i128`.
 fn int_lower_bound(v: &Value, inclusive: bool) -> Option<i128> {
     let n = v.as_number()?;
     if let Some(i) = n.as_i64() {

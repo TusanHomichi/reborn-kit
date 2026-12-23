@@ -664,6 +664,86 @@ fn handles_sibling_constraints_open_ref_overlapping_props_opaque_const_and_forma
 }
 
 #[test]
+fn handles_nullable_combinator_sibling_type_both_anyof_oneof_and_indirect_ref_overlap() {
+    let schema = json!({
+        "$defs": {
+            "Inner": {
+                "type": "object",
+                "properties": {
+                    "gain": { "type": "number", "format": "float" }
+                }
+            },
+            "Middle": {
+                "type": "object",
+                "$ref": "#/$defs/Inner",
+                "properties": {
+                    "id": { "type": "integer", "format": "uint8" }
+                }
+            }
+        },
+        "type": "object",
+        "properties": {
+            "nullable_num_anyof": {
+                "type": ["number", "null"],
+                "anyOf": [{ "minimum": 0 }, { "type": "null" }]
+            },
+            "both_anyof_oneof": {
+                "anyOf": [{ "type": "integer" }],
+                "oneOf": [{ "type": "number", "format": "float" }]
+            },
+            "allof_with_ref": {
+                "$ref": "#/$defs/Inner",
+                "allOf": [{ "type": "object" }]
+            },
+            "indirect_overlap": {
+                "type": "object",
+                "$ref": "#/$defs/Middle",
+                "properties": {
+                    "gain": { "minimum": 0 }
+                }
+            }
+        }
+    });
+
+    let allow = ty_from_schema(&schema, &SchemaDeriveOptions::new().allow_floats());
+    assert_eq!(
+        allow.floats,
+        FloatPolicy::Allow {
+            width: FloatWidth::F64
+        }
+    );
+    assert_eq!(
+        allow.float_paths,
+        vec![
+            "/allof_with_ref/gain",
+            "/both_anyof_oneof",
+            "/indirect_overlap/gain",
+            "/nullable_num_anyof",
+        ]
+    );
+    check_valid_doc(allow.ty.clone(), allow.floats);
+
+    let Ty::Struct(st) = allow.ty else {
+        panic!("expected struct");
+    };
+    assert_eq!(st.fields["nullable_num_anyof"].ty, Ty::Any);
+    assert_eq!(st.fields["both_anyof_oneof"].ty, Ty::Any);
+    assert_eq!(st.fields["allof_with_ref"].ty, Ty::Any);
+    assert_eq!(st.fields["indirect_overlap"].ty, Ty::Any);
+
+    let strict = ty_from_schema(&schema, &SchemaDeriveOptions::new().disallow_floats());
+    assert_eq!(
+        strict.into_strict_int().expect_err("must reject floats"),
+        vec![
+            "/allof_with_ref/gain",
+            "/both_anyof_oneof",
+            "/indirect_overlap/gain",
+            "/nullable_num_anyof",
+        ]
+    );
+}
+
+#[test]
 fn union_ty_merges_compatible_views_and_rejects_conflicts() {
     let a = Ty::Struct(StructTy::of(vec![
         ("id", FieldDef::req(Ty::Int { min: 0, max: 255 })),
