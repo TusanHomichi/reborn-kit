@@ -76,6 +76,24 @@ pub trait GameSettings: Serialize + DeserializeOwned + Default + Clone + 'static
     }
 }
 
+/// Builds a Draft 2020-12 JSON Schema for a [`GameSettings`] block `T` with
+/// all subschemas inlined (no root `$defs` references) and the top-level
+/// `$schema` key stripped so it embeds cleanly under `"game"` inside
+/// [`settings_schema`].
+#[cfg(feature = "schema")]
+#[must_use]
+pub fn inline_game_schema<T: schemars::JsonSchema>() -> serde_json::Value {
+    let mut schema = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|s| s.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<T>()
+        .to_value();
+    if let Some(obj) = schema.as_object_mut() {
+        obj.remove("$schema");
+    }
+    schema
+}
+
 /// The unified file at the current version of `G`'s chain: the mod list
 /// with the kit's id rules, and the game block as [`GameSettings::schema`]
 /// describes it.

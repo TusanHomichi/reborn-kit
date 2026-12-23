@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod mounts;
+pub mod paths;
 
 pub use mounts::{MountedDir, fresh_dir_path};
 
@@ -123,7 +124,163 @@ fn restore_unreadable_directory(path: &Path, created: &fs::Metadata) -> io::Resu
 /// publication, the error explicitly reports that the target exists.
 /// There is no guarantee of directory durability across a power loss.
 pub fn publish_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    publish_with(path, |file| file.write_all(bytes))
+    publish_new_with(path, |file| file.write_all(bytes))
+}
+
+/// Publish a complete file at a new name using a caller-supplied writer,
+/// without replacing anything. See [`publish_new`] for guarantees and limits.
+pub fn publish_new_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    publish_with(path, write)
+}
+
+/// Sync a directory handle on platforms that support it; returns `Ok(())` on
+/// platforms where directories cannot be opened for syncing.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+
+/// An exclusively created sibling temporary file (`<name>.<pid>-<seq>.tmp`)
+/// that deletes itself on drop unless committed or disarmed with
+/// [`Self::into_path`].
+pub struct StagedFile {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl StagedFile {
+    /// Creates a fresh sibling temporary file beside `target` using
+    /// `OpenOptions::create_new(true)`. Never reuses or clobbers an existing
+    /// sibling temporary file.
+    pub fn create(target: &Path) -> io::Result<Self> {
+        let name = target.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "target path has no file name")
+        })?;
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let mut temp_name = name.to_os_string();
+            let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+            temp_name.push(format!(".{pid}-{seq}.tmp"));
+            let candidate = target.with_file_name(temp_name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        path: candidate,
+                        file: Some(file),
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no free temporary name",
+        ))
+    }
+
+    /// Path of the staged temporary file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Mutable reference to the open temporary file handle.
+    pub fn file_mut(&mut self) -> &mut File {
+        self.file
+            .as_mut()
+            .expect("StagedFile handle is open until commit or into_path")
+    }
+
+    /// Syncs the staged file, closes it, and atomically renames it over
+    /// `target`. Does not sync the parent directory; call [`sync_dir`] if
+    /// directory durability is required.
+    pub fn commit_replace(mut self, target: &Path) -> io::Result<()> {
+        if let Some(file) = self.file.take() {
+            file.sync_all()?;
+        }
+        fs::rename(&self.path, target)?;
+        self.path.clear();
+        Ok(())
+    }
+
+    /// Syncs and closes the staged file, disarming drop cleanup and returning
+    /// its path so the caller owns renaming or removing it.
+    pub fn into_path(mut self) -> io::Result<PathBuf> {
+        if let Some(file) = self.file.take() {
+            file.sync_all()?;
+        }
+        Ok(std::mem::take(&mut self.path))
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Stages `bytes` in a unique, synced sibling temporary file beside `target`
+/// and returns its path. On failure the temporary file is removed. The caller
+/// owns renaming or removing the returned path.
+pub fn stage_file(target: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    let mut staged = StagedFile::create(target)?;
+    staged.file_mut().write_all(bytes)?;
+    staged.into_path()
+}
+
+/// Atomically replaces `target` with `bytes` inside an existing parent
+/// directory: refuses a directory or read-only target, preserves existing
+/// permissions when `target` exists, writes and syncs a unique sibling
+/// temporary file, renames it over `target`, and syncs the parent directory.
+pub fn replace_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let perms = match fs::metadata(target) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "target path is a directory",
+            ));
+        }
+        Ok(meta) if meta.permissions().readonly() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "target file is read-only",
+            ));
+        }
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let mut staged = StagedFile::create(target)?;
+    if let Some(perms) = perms {
+        staged.file_mut().set_permissions(perms)?;
+    }
+    staged.file_mut().write_all(bytes)?;
+    staged.commit_replace(target)?;
+    sync_dir(parent)
 }
 
 fn publish_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {

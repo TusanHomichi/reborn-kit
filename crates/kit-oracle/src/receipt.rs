@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::io::{self, Read};
 
 use serde::{Deserialize, Serialize};
@@ -58,12 +57,30 @@ pub fn sha256_reader(mut reader: impl Read) -> io::Result<String> {
     }
 }
 
-fn hex_digest(digest: sha2::digest::Output<Sha256>) -> String {
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+/// Encodes arbitrary bytes as lowercase hexadecimal using a lookup table.
+#[must_use]
+pub fn hex_lower(bytes: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(LUT[usize::from(b >> 4)]));
+        out.push(char::from(LUT[usize::from(b & 0x0f)]));
     }
-    hex
+    out
+}
+
+/// Encodes a validated [`Rgb24`] frame as a binary P6 Portable Pixmap (`PPM`).
+#[must_use]
+pub fn encode_ppm(image: Rgb24<'_>) -> Vec<u8> {
+    let header = format!("P6\n{} {}\n255\n", image.width, image.height);
+    let mut out = Vec::with_capacity(header.len() + image.pixels.len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(image.pixels);
+    out
+}
+
+fn hex_digest(digest: sha2::digest::Output<Sha256>) -> String {
+    hex_lower(&digest)
 }
 
 impl FrameReceipt {

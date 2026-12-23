@@ -243,6 +243,72 @@ impl<G: GameSettings> Store<G> {
         }
     }
 
+    /// Creates a session-only in-memory store with saving locked from the
+    /// start (never reads or writes disk).
+    #[must_use]
+    pub fn in_memory(settings: Settings<G>, reason: impl Into<String>) -> Self {
+        let lock = Arc::new(LockReason::Session {
+            reason: reason.into(),
+        });
+        Self::Locked(SettingsStore {
+            settings,
+            path: PathBuf::new(),
+            dirty: false,
+            from_file: false,
+            notices: Vec::new(),
+            last_save_error: None,
+            state: Locked(lock),
+        })
+    }
+
+    /// Transitions a [`Self::Writable`] store into [`Self::Locked`] for the
+    /// remainder of the session, preserving settings, dirty flag, path, and
+    /// notices. If already locked, keeps the original lock reason so an
+    /// earlier guard is never weakened.
+    pub fn lock(&mut self, reason: LockReason) {
+        let Self::Writable(_) = self else {
+            return;
+        };
+        let lock = Arc::new(reason);
+        // Replace temporarily with a dummy locked store to move fields out safely.
+        let placeholder = Self::Locked(SettingsStore {
+            settings: Settings::default(),
+            path: PathBuf::new(),
+            dirty: false,
+            from_file: false,
+            notices: Vec::new(),
+            last_save_error: None,
+            state: Locked(Arc::clone(&lock)),
+        });
+        let prev = std::mem::replace(self, placeholder);
+        if let Self::Writable(s) = prev {
+            *self = Self::Locked(SettingsStore {
+                settings: s.settings,
+                path: s.path,
+                dirty: s.dirty,
+                from_file: s.from_file,
+                notices: s.notices,
+                last_save_error: None,
+                state: Locked(lock),
+            });
+        }
+    }
+
+    /// Whether saving is currently locked.
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        matches!(self, Self::Locked(_))
+    }
+
+    /// Whether there are unsaved changes in memory.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        match self {
+            Self::Writable(s) => s.is_dirty(),
+            Self::Locked(s) => s.is_dirty(),
+        }
+    }
+
     /// The settings in use.
     #[must_use]
     pub fn settings(&self) -> &Settings<G> {
