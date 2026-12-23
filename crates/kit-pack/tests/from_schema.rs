@@ -232,12 +232,12 @@ fn recursion_in_standalone_ref_and_ref_with_properties_is_safe() {
                     "child": { "$ref": "#/$defs/Tree" }
                 }
             },
-            "ExtendedNode": {
-                "$ref": "#/$defs/ExtendedNode",
+            "BaseNode": {
                 "type": "object",
+                "required": ["tag"],
                 "properties": {
                     "tag": { "const": "node" },
-                    "next": { "$ref": "#/$defs/ExtendedNode" }
+                    "next": { "$ref": "#/$defs/BaseNode" }
                 }
             }
         },
@@ -246,7 +246,8 @@ fn recursion_in_standalone_ref_and_ref_with_properties_is_safe() {
             "tree": { "$ref": "#/$defs/Tree" },
             "ext": {
                 "type": "object",
-                "$ref": "#/$defs/ExtendedNode",
+                "$ref": "#/$defs/BaseNode",
+                "required": ["extra"],
                 "properties": {
                     "extra": { "type": "boolean" }
                 }
@@ -264,6 +265,15 @@ fn recursion_in_standalone_ref_and_ref_with_properties_is_safe() {
         panic!("expected tree struct");
     };
     assert_eq!(tree.fields["child"].ty, Ty::Any);
+
+    let Ty::Struct(ext) = &root.fields["ext"].ty else {
+        panic!("expected ext struct, got {:?}", root.fields["ext"].ty);
+    };
+    assert!(ext.fields["tag"].required);
+    assert_eq!(ext.fields["tag"].ty, Ty::Enum(vec!["node".to_owned()]));
+    assert!(ext.fields["extra"].required);
+    assert_eq!(ext.fields["extra"].ty, Ty::Bool);
+    assert_eq!(ext.fields["next"].ty, Ty::Any);
 }
 
 #[test]
@@ -289,6 +299,7 @@ fn sanitizes_invalid_schema_constructs_so_validate_spec_always_holds() {
                 "oneOf": [
                     {
                         "type": "object",
+                        "required": ["kind"],
                         "properties": {
                             "kind": { "const": "a" },
                             "v": { "type": "integer", "format": "uint8" }
@@ -296,6 +307,7 @@ fn sanitizes_invalid_schema_constructs_so_validate_spec_always_holds() {
                     },
                     {
                         "type": "object",
+                        "required": ["kind"],
                         "properties": {
                             "kind": { "const": "b" },
                             "v": { "type": "string" }
@@ -334,12 +346,36 @@ fn sanitizes_invalid_schema_constructs_so_validate_spec_always_holds() {
 }
 
 #[test]
-fn detects_floats_inside_opaque_maps_tuples_and_failed_unions() {
+fn detects_floats_inside_allof_numeric_enum_multitype_and_opaque_fallbacks() {
     let schema = json!({
         "type": "object",
         "properties": {
+            "clamped_num": {
+                "allOf": [
+                    { "type": "number", "format": "float" },
+                    { "minimum": 0.0 }
+                ]
+            },
+            "num_enum": {
+                "type": "number",
+                "enum": [0.5, 1.5]
+            },
+            "bare_float_enum": {
+                "enum": [0.25, 0.75]
+            },
+            "multi_type": {
+                "type": ["object", "array"],
+                "properties": {
+                    "scale": { "type": "number", "format": "float" }
+                }
+            },
             "weights": {
                 "type": "object",
+                "additionalProperties": { "type": "number", "format": "float" }
+            },
+            "mixed_obj": {
+                "type": "object",
+                "properties": { "id": { "type": "integer" } },
                 "additionalProperties": { "type": "number", "format": "float" }
             },
             "pair": {
@@ -353,6 +389,7 @@ fn detects_floats_inside_opaque_maps_tuples_and_failed_unions() {
                 "oneOf": [
                     {
                         "type": "object",
+                        "required": ["kind"],
                         "properties": {
                             "kind": { "const": "a" },
                             "shared": { "type": "integer" }
@@ -360,6 +397,7 @@ fn detects_floats_inside_opaque_maps_tuples_and_failed_unions() {
                     },
                     {
                         "type": "object",
+                        "required": ["kind"],
                         "properties": {
                             "kind": { "const": "b" },
                             "shared": { "type": "string" },
@@ -378,15 +416,160 @@ fn detects_floats_inside_opaque_maps_tuples_and_failed_unions() {
             width: FloatWidth::F64
         }
     );
-    assert_eq!(
-        allow.float_paths,
-        vec!["/failed_union/ratio", "/pair/1", "/weights/*"]
-    );
-    check_valid_doc(allow.ty, allow.floats);
+    let expected_paths = vec![
+        "/bare_float_enum",
+        "/clamped_num",
+        "/failed_union/ratio",
+        "/mixed_obj/*",
+        "/multi_type/scale",
+        "/num_enum",
+        "/pair/1",
+        "/weights/*",
+    ];
+    assert_eq!(allow.float_paths, expected_paths);
+    check_valid_doc(allow.ty.clone(), allow.floats);
+
+    let Ty::Struct(st) = allow.ty else {
+        panic!("expected struct");
+    };
+    assert_eq!(st.fields["mixed_obj"].ty, Ty::Any);
+    assert_eq!(st.fields["clamped_num"].ty, Ty::Any);
+    assert_eq!(st.fields["num_enum"].ty, Ty::Any);
+    assert_eq!(st.fields["multi_type"].ty, Ty::Any);
 
     let disallow = ty_from_schema(&schema, &SchemaDeriveOptions::new().disallow_floats());
     let paths = disallow.into_strict_int().expect_err("must report floats");
-    assert_eq!(paths, vec!["/failed_union/ratio", "/pair/1", "/weights/*"]);
+    assert_eq!(paths, expected_paths);
+}
+
+#[test]
+fn optional_discriminator_union_falls_back_to_any() {
+    let schema = json!({
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "const": "a" },
+                    "v": { "type": "integer", "format": "uint8" }
+                }
+            },
+            {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "const": "b" },
+                    "w": { "type": "boolean" }
+                }
+            }
+        ]
+    });
+    let derived = ty_from_schema(&schema, &SchemaDeriveOptions::new().disallow_floats());
+    assert_eq!(derived.ty, Ty::Any);
+}
+
+#[test]
+fn opaque_marker_honored_on_ref_with_properties_and_union_branches() {
+    let schema = json!({
+        "$defs": {
+            "OpaqueDef": {
+                "type": "object",
+                "x-game-opaque": true,
+                "properties": {
+                    "weight": { "type": "number", "format": "float" }
+                }
+            }
+        },
+        "type": "object",
+        "properties": {
+            "ref_ext": {
+                "type": "object",
+                "$ref": "#/$defs/OpaqueDef",
+                "properties": {
+                    "extra": { "type": "integer" }
+                }
+            },
+            "union_with_opaque": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "x-game-opaque": true,
+                        "required": ["kind"],
+                        "properties": {
+                            "kind": { "const": "raw" },
+                            "gain": { "type": "number", "format": "float" }
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "required": ["kind"],
+                        "properties": {
+                            "kind": { "const": "plain" },
+                            "flag": { "type": "boolean" }
+                        }
+                    }
+                ]
+            }
+        }
+    });
+
+    let derived = ty_from_schema(
+        &schema,
+        &SchemaDeriveOptions::new()
+            .allow_floats()
+            .with_opaque_marker("x-game-opaque"),
+    );
+    assert_eq!(
+        derived.floats,
+        FloatPolicy::Allow {
+            width: FloatWidth::F32
+        }
+    );
+    assert_eq!(
+        derived.float_paths,
+        vec!["/ref_ext/weight", "/union_with_opaque/gain"]
+    );
+    let Ty::Struct(st) = derived.ty else {
+        panic!("expected struct");
+    };
+    assert_eq!(st.fields["ref_ext"].ty, Ty::Any);
+    assert_eq!(st.fields["union_with_opaque"].ty, Ty::Any);
+}
+
+#[test]
+fn integer_bounds_handle_decimals_fractions_exclusives_and_u64() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "decimal_bounds": { "type": "integer", "minimum": 1.0, "maximum": 3.9 },
+            "frac_min": { "type": "integer", "minimum": 1.2, "maximum": 4.8 },
+            "neg_frac": { "type": "integer", "minimum": -3.8, "maximum": -1.2 },
+            "exclusive": { "type": "integer", "exclusiveMinimum": 1.0, "exclusiveMaximum": 4.0 },
+            "u64_max": { "type": "integer", "minimum": 0, "maximum": 18_446_744_073_709_551_615_u64 },
+            "above_safe": { "type": "integer", "minimum": 10_000_000_000_000_000_000_u64 },
+            "empty_frac": { "type": "integer", "minimum": 1.2, "maximum": 1.8 }
+        }
+    });
+
+    let derived = ty_from_schema(&schema, &SchemaDeriveOptions::new().disallow_floats());
+    assert!(derived.float_paths.is_empty());
+    check_valid_doc(derived.ty.clone(), derived.floats);
+
+    let Ty::Struct(st) = derived.ty else {
+        panic!("expected struct");
+    };
+    assert_eq!(st.fields["decimal_bounds"].ty, Ty::Int { min: 1, max: 3 });
+    assert_eq!(st.fields["frac_min"].ty, Ty::Int { min: 2, max: 4 });
+    assert_eq!(st.fields["neg_frac"].ty, Ty::Int { min: -3, max: -2 });
+    assert_eq!(st.fields["exclusive"].ty, Ty::Int { min: 2, max: 3 });
+    assert_eq!(
+        st.fields["u64_max"].ty,
+        Ty::Int {
+            min: 0,
+            max: SAFE_INT
+        }
+    );
+    assert_eq!(st.fields["above_safe"].ty, Ty::Any);
+    assert_eq!(st.fields["empty_frac"].ty, Ty::Any);
 }
 
 #[test]

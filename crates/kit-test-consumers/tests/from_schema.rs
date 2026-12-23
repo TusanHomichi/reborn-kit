@@ -1,5 +1,6 @@
 //! Consumer proof that `ty_from_schema` and `union_ty` serve both strict-int
-//! multi-reader packs and float-bearing opaque-grid packs through public APIs.
+//! multi-reader packs and float-bearing (F32 & mixed-width F64) opaque-grid
+//! packs through public APIs.
 
 use kit_diag::SourceMap;
 use kit_pack::content::ContentSpec;
@@ -76,6 +77,23 @@ fn strict_int_multi_reader_and_float_opaque_game_specs_load() {
     };
     assert_eq!(map_st.fields["tiles"].ty, Ty::Any);
 
+    let physics_schema = json!({
+        "type": "object",
+        "required": ["coarse", "exact"],
+        "properties": {
+            "coarse": { "type": "number", "format": "float" },
+            "exact": { "type": "number", "format": "double" }
+        }
+    });
+    let physics_derived =
+        ty_from_schema(&physics_schema, &SchemaDeriveOptions::new().allow_floats());
+    assert_eq!(
+        physics_derived.floats,
+        FloatPolicy::Allow {
+            width: FloatWidth::F64
+        }
+    );
+
     let mut docs = BTreeMap::new();
     docs.insert(
         "hero".to_owned(),
@@ -95,12 +113,22 @@ fn strict_int_multi_reader_and_float_opaque_game_specs_load() {
             extras: Extras::Refuse,
         },
     );
+    docs.insert(
+        "physics".to_owned(),
+        DocSpec {
+            root: physics_derived.ty,
+            floats: physics_derived.floats,
+            layout: Layout::File,
+            extras: Extras::Refuse,
+        },
+    );
     let content_spec = ContentSpec::builder(PackSpec {
         docs,
         budgets: Vec::new(),
     })
     .file("hero", "data/hero.json")
     .file("map", "data/map.json")
+    .file("physics", "data/physics.json")
     .build()
     .expect("valid content spec");
 
@@ -118,7 +146,14 @@ fn strict_int_multi_reader_and_float_opaque_game_specs_load() {
             .to_string(),
         )
         .with("data/hero.json", r#"{"hp": 120, "name": "Rowan"}"#)
-        .with("data/map.json", r#"{"gravity": 9.8, "tiles": [1, 2, 3]}"#);
+        .with(
+            "data/map.json",
+            r#"{"gravity": 0.123456789, "tiles": [1, 2, 3]}"#,
+        )
+        .with(
+            "data/physics.json",
+            r#"{"coarse": 0.123456789, "exact": 0.1234567890123456}"#,
+        );
 
     let mut sources = SourceMap::new();
     let base = open_pack::<NoExt>(Arc::new(base_src), &mut sources).expect("open base pack");
@@ -134,6 +169,19 @@ fn strict_int_multi_reader_and_float_opaque_game_specs_load() {
     let hero_json: serde_json::Value = loaded.decode_as("hero").expect("hero doc");
     assert_eq!(hero_json["hp"], 120);
     assert_eq!(hero_json["name"], "Rowan");
+
     let map_json: serde_json::Value = loaded.decode_as("map").expect("map doc");
     assert_eq!(map_json["tiles"], json!([1, 2, 3]));
+    // F32 policy narrows 0.123456789 to its shortest f32 decimal (0.12345679).
+    let expected_f32: f64 = 0.123_456_79_f64;
+    assert_eq!(map_json["gravity"].as_f64(), Some(expected_f32));
+    assert_ne!(map_json["gravity"].as_f64(), Some(0.123_456_789));
+
+    let physics_json: serde_json::Value = loaded.decode_as("physics").expect("physics doc");
+    // Mixed-width F64 policy keeps full f64 precision for every float in the document.
+    assert_eq!(physics_json["coarse"].as_f64(), Some(0.123_456_789));
+    assert_eq!(
+        physics_json["exact"].as_f64(),
+        Some(0.123_456_789_012_345_6)
+    );
 }
