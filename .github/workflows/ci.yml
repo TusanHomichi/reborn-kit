@@ -113,7 +113,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libxkbcommon-dev libudev-dev libvulkan-dev libwayland-dev mesa-vulkan-drivers
+            pkg-config libasound2-dev libxkbcommon-dev libudev-dev libvulkan-dev libwayland-dev mesa-vulkan-drivers
       - name: Install cargo-deny
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
@@ -122,8 +122,8 @@ jobs:
         working-directory: shell
         run: |
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo test --workspace --all-features --locked
           unset DISPLAY WAYLAND_DISPLAY WGPU_ADAPTER_NAME WGPU_ADAPTER_NAME_SECONDARY
           XDG_RUNTIME_DIR=$(mktemp -d)
           export XDG_RUNTIME_DIR
