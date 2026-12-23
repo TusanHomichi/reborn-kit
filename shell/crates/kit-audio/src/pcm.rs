@@ -57,6 +57,29 @@ pub fn encode_wav_pcm16(
             samples.len()
         )));
     }
+    let Some(block_align) = channels.checked_mul(2) else {
+        return Err(AudioError::Decode(format!(
+            "WAV channel count {channels} overflows 16-bit block alignment"
+        )));
+    };
+    if sample_rate.checked_mul(u32::from(block_align)).is_none() {
+        return Err(AudioError::Decode(format!(
+            "WAV sample rate {sample_rate} with {channels} channels overflows 32-bit byte rate"
+        )));
+    }
+    let Some(data_bytes) = samples.len().checked_mul(2) else {
+        return Err(AudioError::Decode(
+            "WAV sample payload overflows size".to_owned(),
+        ));
+    };
+    if data_bytes
+        .checked_add(36)
+        .is_none_or(|total| total > u32::MAX as usize)
+    {
+        return Err(AudioError::Decode(
+            "WAV payload exceeds 32-bit RIFF chunk limit".to_owned(),
+        ));
+    }
     let spec = WavSpec {
         channels,
         sample_rate,
@@ -142,6 +165,8 @@ mod tests {
         assert!(encode_wav_pcm16(0, 44_100, &samples).is_err());
         assert!(encode_wav_pcm16(2, 0, &samples).is_err());
         assert!(encode_wav_pcm16(2, 44_100, &[0, 1, 2]).is_err());
+        assert!(encode_wav_pcm16(2, u32::MAX, &[]).is_err());
+        assert!(encode_wav_pcm16(u16::MAX, 44_100, &[]).is_err());
     }
 
     #[test]

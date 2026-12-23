@@ -114,6 +114,7 @@ pub fn fit_rect(
         return None;
     }
     let win = Size::new(win_w as f32, win_h as f32);
+    let max_fit = (win.width / reference.width).min(win.height / reference.height);
     let mut scale = fit_scale(win, reference, scaling);
     let mut desired_w = (reference.width * scale).round();
     let mut desired_h = (reference.height * scale).round();
@@ -126,6 +127,11 @@ pub fn fit_rect(
             0.0
         };
         scale = fit_scale(win, reference, Scaling::Fit { min_scale });
+    }
+    // Cap uniform scale to what fits the window so independent clamping can
+    // never distort aspect ratio when `min_scale` exceeds `max_fit`.
+    if !matches!(scaling, Scaling::Integer) || desired_w > win.width || desired_h > win.height {
+        scale = scale.min(max_fit);
         desired_w = (reference.width * scale).round();
         desired_h = (reference.height * scale).round();
     }

@@ -150,6 +150,11 @@ impl HotReloadController {
 
     /// Advances hotkey edge detection, non-blocking watcher draining, and
     /// debounce evaluation for one frame tick.
+    ///
+    /// Raw F5/F6 key states are tracked continuously even while
+    /// `overlay_blocking` is `true`, so holding a key across an overlay
+    /// open/close never synthesizes a duplicate edge. If both F5 and F6 rise
+    /// on the same tick, F6 (`ToggleAutoReload`) takes priority.
     pub fn poll_step(
         &mut self,
         now: Instant,
@@ -167,9 +172,8 @@ impl HotReloadController {
             self.watcher.acknowledge();
         }
 
-        let allow_hotkeys = !overlay_blocking;
-        let f5_edge = take_trigger_down(allow_hotkeys && f5_down, &mut self.f5_down);
-        let f6_edge = take_trigger_down(allow_hotkeys && f6_down, &mut self.f6_down);
+        let f5_edge = take_trigger_down(f5_down, &mut self.f5_down) && !overlay_blocking;
+        let f6_edge = take_trigger_down(f6_down, &mut self.f6_down) && !overlay_blocking;
 
         if f6_edge {
             self.auto_reload = !self.auto_reload;
@@ -257,6 +261,49 @@ mod tests {
         );
         assert!(!ctrl.is_auto_reload());
         assert!(!ctrl.has_pending_change());
+
+        // Holding F6 while an overlay opens and closes must NOT synthesize a second toggle.
+        assert_eq!(
+            ctrl.poll_step(
+                t0 + Duration::from_millis(320),
+                true,
+                false,
+                true,
+                &WatchFilter::DEFAULT
+            ),
+            HotReloadAction::None
+        );
+        assert_eq!(
+            ctrl.poll_step(
+                t0 + Duration::from_millis(330),
+                false,
+                false,
+                true,
+                &WatchFilter::DEFAULT
+            ),
+            HotReloadAction::None
+        );
+        // Release both keys, then press F5 and F6 simultaneously: F6 wins.
+        assert_eq!(
+            ctrl.poll_step(
+                t0 + Duration::from_millis(340),
+                false,
+                false,
+                false,
+                &WatchFilter::DEFAULT
+            ),
+            HotReloadAction::None
+        );
+        assert_eq!(
+            ctrl.poll_step(
+                t0 + Duration::from_millis(350),
+                false,
+                true,
+                true,
+                &WatchFilter::DEFAULT
+            ),
+            HotReloadAction::ToggleAutoReload { enabled: true }
+        );
     }
 
     #[test]

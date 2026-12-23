@@ -154,15 +154,25 @@ fn fit_rect_centers_integer_and_falls_back_when_window_is_smaller_than_1x() {
         })
     );
 
-    // 160x200 is smaller than 320x224 -> falls back to continuous fit (160x112 centered).
+    // 160x200 is smaller than 320x224 -> falls back to continuous fit (160x112 centered),
+    // preserving aspect ratio even when fallback_min_scale or Fit::min_scale exceeds max_fit.
+    let expected_small = Some(PixelRect {
+        x: 0,
+        y: 44,
+        width: 160,
+        height: 112,
+    });
     assert_eq!(
         fit_rect((160, 200), reference, Scaling::Integer, 0.01),
-        Some(PixelRect {
-            x: 0,
-            y: 44,
-            width: 160,
-            height: 112,
-        })
+        expected_small
+    );
+    assert_eq!(
+        fit_rect((160, 200), reference, Scaling::Integer, 1.0),
+        expected_small
+    );
+    assert_eq!(
+        fit_rect((160, 200), reference, Scaling::Fit { min_scale: 1.0 }, 0.01),
+        expected_small
     );
 
     assert_eq!(window_pixels((320, 224), 0, 1, 8), (320, 224));

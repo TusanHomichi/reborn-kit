@@ -13,8 +13,14 @@ use bevy::window::{
 pub struct WindowSpec {
     /// Window title bar text.
     pub title: String,
-    /// Initial windowed physical pixel resolution `(width, height)`.
+    /// Initial windowed `(width, height)` passed to [`WindowResolution::new`]
+    /// (logical pixels on DPI-scaled displays unless
+    /// [`Self::scale_factor_override`] is set).
     pub resolution: (u32, u32),
+    /// Optional explicit scale factor override passed to
+    /// [`WindowResolution::with_scale_factor_override`]. Set `Some(1.0)` when
+    /// requesting exact unscaled physical pixels on HiDPI displays.
+    pub scale_factor_override: Option<f32>,
     /// Borderless fullscreen when `true`, windowed when `false`.
     pub fullscreen: bool,
     /// `PresentMode::AutoVsync` when `true`, `PresentMode::AutoNoVsync` when `false`.
@@ -32,12 +38,13 @@ pub struct WindowSpec {
 
 impl WindowSpec {
     /// Creates a windowed, VSync-enabled, resizable window spec on the current
-    /// monitor with no minimum size constraint.
+    /// monitor with no minimum size constraint or scale-factor override.
     #[must_use]
     pub fn new(title: impl Into<String>, resolution: (u32, u32)) -> Self {
         Self {
             title: title.into(),
             resolution,
+            scale_factor_override: None,
             fullscreen: false,
             vsync: true,
             monitor: MonitorSelection::Current,
@@ -84,11 +91,19 @@ impl WindowSpec {
             },
             None => WindowResizeConstraints::default(),
         };
+        let mut resolution =
+            WindowResolution::new(self.resolution.0.max(1), self.resolution.1.max(1));
+        if let Some(sf) = self
+            .scale_factor_override
+            .filter(|s| s.is_finite() && *s > 0.0)
+        {
+            resolution = resolution.with_scale_factor_override(sf);
+        }
         Window {
             title: self.title.clone(),
             mode: self.window_mode(),
             position,
-            resolution: WindowResolution::new(self.resolution.0.max(1), self.resolution.1.max(1)),
+            resolution,
             present_mode: self.present_mode(),
             resizable: self.resizable,
             resize_constraints,
