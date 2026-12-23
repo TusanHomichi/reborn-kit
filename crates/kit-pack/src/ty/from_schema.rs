@@ -425,7 +425,16 @@ impl Derive<'_> {
         required: &mut BTreeSet<String>,
         ref_chain: &mut Vec<String>,
     ) -> Option<()> {
-        if self.is_opaque(obj) || is_open_object(obj) {
+        if self.is_opaque(obj)
+            || is_open_object(obj)
+            || obj.contains_key("allOf")
+            || obj.contains_key("anyOf")
+            || obj.contains_key("oneOf")
+            || obj.contains_key("if")
+            || obj.contains_key("then")
+            || obj.contains_key("else")
+            || obj.contains_key("dependentSchemas")
+        {
             return None;
         }
         let has_ref = if let Some(name) = target(obj) {
@@ -614,6 +623,16 @@ impl FloatScanner<'_> {
                 self.scan(alt);
             }
         }
+        for key in ["if", "then", "else"] {
+            if let Some(sub) = obj.get(key) {
+                self.scan(sub);
+            }
+        }
+        if let Some(Value::Object(deps)) = obj.get("dependentSchemas") {
+            for sub in deps.values() {
+                self.scan(sub);
+            }
+        }
         if let Some(ref_name) = target(obj)
             && !self.stack.iter().any(|n| n == ref_name)
             && let Some(def) = self.defs.get(ref_name)
@@ -635,10 +654,14 @@ impl FloatScanner<'_> {
         if type_is_number || literal_has_float {
             self.record_float(obj);
         }
-        if let Some(items) = obj.get("items") {
-            self.at.push("*".to_owned());
-            self.scan(items);
-            self.at.pop();
+        for key in ["items", "contains", "unevaluatedItems"] {
+            if let Some(sub) = obj.get(key)
+                && sub.is_object()
+            {
+                self.at.push("*".to_owned());
+                self.scan(sub);
+                self.at.pop();
+            }
         }
         if let Some(Value::Array(prefix)) = obj.get("prefixItems") {
             for (i, item) in prefix.iter().enumerate() {
@@ -654,12 +677,14 @@ impl FloatScanner<'_> {
                 self.at.pop();
             }
         }
-        if let Some(addl) = obj.get("additionalProperties")
-            && addl.is_object()
-        {
-            self.at.push("*".to_owned());
-            self.scan(addl);
-            self.at.pop();
+        for key in ["additionalProperties", "unevaluatedProperties"] {
+            if let Some(addl) = obj.get(key)
+                && addl.is_object()
+            {
+                self.at.push("*".to_owned());
+                self.scan(addl);
+                self.at.pop();
+            }
         }
         if let Some(Value::Object(patterns)) = obj.get("patternProperties") {
             for sub in patterns.values() {

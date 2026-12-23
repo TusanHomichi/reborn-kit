@@ -679,6 +679,10 @@ fn handles_nullable_combinator_sibling_type_both_anyof_oneof_and_indirect_ref_ov
                 "properties": {
                     "id": { "type": "integer", "format": "uint8" }
                 }
+            },
+            "AllOfMiddle": {
+                "type": "object",
+                "allOf": [{ "$ref": "#/$defs/Inner" }]
             }
         },
         "type": "object",
@@ -701,6 +705,17 @@ fn handles_nullable_combinator_sibling_type_both_anyof_oneof_and_indirect_ref_ov
                 "properties": {
                     "gain": { "minimum": 0 }
                 }
+            },
+            "ref_combinator_chain": {
+                "type": "object",
+                "$ref": "#/$defs/AllOfMiddle",
+                "properties": {
+                    "gain": { "minimum": 0 }
+                }
+            },
+            "contains_num": {
+                "type": "array",
+                "contains": { "type": "number" }
             }
         }
     });
@@ -717,8 +732,10 @@ fn handles_nullable_combinator_sibling_type_both_anyof_oneof_and_indirect_ref_ov
         vec![
             "/allof_with_ref/gain",
             "/both_anyof_oneof",
+            "/contains_num/*",
             "/indirect_overlap/gain",
             "/nullable_num_anyof",
+            "/ref_combinator_chain/gain",
         ]
     );
     check_valid_doc(allow.ty.clone(), allow.floats);
@@ -730,6 +747,8 @@ fn handles_nullable_combinator_sibling_type_both_anyof_oneof_and_indirect_ref_ov
     assert_eq!(st.fields["both_anyof_oneof"].ty, Ty::Any);
     assert_eq!(st.fields["allof_with_ref"].ty, Ty::Any);
     assert_eq!(st.fields["indirect_overlap"].ty, Ty::Any);
+    assert_eq!(st.fields["ref_combinator_chain"].ty, Ty::Any);
+    assert_eq!(st.fields["contains_num"].ty, Ty::Any);
 
     let strict = ty_from_schema(&schema, &SchemaDeriveOptions::new().disallow_floats());
     assert_eq!(
@@ -737,8 +756,10 @@ fn handles_nullable_combinator_sibling_type_both_anyof_oneof_and_indirect_ref_ov
         vec![
             "/allof_with_ref/gain",
             "/both_anyof_oneof",
+            "/contains_num/*",
             "/indirect_overlap/gain",
             "/nullable_num_anyof",
+            "/ref_combinator_chain/gain",
         ]
     );
 }
