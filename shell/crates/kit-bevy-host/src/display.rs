@@ -2,10 +2,17 @@
 
 use std::num::NonZeroU32;
 
-use bevy::camera::RenderTarget;
+use bevy::camera::{
+    ClearColorConfig, OrthographicProjection, Projection, RenderTarget, ScalingMode,
+};
+use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::image::ImageSampler;
-use bevy::prelude::{Assets, Handle, Image, Resource, World};
+use bevy::prelude::{
+    Assets, Camera, Camera2d, Color, Commands, Entity, Handle, Image, Msaa, Resource, Sprite,
+    Transform, World,
+};
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
+use bevy::sprite::SpriteAlphaMode;
 
 use crate::HostError;
 
@@ -111,6 +118,99 @@ impl DisplayOutputTarget {
     }
 }
 
+/// Configuration for [`spawn_pixel_display`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PixelDisplaySpec {
+    /// Logical frame width when no [`DisplayOutputTarget`] overrides it.
+    pub width: NonZeroU32,
+    /// Logical frame height when no [`DisplayOutputTarget`] overrides it.
+    pub height: NonZeroU32,
+    /// Camera render order (defaults to `0`).
+    pub camera_order: isize,
+    /// Background clear color (defaults to [`Color::BLACK`]).
+    pub clear_color: Color,
+}
+
+impl PixelDisplaySpec {
+    /// Creates a pixel display spec with `camera_order = 0` and black clear
+    /// color.
+    #[must_use]
+    pub const fn new(width: NonZeroU32, height: NonZeroU32) -> Self {
+        Self {
+            width,
+            height,
+            camera_order: 0,
+            clear_color: Color::BLACK,
+        }
+    }
+
+    /// Sets [`Self::camera_order`].
+    #[must_use]
+    pub const fn with_camera_order(mut self, order: isize) -> Self {
+        self.camera_order = order;
+        self
+    }
+
+    /// Sets [`Self::clear_color`].
+    #[must_use]
+    pub const fn with_clear_color(mut self, color: Color) -> Self {
+        self.clear_color = color;
+        self
+    }
+}
+
+/// Entities spawned by [`spawn_pixel_display`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelDisplayEntities {
+    /// The opaque pixel-buffer `Sprite` entity.
+    pub sprite: Entity,
+    /// The `Camera2d` entity configured with `Msaa::Off`, `Tonemapping::None`,
+    /// `DebandDither::Disabled`, and fixed orthographic scaling.
+    pub camera: Entity,
+}
+
+/// Spawns an opaque `Sprite` for `image` and a matching 2D display camera
+/// (`Msaa::Off`, `Tonemapping::None`, `DebandDither::Disabled`, fixed
+/// orthographic projection), targeting `target` when `Some` or the primary
+/// window when `None`.
+pub fn spawn_pixel_display(
+    commands: &mut Commands,
+    image: Handle<Image>,
+    spec: PixelDisplaySpec,
+    target: Option<&DisplayOutputTarget>,
+) -> PixelDisplayEntities {
+    let mut sprite = Sprite::from_image(image);
+    sprite.alpha_mode = SpriteAlphaMode::Opaque;
+    let sprite_entity = commands.spawn((sprite, Transform::IDENTITY)).id();
+
+    let (width, height) = target.map_or((spec.width.get(), spec.height.get()), |t| t.size());
+    let mut camera = commands.spawn((
+        Camera2d,
+        Camera {
+            order: spec.camera_order,
+            clear_color: ClearColorConfig::Custom(spec.clear_color),
+            ..Default::default()
+        },
+        Msaa::Off,
+        Tonemapping::None,
+        DebandDither::Disabled,
+        Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::Fixed {
+                width: width as f32,
+                height: height as f32,
+            },
+            ..OrthographicProjection::default_2d()
+        }),
+    ));
+    if let Some(target) = target {
+        camera.insert(target.render_target());
+    }
+    PixelDisplayEntities {
+        sprite: sprite_entity,
+        camera: camera.id(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +262,48 @@ mod tests {
         let err = DisplayOutputTarget::insert_into(&mut world, width, height).unwrap_err();
         assert_eq!(err, HostError::MissingResource("Assets<Image>"));
         assert!(!world.contains_resource::<DisplayOutputTarget>());
+    }
+
+    #[test]
+    fn spawn_pixel_display_attaches_target_and_pixel_accurate_camera_components() {
+        use bevy::prelude::App;
+
+        let mut app = App::new();
+        app.world_mut().insert_resource(Assets::<Image>::default());
+        let w = NonZeroU32::new(256).expect("w");
+        let h = NonZeroU32::new(240).expect("h");
+        let target = DisplayOutputTarget::insert_into(app.world_mut(), w, h).expect("target");
+        let image = target.image().clone();
+
+        let entities = {
+            let mut commands = app.world_mut().commands();
+            spawn_pixel_display(
+                &mut commands,
+                image,
+                PixelDisplaySpec::new(w, h).with_camera_order(2),
+                Some(&target),
+            )
+        };
+        app.world_mut().flush();
+
+        let world = app.world();
+        let sprite = world.get::<Sprite>(entities.sprite).expect("sprite");
+        assert_eq!(sprite.alpha_mode, SpriteAlphaMode::Opaque);
+
+        let cam = world.get::<Camera>(entities.camera).expect("camera");
+        assert_eq!(cam.order, 2);
+        assert_eq!(world.get::<Msaa>(entities.camera), Some(&Msaa::Off));
+        assert_eq!(
+            world.get::<Tonemapping>(entities.camera),
+            Some(&Tonemapping::None)
+        );
+        assert_eq!(
+            world.get::<DebandDither>(entities.camera),
+            Some(&DebandDither::Disabled)
+        );
+        let rt = world
+            .get::<RenderTarget>(entities.camera)
+            .expect("render target");
+        assert_eq!(rt.as_image(), Some(target.image()));
     }
 }

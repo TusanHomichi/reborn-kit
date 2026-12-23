@@ -72,6 +72,116 @@ pub fn fit_scale(window: Size, reference: Size, scaling: Scaling) -> f32 {
     }
 }
 
+/// Centered output viewport rectangle in physical window pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelRect {
+    /// Horizontal offset from the window's top-left corner.
+    pub x: u32,
+    /// Vertical offset from the window's top-left corner.
+    pub y: u32,
+    /// Clamped viewport width (at least `1`).
+    pub width: u32,
+    /// Clamped viewport height (at least `1`).
+    pub height: u32,
+}
+
+/// Computes a centered output rectangle fitting `reference` inside a physical
+/// `window` of `(width, height)` pixels.
+///
+/// - Returns `None` when `window` has zero extent or `reference` is non-finite
+///   or non-positive.
+/// - Apply any non-square horizontal pixel aspect ratio to `reference` first
+///   with [`Size::with_pixel_aspect_x`].
+/// - When [`Scaling::Integer`] produces a target larger than `window` (for
+///   example a window manager shrunk the window below `1x`), automatically
+///   falls back to [`Scaling::Fit`] with `fallback_min_scale` so output bounds
+///   never exceed `window`.
+#[must_use]
+pub fn fit_rect(
+    window: (u32, u32),
+    reference: Size,
+    scaling: Scaling,
+    fallback_min_scale: f32,
+) -> Option<PixelRect> {
+    let (win_w, win_h) = window;
+    if win_w == 0
+        || win_h == 0
+        || !reference.width.is_finite()
+        || !reference.height.is_finite()
+        || reference.width <= 0.0
+        || reference.height <= 0.0
+    {
+        return None;
+    }
+    let win = Size::new(win_w as f32, win_h as f32);
+    let max_fit = (win.width / reference.width).min(win.height / reference.height);
+    let mut scale = fit_scale(win, reference, scaling);
+    let mut desired_w = (reference.width * scale).round();
+    let mut desired_h = (reference.height * scale).round();
+    if matches!(scaling, Scaling::Integer)
+        && (desired_w > win.width || desired_h > win.height || scale <= 0.0)
+    {
+        let min_scale = if fallback_min_scale.is_finite() && fallback_min_scale > 0.0 {
+            fallback_min_scale
+        } else {
+            0.0
+        };
+        scale = fit_scale(win, reference, Scaling::Fit { min_scale });
+    }
+    // Cap uniform scale to what fits the window so independent clamping can
+    // never distort aspect ratio when `min_scale` exceeds `max_fit`.
+    if !matches!(scaling, Scaling::Integer) || desired_w > win.width || desired_h > win.height {
+        scale = scale.min(max_fit);
+        desired_w = (reference.width * scale).round();
+        desired_h = (reference.height * scale).round();
+    }
+    let vp_w = if desired_w.is_finite() && desired_w >= 1.0 {
+        (desired_w as u32).clamp(1, win_w)
+    } else {
+        1
+    };
+    let vp_h = if desired_h.is_finite() && desired_h >= 1.0 {
+        (desired_h as u32).clamp(1, win_h)
+    } else {
+        1
+    };
+    Some(PixelRect {
+        x: (win_w - vp_w) / 2,
+        y: (win_h - vp_h) / 2,
+        width: vp_w,
+        height: vp_h,
+    })
+}
+
+/// Computes initial windowed physical pixel dimensions as an integer multiple
+/// of `reference`, clamping `scale` into `[min_scale, max_scale]` (order of
+/// `min_scale`/`max_scale` is normalized if swapped).
+#[must_use]
+pub const fn window_pixels(
+    reference: (u32, u32),
+    scale: u8,
+    min_scale: u8,
+    max_scale: u8,
+) -> (u32, u32) {
+    let (lo, hi) = if min_scale <= max_scale {
+        (min_scale, max_scale)
+    } else {
+        (max_scale, min_scale)
+    };
+    let clamped = if scale < lo {
+        lo
+    } else if scale > hi {
+        hi
+    } else {
+        scale
+    };
+    let factor = clamped as u32;
+    (
+        reference.0.saturating_mul(factor),
+        reference.1.saturating_mul(factor),
+    )
+}
+
 /// Bounds for clamping a camera center along one axis inside `[0, map_span]`.
 ///
 /// Named fields avoid swapping view and map spans across callers that use

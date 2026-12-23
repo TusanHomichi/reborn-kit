@@ -6,7 +6,9 @@
 #[cfg(feature = "audio")]
 pub mod audio;
 pub mod pixel_font;
+pub mod window;
 
 #[cfg(feature = "audio")]
 pub use audio::{ExternalMusicAsset, KitAudioAssetsPlugin, PcmAudioAsset, SingleUseStreamAsset};
 pub use pixel_font::{PixelFont, PixelFontMeta, build_pixel_ttf, supports_char};
+pub use window::{WindowSpec, quit_shortcut_pressed};

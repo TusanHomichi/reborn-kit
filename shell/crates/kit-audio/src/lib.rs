@@ -8,6 +8,7 @@
 
 mod external;
 pub mod live;
+pub mod pcm;
 mod stereo;
 pub mod verify;
 
@@ -18,6 +19,10 @@ pub use external::{
 pub use live::{
     DEFAULT_MAX_COMMANDS_PER_BLOCK, DEFAULT_QUEUE_CAPACITY, LiveAudioEngine, LiveSendError,
     LiveStreamConfig, LiveStreamHandle, LiveStreamStats, live_stereo_stream,
+};
+pub use pcm::{
+    I16_INV_SCALE, encode_wav_pcm16, encode_wav_pcm16_mono, i16_stereo_to_f32, linear_gain_percent,
+    probe_offline_mix,
 };
 pub use rodio::Source;
 pub use stereo::StereoStream;
