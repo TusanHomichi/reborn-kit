@@ -443,4 +443,36 @@ impl fmt::Display for PlanError {
     }
 }
 
+impl fmt::Display for MissingProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Absent => f.write_str("is not installed"),
+            Self::Disabled => f.write_str("is not enabled"),
+            Self::Incompatible { found } => write!(f, "is installed at version {found}"),
+            Self::RootCannotRequire => f.write_str("a root pack cannot require another pack"),
+            Self::Invalid => f.write_str("only an invalid pack claims it"),
+        }
+    }
+}
+
+impl fmt::Display for MissingDependency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`{}` requires `{}` {} ({})",
+            self.dependent, self.dependency, self.range, self.problem
+        )
+    }
+}
+
+impl fmt::Display for Conflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`{}` conflicts with `{}` {}",
+            self.declared_by, self.other, self.range
+        )
+    }
+}
+
 impl std::error::Error for PlanError {}

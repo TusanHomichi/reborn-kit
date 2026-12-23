@@ -45,7 +45,9 @@ pub mod provenance;
 pub mod report;
 pub mod resolver;
 pub mod saves;
+pub mod scaffold;
 pub mod schema;
+mod schema_set;
 pub mod share;
 pub mod source;
 #[cfg(feature = "testkit")]
@@ -59,9 +61,11 @@ pub use discovery::{
     DiscoveryEntry, IgnoredReason, OpenPack, ScanPath, discover, discover_mods, open_pack,
 };
 pub use loader::{Content, FileRole, LoadOptions, PackFile, PackFiles, check, load, load_checked};
-pub use manifest::{GameExt, PackId, PackIdError, PackKind, PackManifest, Relations};
+pub use manifest::{
+    GameExt, ManifestBuildError, PackId, PackIdError, PackKind, PackManifest, Relations,
+};
 pub use report::{KitPackError, KitPackErrorKind, Report};
-pub use resolver::{ModEntry, ModInfo, ResolveInput, ResolvedPlan, Strategy, resolve};
+pub use resolver::{ModDraft, ModEntry, ModInfo, ResolveInput, ResolvedPlan, Strategy, resolve};
 pub use source::{ContainerFormat, DirectorySource, MemorySource, PackSource, RelPath};
 pub use ty::{Extras, PackSpec, TableSpec};
 
