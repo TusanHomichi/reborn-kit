@@ -8,12 +8,14 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod controller;
 mod debounce;
 
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Mutex, mpsc};
 
+pub use controller::{DEFAULT_DEBOUNCE_WINDOW, HotReloadAction, HotReloadController};
 pub use debounce::{DebouncePoll, DebouncedDirWatcher};
 pub use kit_watch::WatchFilter;
 use notify::event::ModifyKind;

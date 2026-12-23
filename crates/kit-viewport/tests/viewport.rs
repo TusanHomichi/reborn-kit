@@ -1,6 +1,6 @@
 //! Public contract and property invariants for `kit-viewport`.
 
-use kit_viewport::{AxisClamp, Scaling, Size, fit_scale};
+use kit_viewport::{AxisClamp, PixelRect, Scaling, Size, fit_rect, fit_scale, window_pixels};
 use proptest::prelude::*;
 
 #[test]
@@ -132,6 +132,43 @@ fn axis_clamp_centers_small_and_exact_maps_and_clamps_large_maps() {
     };
     assert_eq!(exact.clamp(0.0), 199.0);
     assert_eq!(exact.clamp(398.0), 199.0);
+}
+
+#[test]
+fn fit_rect_centers_integer_and_falls_back_when_window_is_smaller_than_1x() {
+    let reference = Size::new(320.0, 224.0);
+    assert_eq!(fit_rect((0, 480), reference, Scaling::Integer, 0.01), None);
+    assert_eq!(
+        fit_rect((640, 0), Size::new(0.0, 224.0), Scaling::Integer, 0.01),
+        None
+    );
+
+    // 1000x800 fits 3x (960x672) centered.
+    assert_eq!(
+        fit_rect((1000, 800), reference, Scaling::Integer, 0.01),
+        Some(PixelRect {
+            x: 20,
+            y: 64,
+            width: 960,
+            height: 672,
+        })
+    );
+
+    // 160x200 is smaller than 320x224 -> falls back to continuous fit (160x112 centered).
+    assert_eq!(
+        fit_rect((160, 200), reference, Scaling::Integer, 0.01),
+        Some(PixelRect {
+            x: 0,
+            y: 44,
+            width: 160,
+            height: 112,
+        })
+    );
+
+    assert_eq!(window_pixels((320, 224), 0, 1, 8), (320, 224));
+    assert_eq!(window_pixels((320, 224), 3, 1, 8), (960, 672));
+    assert_eq!(window_pixels((320, 224), 99, 1, 8), (2560, 1792));
+    assert_eq!(window_pixels((256, 240), 4, 6, 1), (1024, 960));
 }
 
 proptest! {

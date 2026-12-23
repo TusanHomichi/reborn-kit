@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::image::ImageSampler;
-use bevy::prelude::{Assets, Handle, Image};
+use bevy::prelude::{Assets, Handle, Image, Resource};
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use crate::HostError;
@@ -162,6 +162,196 @@ pub fn upload_rgb24_to_rgba8_image(
     })
 }
 
+/// Copies tightly packed straight-alpha RGBA8 bytes (`width * height * 4`)
+/// into an existing 2D `Rgba8UnormSrgb` Bevy [`Image`] in place.
+///
+/// Validates descriptor metadata and CPU backing buffer length before taking
+/// mutable access so failed uploads never emit `AssetEvent::Modified`.
+///
+/// # Errors
+///
+/// Returns [`HostError::SurfaceUpload`] if `rgba` length does not equal
+/// `width * height * 4`, if the handle is missing, or if the destination
+/// descriptor or backing buffer does not match `width x height` 2D
+/// `Rgba8UnormSrgb`.
+pub fn upload_rgba8_to_rgba8_image(
+    images: &mut Assets<Image>,
+    handle: &Handle<Image>,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    rgba: &[u8],
+) -> Result<(), HostError> {
+    let expected_rgba = checked_byte_len(width, height, 4)?;
+    if rgba.len() != expected_rgba {
+        return Err(HostError::SurfaceUpload {
+            detail: format!(
+                "RGBA8 buffer length {} does not match {}x{} ({expected_rgba} bytes)",
+                rgba.len(),
+                width.get(),
+                height.get()
+            ),
+        });
+    }
+    with_validated_rgba8_pixels_mut(images, handle, width, height, |dst| {
+        dst.copy_from_slice(rgba);
+    })
+}
+
+/// Copies tightly packed straight-alpha RGBA8 bytes (`width * height * 4`)
+/// into an existing 2D `Rgba8UnormSrgb` Bevy [`Image`] in place, remapping R,
+/// G, and B channels through `channels` while preserving alpha.
+///
+/// Validates descriptor metadata and CPU backing buffer length before taking
+/// mutable access so failed uploads never emit `AssetEvent::Modified`.
+///
+/// # Errors
+///
+/// Same failure conditions as [`upload_rgba8_to_rgba8_image`].
+pub fn upload_rgba8_to_rgba8_image_with_lut(
+    images: &mut Assets<Image>,
+    handle: &Handle<Image>,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    rgba: &[u8],
+    channels: &[u8; 256],
+) -> Result<(), HostError> {
+    let expected_rgba = checked_byte_len(width, height, 4)?;
+    if rgba.len() != expected_rgba {
+        return Err(HostError::SurfaceUpload {
+            detail: format!(
+                "RGBA8 buffer length {} does not match {}x{} ({expected_rgba} bytes)",
+                rgba.len(),
+                width.get(),
+                height.get()
+            ),
+        });
+    }
+    with_validated_rgba8_pixels_mut(images, handle, width, height, |dst| {
+        for (pixel, &[r, g, b, a]) in dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(rgba.as_chunks::<4>().0)
+        {
+            *pixel = [
+                channels[usize::from(r)],
+                channels[usize::from(g)],
+                channels[usize::from(b)],
+                a,
+            ];
+        }
+    })
+}
+
+/// Resource owning a nearest-sampled CPU-writable RGBA8 Bevy [`Image`] paired
+/// with its non-zero logical dimensions for software RGB24/RGBA8 frame upload.
+#[derive(Resource, Debug, Clone)]
+pub struct Rgb24Surface {
+    image: Handle<Image>,
+    width: NonZeroU32,
+    height: NonZeroU32,
+}
+
+impl Rgb24Surface {
+    /// Allocates a zero-initialized surface image in `images`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects dimensions exceeding the WebGPU 2D texture limit or overflowing
+    /// byte counts.
+    pub fn create(
+        images: &mut Assets<Image>,
+        width: NonZeroU32,
+        height: NonZeroU32,
+    ) -> Result<Self, HostError> {
+        let image = create_rgb_upload_image(images, width, height)?;
+        Ok(Self {
+            image,
+            width,
+            height,
+        })
+    }
+
+    /// Allocates a surface image and populates it with `initial_rgb24`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::SurfaceUpload`] if `initial_rgb24` length or
+    /// dimensions are invalid; on error no orphaned asset is left in `images`.
+    pub fn create_with_rgb24(
+        images: &mut Assets<Image>,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        initial_rgb24: &[u8],
+    ) -> Result<Self, HostError> {
+        let expected_rgb = checked_byte_len(width, height, 3)?;
+        if initial_rgb24.len() != expected_rgb {
+            return Err(HostError::SurfaceUpload {
+                detail: format!(
+                    "RGB24 buffer length {} does not match {}x{} ({expected_rgb} bytes)",
+                    initial_rgb24.len(),
+                    width.get(),
+                    height.get()
+                ),
+            });
+        }
+        let surface = Self::create(images, width, height)?;
+        upload_rgb24_to_rgba8_image(images, &surface.image, width, height, initial_rgb24)?;
+        Ok(surface)
+    }
+
+    /// Uploads a tightly packed RGB24 frame into this surface.
+    ///
+    /// # Errors
+    ///
+    /// See [`upload_rgb24_to_rgba8_image`].
+    pub fn upload(&self, images: &mut Assets<Image>, rgb24: &[u8]) -> Result<(), HostError> {
+        upload_rgb24_to_rgba8_image(images, &self.image, self.width, self.height, rgb24)
+    }
+
+    /// Uploads a tightly packed RGBA8 frame into this surface.
+    ///
+    /// # Errors
+    ///
+    /// See [`upload_rgba8_to_rgba8_image`].
+    pub fn upload_rgba8(&self, images: &mut Assets<Image>, rgba: &[u8]) -> Result<(), HostError> {
+        upload_rgba8_to_rgba8_image(images, &self.image, self.width, self.height, rgba)
+    }
+
+    /// Clears this surface to a constant RGBA8 pixel color.
+    ///
+    /// # Errors
+    ///
+    /// See [`clear_rgba8_image`].
+    pub fn clear(&self, images: &mut Assets<Image>, rgba: [u8; 4]) -> Result<(), HostError> {
+        clear_rgba8_image(images, &self.image, self.width, self.height, rgba)
+    }
+
+    /// Returns the underlying image asset handle.
+    #[must_use]
+    pub fn image(&self) -> &Handle<Image> {
+        &self.image
+    }
+
+    /// Returns the surface width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> NonZeroU32 {
+        self.width
+    }
+
+    /// Returns the surface height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> NonZeroU32 {
+        self.height
+    }
+
+    /// Returns `(width, height)` in pixels.
+    #[must_use]
+    pub const fn size(&self) -> (u32, u32) {
+        (self.width.get(), self.height.get())
+    }
+}
+
 /// Fills an existing RGBA8 Bevy [`Image`] in place with a constant `rgba` color.
 ///
 /// Useful for explicitly invalidating a software frame texture on unsupported
@@ -213,6 +403,45 @@ mod tests {
         assert_eq!(
             images.get(&handle).unwrap().data.as_deref(),
             Some([0u8, 0, 0, 255, 0, 0, 0, 255].as_slice())
+        );
+
+        let rgba = [1u8, 2, 3, 128, 4, 5, 6, 64];
+        upload_rgba8_to_rgba8_image(&mut images, &handle, nz(2), nz(1), &rgba)
+            .expect("upload RGBA8");
+        assert_eq!(
+            images.get(&handle).unwrap().data.as_deref(),
+            Some(rgba.as_slice())
+        );
+
+        let mut lut = [0u8; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = (i as u8).saturating_mul(2);
+        }
+        upload_rgba8_to_rgba8_image_with_lut(&mut images, &handle, nz(2), nz(1), &rgba, &lut)
+            .expect("upload RGBA8 with LUT");
+        assert_eq!(
+            images.get(&handle).unwrap().data.as_deref(),
+            Some([2u8, 4, 6, 128, 8, 10, 12, 64].as_slice())
+        );
+
+        // Rgb24Surface resource helper round-trip & invalid initial length leaves no orphan.
+        let before_assets = images.len();
+        assert!(Rgb24Surface::create_with_rgb24(&mut images, nz(2), nz(1), &[0; 3]).is_err());
+        assert_eq!(images.len(), before_assets);
+
+        let surface =
+            Rgb24Surface::create_with_rgb24(&mut images, nz(2), nz(1), &rgb).expect("surface");
+        assert_eq!(surface.size(), (2, 1));
+        assert_eq!(
+            images.get(surface.image()).unwrap().data.as_deref(),
+            Some([10u8, 20, 30, 255, 40, 50, 60, 255].as_slice())
+        );
+        surface
+            .clear(&mut images, [9, 8, 7, 255])
+            .expect("clear surface");
+        assert_eq!(
+            images.get(surface.image()).unwrap().data.as_deref(),
+            Some([9u8, 8, 7, 255, 9, 8, 7, 255].as_slice())
         );
     }
 

@@ -34,10 +34,15 @@ pub use app::{
     DEFAULT_TIMEOUT, HeadlessConfig, configure_headless_app, configure_headless_app_with,
     headless_plugins,
 };
-pub use display::DisplayOutputTarget;
+pub use display::{
+    DisplayOutputTarget, PixelDisplayEntities, PixelDisplaySpec, spawn_pixel_display,
+};
 pub use input::KeyboardEdgeFeeder;
 pub use readback::{OffscreenDriver, copy_rgb, gpu_image_ready};
-pub use surface::{clear_rgba8_image, create_rgb_upload_image, upload_rgb24_to_rgba8_image};
+pub use surface::{
+    Rgb24Surface, clear_rgba8_image, create_rgb_upload_image, upload_rgb24_to_rgba8_image,
+    upload_rgba8_to_rgba8_image, upload_rgba8_to_rgba8_image_with_lut,
+};
 
 /// Explicit error type returned by `kit-bevy-host` operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
