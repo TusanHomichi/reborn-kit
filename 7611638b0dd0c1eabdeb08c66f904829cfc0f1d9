@@ -1,0 +1,79 @@
+{
+  "conary": "note v1",
+  "change": "555txbavt0cefhwjpk2h7gw5ej",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "reborn-kit"
+  },
+  "pr": 49,
+  "url": "https://github.com/TusanHomichi/reborn-kit/pull/49",
+  "summary": "pack: add manifest builder, plan summaries, mod draft, scaffold helpers, and schema set",
+  "task": null,
+  "author": {
+    "kind": "agent",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "7701fe70090377c6f183e4e7b62e8d7bce2332a3fa84117481f9bd775e987ea1",
+    "before": "75a536c18bd7750fa60407587c5f6e7b25c643cd",
+    "after": "7611638b0dd0c1eabdeb08c66f904829cfc0f1d9",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1798059911000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "rust-root",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/51437374936/job/158945703984"
+    },
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/51437374936/job/158945597482"
+    },
+    {
+      "kind": "ci",
+      "check": "links",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/51437374936/job/158945596861"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/51437374403/job/158945591359"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#49)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/51437374403"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#49)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/51437374403"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#49)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/51437374403"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#49)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/51437374403"
+    }
+  ]
+}
