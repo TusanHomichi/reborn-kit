@@ -281,6 +281,8 @@ impl Derive<'_> {
         if let Some(Value::Array(parts)) = obj.get("allOf") {
             if let [one] = parts.as_slice()
                 && !obj.contains_key("properties")
+                && !obj.contains_key("type")
+                && !is_open_object(obj)
             {
                 return self.ty(one);
             }
@@ -288,16 +290,22 @@ impl Derive<'_> {
             return Ty::Any;
         }
         if let Some(alts) = obj.get("anyOf").or_else(|| obj.get("oneOf")) {
-            return match alts.as_array() {
-                Some(alts) => self.alternatives(alts),
-                None => {
-                    self.scan_floats_obj(obj);
-                    Ty::Any
+            let saved_width = self.float_width;
+            let saved_paths_len = self.float_paths.len();
+            if let Some(alts) = alts.as_array() {
+                let ty = self.alternatives(alts);
+                if ty != Ty::Any {
+                    return ty;
                 }
-            };
+            }
+            self.float_width = saved_width;
+            self.float_paths.truncate(saved_paths_len);
+            self.scan_floats_obj(obj);
+            return Ty::Any;
         }
         if let Some(target) = target(obj)
             && !obj.contains_key("properties")
+            && !is_open_object(obj)
         {
             return self.with_def(target, |cx, def| cx.ty(def));
         }
@@ -464,9 +472,9 @@ impl Derive<'_> {
             if self.is_opaque(def) {
                 return None;
             }
-            collect(def, &mut props, &mut required)?;
+            collect(def, &mut props, &mut required, false)?;
         }
-        collect(obj, &mut props, &mut required)?;
+        collect(obj, &mut props, &mut required, ref_name.is_some())?;
         if props
             .keys()
             .any(|name| name.is_empty() || name.starts_with('$'))
@@ -515,6 +523,9 @@ impl Derive<'_> {
         let consts: Option<Vec<Value>> = alts
             .iter()
             .map(|a| {
+                if a.as_object().is_some_and(|o| self.is_opaque(o)) {
+                    return None;
+                }
                 a.get("const")
                     .cloned()
                     .or_else(|| match a.get("enum").and_then(Value::as_array) {
@@ -524,27 +535,9 @@ impl Derive<'_> {
             })
             .collect();
         if let Some(consts) = consts {
-            let ty = closed(&consts);
-            if ty == Ty::Any {
-                for alt in alts {
-                    self.scan_floats(alt);
-                }
-            }
-            return ty;
+            return closed(&consts);
         }
-        let saved_width = self.float_width;
-        let saved_paths_len = self.float_paths.len();
-        if let Some(u) = self.union(alts) {
-            return Ty::Union(u);
-        }
-        // Failed union attempt: roll back partial float tracking, then scan all
-        // alternatives uniformly so opaque `Ty::Any` keeps accurate float info.
-        self.float_width = saved_width;
-        self.float_paths.truncate(saved_paths_len);
-        for alt in alts {
-            self.scan_floats(alt);
-        }
-        Ty::Any
+        self.union(alts).map_or(Ty::Any, Ty::Union)
     }
 
     /// A `oneOf`/`anyOf` of objects that all carry one required constant string
@@ -735,21 +728,32 @@ fn target(obj: &Map<String, Value>) -> Option<&str> {
     obj.get("$ref")?.as_str()?.strip_prefix("#/$defs/")
 }
 
+/// Whether an object schema allows arbitrary dynamic keys.
+fn is_open_object(obj: &Map<String, Value>) -> bool {
+    let open = obj
+        .get("additionalProperties")
+        .is_some_and(|a| a.is_object() || a == &Value::Bool(true));
+    open || obj.contains_key("patternProperties")
+}
+
 /// Adds an object schema's `properties` and `required` (`None` for any open
-/// map or object with dynamic `additionalProperties`/`patternProperties`).
+/// map, object with dynamic `additionalProperties`/`patternProperties`, or
+/// overlapping property definitions when merging with a `$ref`).
 fn collect(
     obj: &Map<String, Value>,
     props: &mut Map<String, Value>,
     required: &mut BTreeSet<String>,
+    reject_overlap: bool,
 ) -> Option<()> {
-    let open = obj
-        .get("additionalProperties")
-        .is_some_and(|a| a.is_object() || a == &Value::Bool(true));
-    if open || obj.contains_key("patternProperties") {
+    if is_open_object(obj) {
         return None;
     }
     if let Some(p) = obj.get("properties") {
-        props.extend(p.as_object()?.clone());
+        let p = p.as_object()?;
+        if reject_overlap && p.keys().any(|k| props.contains_key(k)) {
+            return None;
+        }
+        props.extend(p.clone());
     }
     if let Some(r) = obj.get("required") {
         required.extend(
@@ -844,35 +848,35 @@ fn integer(obj: &Map<String, Value>) -> Ty {
         Some(f) if f.starts_with("uint") => (0, safe),
         _ => (-safe, safe),
     };
-    let mut lo = fmin;
-    let mut hi = fmax;
+    let mut explicit_lo: Option<i128> = None;
+    let mut explicit_hi: Option<i128> = None;
     if let Some(v) = obj.get("minimum") {
         let Some(b) = int_lower_bound(v, true) else {
             return Ty::Any;
         };
-        lo = lo.max(b);
+        explicit_lo = Some(explicit_lo.map_or(b, |cur| cur.max(b)));
     }
     if let Some(v) = obj.get("exclusiveMinimum") {
         let Some(b) = int_lower_bound(v, false) else {
             return Ty::Any;
         };
-        lo = lo.max(b);
+        explicit_lo = Some(explicit_lo.map_or(b, |cur| cur.max(b)));
     }
     if let Some(v) = obj.get("maximum") {
         let Some(b) = int_upper_bound(v, true) else {
             return Ty::Any;
         };
-        hi = hi.min(b);
+        explicit_hi = Some(explicit_hi.map_or(b, |cur| cur.min(b)));
     }
     if let Some(v) = obj.get("exclusiveMaximum") {
         let Some(b) = int_upper_bound(v, false) else {
             return Ty::Any;
         };
-        hi = hi.min(b);
+        explicit_hi = Some(explicit_hi.map_or(b, |cur| cur.min(b)));
     }
-    // Intersect with [-SAFE_INT, SAFE_INT]; an empty intersection falls back to Any.
-    lo = lo.max(-safe);
-    hi = hi.min(safe);
+    // Format supplies missing bounds; explicit bounds override format bounds.
+    let lo = explicit_lo.unwrap_or(fmin).max(-safe);
+    let hi = explicit_hi.unwrap_or(fmax).min(safe);
     if lo > hi {
         return Ty::Any;
     }

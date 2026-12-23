@@ -573,6 +573,97 @@ fn integer_bounds_handle_decimals_fractions_exclusives_and_u64() {
 }
 
 #[test]
+fn handles_sibling_constraints_open_ref_overlapping_props_opaque_const_and_format_override() {
+    let schema = json!({
+        "$defs": {
+            "BaseStruct": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "integer", "format": "uint16" },
+                    "gain": { "type": "number", "format": "float" }
+                }
+            }
+        },
+        "type": "object",
+        "properties": {
+            "sibling_anyof_num": {
+                "type": "number",
+                "anyOf": [{ "minimum": 0 }, { "maximum": -1 }]
+            },
+            "open_ref": {
+                "$ref": "#/$defs/BaseStruct",
+                "additionalProperties": { "type": "number" }
+            },
+            "overlapping_ref": {
+                "type": "object",
+                "$ref": "#/$defs/BaseStruct",
+                "properties": {
+                    "gain": { "minimum": 0 }
+                }
+            },
+            "opaque_const_enum": {
+                "oneOf": [
+                    { "const": "a", "x-game-opaque": true },
+                    { "const": "b" }
+                ]
+            },
+            "override_format": {
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 300,
+                "maximum": 400
+            }
+        }
+    });
+
+    let derived = ty_from_schema(
+        &schema,
+        &SchemaDeriveOptions::new()
+            .allow_floats()
+            .with_opaque_marker("x-game-opaque"),
+    );
+    assert_eq!(
+        derived.floats,
+        FloatPolicy::Allow {
+            width: FloatWidth::F64
+        }
+    );
+    assert!(
+        derived
+            .float_paths
+            .contains(&"/sibling_anyof_num".to_owned()),
+        "paths: {:?}",
+        derived.float_paths
+    );
+    assert!(
+        derived.float_paths.contains(&"/open_ref/*".to_owned()),
+        "paths: {:?}",
+        derived.float_paths
+    );
+    assert!(
+        derived
+            .float_paths
+            .contains(&"/overlapping_ref/gain".to_owned()),
+        "paths: {:?}",
+        derived.float_paths
+    );
+    check_valid_doc(derived.ty.clone(), derived.floats);
+
+    let Ty::Struct(st) = derived.ty else {
+        panic!("expected struct");
+    };
+    assert_eq!(st.fields["sibling_anyof_num"].ty, Ty::Any);
+    assert_eq!(st.fields["open_ref"].ty, Ty::Any);
+    assert_eq!(st.fields["overlapping_ref"].ty, Ty::Any);
+    assert_eq!(st.fields["opaque_const_enum"].ty, Ty::Any);
+    assert_eq!(
+        st.fields["override_format"].ty,
+        Ty::Int { min: 300, max: 400 }
+    );
+}
+
+#[test]
 fn union_ty_merges_compatible_views_and_rejects_conflicts() {
     let a = Ty::Struct(StructTy::of(vec![
         ("id", FieldDef::req(Ty::Int { min: 0, max: 255 })),
