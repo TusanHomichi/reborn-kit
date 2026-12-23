@@ -324,7 +324,202 @@ impl<Ext: GameExt + serde::Serialize> serde::Serialize for PackManifest<Ext> {
     }
 }
 
+/// Error returned by [`PackManifest::try_new`] when an id or version string
+/// fails validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestBuildError {
+    /// Invalid pack id.
+    Id(PackIdError),
+    /// Invalid SemVer 2.0 version string.
+    Version(String),
+}
+
+impl fmt::Display for ManifestBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Id(e) => write!(f, "invalid pack id: {e}"),
+            Self::Version(e) => write!(f, "invalid pack version: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ManifestBuildError {}
+
+impl From<PackIdError> for ManifestBuildError {
+    fn from(e: PackIdError) -> Self {
+        Self::Id(e)
+    }
+}
+
 impl<Ext: GameExt> PackManifest<Ext> {
+    /// Constructs a manifest with the current supported `schema_version`,
+    /// empty relations/metadata, and `Ext::default()`.
+    #[must_use]
+    pub fn new(id: PackId, name: impl Into<String>, version: Version, kind: PackKind) -> Self {
+        Self {
+            schema_version: *SUPPORTED_SCHEMA_VERSIONS.start(),
+            id,
+            name: name.into(),
+            version,
+            kind,
+            authors: Vec::new(),
+            description: None,
+            capabilities: BTreeSet::new(),
+            relations: Relations::default(),
+            game: Ext::default(),
+        }
+    }
+
+    /// Parses `id` and `version` and builds a manifest with the current
+    /// supported `schema_version` and `Ext::default()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestBuildError`] if `id` is not a valid [`PackId`] or
+    /// `version` is not a valid SemVer 2.0 version.
+    pub fn try_new(
+        id: &str,
+        name: impl Into<String>,
+        version: &str,
+        kind: PackKind,
+    ) -> Result<Self, ManifestBuildError> {
+        let id = PackId::new(id)?;
+        let version =
+            Version::parse(version).map_err(|e| ManifestBuildError::Version(e.to_string()))?;
+        Ok(Self::new(id, name, version, kind))
+    }
+
+    /// Sets [`Self::authors`].
+    #[must_use]
+    pub fn with_authors(mut self, authors: Vec<String>) -> Self {
+        self.authors = authors;
+        self
+    }
+
+    /// Sets [`Self::description`].
+    #[must_use]
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Sets [`Self::description`] from an optional string.
+    #[must_use]
+    pub fn with_optional_description(mut self, description: Option<String>) -> Self {
+        self.description = description;
+        self
+    }
+
+    /// Sets [`Self::capabilities`].
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: BTreeSet<String>) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// Sets the namespaced game extension block [`Self::game`].
+    #[must_use]
+    pub fn with_game(mut self, game: Ext) -> Self {
+        self.game = game;
+        self
+    }
+
+    /// Replaces [`Self::relations`].
+    #[must_use]
+    pub fn with_relations(mut self, relations: Relations) -> Self {
+        self.relations = relations;
+        self
+    }
+
+    /// Adds a `requires` entry to [`Self::relations`].
+    #[must_use]
+    pub fn with_requires(mut self, id: PackId, range: VersionReq) -> Self {
+        self.relations.requires.insert(id, range);
+        self
+    }
+
+    /// Adds a `load_after` entry to [`Self::relations`].
+    #[must_use]
+    pub fn with_load_after(mut self, id: PackId) -> Self {
+        self.relations.load_after.insert(id);
+        self
+    }
+
+    /// Adds a `load_before` entry to [`Self::relations`].
+    #[must_use]
+    pub fn with_load_before(mut self, id: PackId) -> Self {
+        self.relations.load_before.insert(id);
+        self
+    }
+
+    /// Adds a `conflicts` entry to [`Self::relations`].
+    #[must_use]
+    pub fn with_conflict(mut self, id: PackId, range: VersionReq) -> Self {
+        self.relations.conflicts.insert(id, range);
+        self
+    }
+
+    /// Serializes the manifest to a JSON value matching [`Self::from_node`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any `serde_json` serialization error from `Ext`.
+    pub fn to_value(&self) -> Result<serde_json::Value, serde_json::Error>
+    where
+        Ext: serde::Serialize,
+    {
+        serde_json::to_value(self)
+    }
+
+    /// Serializes the manifest to a JSON value, omitting the `"game"` member
+    /// when `self.game == Ext::default()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any `serde_json` serialization error from `Ext`.
+    pub fn to_value_compact_game(&self) -> Result<serde_json::Value, serde_json::Error>
+    where
+        Ext: serde::Serialize + PartialEq,
+    {
+        let mut value = serde_json::to_value(self)?;
+        if self.game == Ext::default()
+            && let Some(obj) = value.as_object_mut()
+        {
+            obj.remove("game");
+        }
+        Ok(value)
+    }
+
+    /// Renders the manifest as pretty-printed JSON with a trailing newline.
+    ///
+    /// # Errors
+    ///
+    /// Returns any `serde_json` serialization error from `Ext`.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error>
+    where
+        Ext: serde::Serialize,
+    {
+        let mut out = serde_json::to_string_pretty(self)?;
+        out.push('\n');
+        Ok(out)
+    }
+
+    /// Renders the manifest as pretty-printed JSON with a trailing newline,
+    /// omitting `"game"` when `self.game == Ext::default()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any `serde_json` serialization error from `Ext`.
+    pub fn to_json_pretty_compact_game(&self) -> Result<String, serde_json::Error>
+    where
+        Ext: serde::Serialize + PartialEq,
+    {
+        let value = self.to_value_compact_game()?;
+        let mut out = serde_json::to_string_pretty(&value)?;
+        out.push('\n');
+        Ok(out)
+    }
+
     /// Decodes a parsed `mod.json` (`file` is its id in the source map).
     ///
     /// # Errors

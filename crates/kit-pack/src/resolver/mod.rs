@@ -20,10 +20,12 @@
 
 mod graph;
 pub mod order;
+mod present;
 mod types;
 
 use crate::manifest::{PackId, PackKind};
 use graph::RuleGraph;
+pub use present::ModDraft;
 use std::collections::{BTreeMap, BTreeSet};
 pub use types::{
     Adjustment, Candidate, Conflict, Displacement, Edge, EdgeKind, InvalidPack, MissingDependency,
