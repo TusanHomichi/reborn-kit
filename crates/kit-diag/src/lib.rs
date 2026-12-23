@@ -10,7 +10,11 @@
 //! - [`SourceMap`], [`Location`], [`Diagnostic`]: files by id, pointers
 //!   resolved to the nearest written token, and `path:line:column`
 //!   rendering.
-//! - [`suggest::closest`]: bounded closest-match hints.
+//! - [`text`]: code-bearing text diagnostics ([`TextSpan`], [`TextDiagnostic`],
+//!   [`TextReport`]) with compiler-style gutter snippets and carets for
+//!   parsers that work directly with line/column locations.
+//! - [`suggest`]: bounded closest-match hints ([`suggest::closest`],
+//!   [`suggest::closest_case_insensitive`], [`suggest::levenshtein`]).
 
 mod de;
 mod diagnostic;
@@ -19,6 +23,7 @@ mod parse;
 mod pointer;
 mod source;
 pub mod suggest;
+pub mod text;
 
 pub use de::{DecodeError, DecodeErrorKind, DecodeMode, decode, decode_lenient};
 pub use diagnostic::{Diagnostic, Location, Severity};
@@ -26,6 +31,7 @@ pub use json::{FileId, JsonKind, JsonNode, Member, Origin, Span, line_col};
 pub use parse::{MAX_DEPTH, SyntaxError, SyntaxErrorKind, parse};
 pub use pointer::JsonPointer;
 pub use source::{SourceFile, SourceMap, UTF8_BOM, strip_bom};
+pub use text::{TextDiagnostic, TextReport, TextSpan};
 
 /// Parses `text` and decodes it strictly as `T`, for callers that need no
 /// spans afterwards (a value read from a constant, a test fixture).

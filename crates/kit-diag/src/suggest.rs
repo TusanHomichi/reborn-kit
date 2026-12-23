@@ -72,6 +72,86 @@ pub fn distance_within(a: &str, b: &str, bound: usize) -> Option<usize> {
     (d <= bound).then_some(d)
 }
 
+/// Pure-integer Levenshtein edit distance between two strings (in Unicode
+/// scalar values; insertions, deletions, and substitutions each cost one).
+#[must_use]
+pub fn levenshtein(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev = Vec::new();
+    let mut curr = Vec::new();
+    levenshtein_chars(&a_chars, &b_chars, &mut prev, &mut curr)
+}
+
+fn levenshtein_chars(
+    a: &[char],
+    b: &[char],
+    prev: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+) -> usize {
+    prev.clear();
+    prev.extend(0..=b.len());
+    curr.resize(b.len() + 1, 0);
+
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(prev, curr);
+    }
+
+    prev[b.len()]
+}
+
+/// Returns the closest candidate identifier within a pure-integer,
+/// case-insensitive Levenshtein threshold (`1` for length `1..=2`, `2` for
+/// `3..=6`, else `(len / 3).clamp(2, 4)`).
+///
+/// Empty strings and exact matches (`cand == needle`) are ignored; a
+/// case-only difference (`"SAY"` vs `"say"`) has distance `0` and is
+/// suggested. Ties break deterministically by lexicographical order.
+#[must_use]
+pub fn closest_case_insensitive<'a, I>(needle: &str, candidates: I) -> Option<&'a str>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    if needle.is_empty() {
+        return None;
+    }
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    let needle_len = needle_chars.len();
+    let max_dist = match needle_len {
+        0 => return None,
+        1..=2 => 1,
+        3..=6 => 2,
+        _ => (needle_len / 3).clamp(2, 4),
+    };
+
+    let mut best: Option<(usize, &'a str)> = None;
+    let mut prev = Vec::new();
+    let mut curr = Vec::new();
+
+    for cand in candidates {
+        if cand.is_empty() || cand == needle {
+            continue;
+        }
+        let cand_chars: Vec<char> = cand.chars().flat_map(char::to_lowercase).collect();
+        if cand_chars.len().abs_diff(needle_len) > max_dist {
+            continue;
+        }
+        let dist = levenshtein_chars(&needle_chars, &cand_chars, &mut prev, &mut curr);
+        if dist <= max_dist
+            && best.is_none_or(|(best_dist, best_str)| (dist, cand) < (best_dist, best_str))
+        {
+            best = Some((dist, cand));
+        }
+    }
+
+    best.map(|(_, s)| s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
