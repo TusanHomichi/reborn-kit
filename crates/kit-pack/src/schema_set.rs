@@ -1,17 +1,18 @@
 //! Open collection of generated `*.schema.json` files with deterministic
-//! pretty rendering, atomic stale-file pruning on write, and freshness checks.
+//! pretty rendering, symlink-safe writes with post-write stale pruning, and
+//! freshness checks.
 
 use crate::content::ContentSpec;
 use crate::manifest::GameExt;
 use crate::schema::{manifest_schema, patch_schema, value_schema};
-use crate::source::{DirectorySource, PackSource, RelPath};
+use crate::source::RelPath;
 use crate::ty::PackSpec;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Pretty-prints `schema` with a trailing newline for committed schema files.
 #[must_use]
@@ -20,6 +21,23 @@ pub fn render_schema(schema: &Value) -> String {
     text.push('\n');
     text
 }
+
+/// Error returned when bulk schema insertion detects a duplicate target path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchemaSetError {
+    /// Two generated schemas resolved to the same relative file path.
+    Collision(String),
+}
+
+impl fmt::Display for SchemaSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Collision(p) => write!(f, "duplicate schema path `{p}`"),
+        }
+    }
+}
+
+impl std::error::Error for SchemaSetError {}
 
 /// One discrepancy found by [`SchemaSet::check`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +49,8 @@ pub enum SchemaCheckIssue {
     /// An extra `*.schema.json` file exists under the directory that no entry
     /// in the set owns.
     Stale(String),
-    /// An invalid relative path was inserted into the set or an I/O error
-    /// occurred while scanning or reading the directory.
+    /// An invalid relative path was inserted into the set, a symlink was
+    /// encountered beneath the schema directory, or an I/O error occurred.
     Io {
         /// Relative path or directory description.
         path: String,
@@ -73,6 +91,26 @@ impl SchemaSet {
         self
     }
 
+    /// Inserts one schema file at `rel_path`, failing if that path is already
+    /// present in `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaSetError::Collision`] when `rel_path` already exists in
+    /// the set.
+    pub fn try_insert(
+        &mut self,
+        rel_path: impl Into<String>,
+        schema: Value,
+    ) -> Result<&mut Self, SchemaSetError> {
+        let key = rel_path.into();
+        if self.entries.contains_key(&key) {
+            return Err(SchemaSetError::Collision(key));
+        }
+        self.entries.insert(key, schema);
+        Ok(self)
+    }
+
     /// Inserts [`manifest_schema::<Ext>()`] at `rel_path` (typically
     /// `"mod.schema.json"`).
     pub fn insert_manifest<Ext: GameExt>(&mut self, rel_path: impl Into<String>) -> &mut Self {
@@ -81,28 +119,66 @@ impl SchemaSet {
 
     /// Inserts `<doc>.schema.json` and `<doc>.patch.schema.json` for every
     /// document in `spec`.
-    pub fn insert_pack_docs(&mut self, spec: &PackSpec, caps: &BTreeSet<String>) -> &mut Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaSetError::Collision`] if two documents map to the same
+    /// file path (for example `"items"` and `"items.patch"`), leaving `self`
+    /// unchanged.
+    pub fn insert_pack_docs(
+        &mut self,
+        spec: &PackSpec,
+        caps: &BTreeSet<String>,
+    ) -> Result<&mut Self, SchemaSetError> {
+        let mut staged = Vec::with_capacity(spec.docs.len() * 2);
+        let mut batch_keys = BTreeSet::new();
         for (name, doc) in &spec.docs {
-            self.insert(format!("{name}.schema.json"), value_schema(doc));
-            self.insert(format!("{name}.patch.schema.json"), patch_schema(doc, caps));
+            let val_path = format!("{name}.schema.json");
+            if self.entries.contains_key(&val_path) || !batch_keys.insert(val_path.clone()) {
+                return Err(SchemaSetError::Collision(val_path));
+            }
+            staged.push((val_path, value_schema(doc)));
+
+            let patch_path = format!("{name}.patch.schema.json");
+            if self.entries.contains_key(&patch_path) || !batch_keys.insert(patch_path.clone()) {
+                return Err(SchemaSetError::Collision(patch_path));
+            }
+            staged.push((patch_path, patch_schema(doc, caps)));
         }
-        self
+        for (k, v) in staged {
+            self.entries.insert(k, v);
+        }
+        Ok(self)
     }
 
     /// Inserts codec-aware patch schemas from `spec`, mapping each document
     /// name to its target relative path via `path_for_doc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaSetError::Collision`] if any generated path collides
+    /// with an existing or sibling entry, leaving `self` unchanged.
     pub fn insert_content_patches(
         &mut self,
         spec: &ContentSpec,
         caps: &BTreeSet<String>,
         mut path_for_doc: impl FnMut(&str) -> String,
-    ) -> &mut Self {
+    ) -> Result<&mut Self, SchemaSetError> {
+        let mut staged = Vec::with_capacity(spec.pack.docs.len());
+        let mut batch_keys = BTreeSet::new();
         for name in spec.pack.docs.keys() {
             if let Some(schema) = spec.patch_schema(name, caps) {
-                self.insert(path_for_doc(name), schema);
+                let path = path_for_doc(name);
+                if self.entries.contains_key(&path) || !batch_keys.insert(path.clone()) {
+                    return Err(SchemaSetError::Collision(path));
+                }
+                staged.push((path, schema));
             }
         }
-        self
+        for (k, v) in staged {
+            self.entries.insert(k, v);
+        }
+        Ok(self)
     }
 
     /// The raw schema map by relative path.
@@ -121,37 +197,69 @@ impl SchemaSet {
     }
 
     /// Writes every schema under `dir` and removes any stale `*.schema.json`
-    /// file beneath `dir` that is not in `self`. Returns the sorted relative
-    /// paths written.
+    /// file beneath `dir` after every write succeeds. Returns the sorted
+    /// relative paths written.
     ///
-    /// Every entry key is validated with [`RelPath::parse`] before touching the
-    /// filesystem so traversal segments (`..`, absolute paths) are refused.
+    /// Every entry key is validated with [`RelPath::parse`] and every
+    /// directory/file component beneath `dir` (including hidden directories)
+    /// is checked with `symlink_metadata` so symlinks and traversal segments
+    /// cannot escape `dir`.
     ///
     /// # Errors
     ///
-    /// Returns an `io::Error` if any key is not a safe relative path or if a
-    /// directory/file operation fails.
+    /// Returns an `io::Error` if any key is invalid, if any symlink is found
+    /// beneath `dir`, or if a directory/file operation fails.
     pub fn write(&self, dir: &Path) -> io::Result<Vec<String>> {
         let validated = self.validated_rendered()?;
-        fs::create_dir_all(dir)?;
-        let expected_keys: BTreeSet<&str> = validated.keys().map(String::as_str).collect();
-        for stale in existing_schemas(dir)? {
-            if !expected_keys.contains(stale.as_str()) {
-                fs::remove_file(dir.join(&stale))?;
+        // Pre-validate destinations and scan existing files before mutating disk.
+        if dir.exists() {
+            let meta = fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("schema directory `{}` is a symlink", dir.display()),
+                ));
             }
         }
+        for rel in validated.keys() {
+            ensure_no_symlink_components(dir, rel)?;
+            let target = dir.join(rel);
+            if let Ok(meta) = fs::symlink_metadata(&target)
+                && meta.is_dir()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    format!("schema target `{rel}` is a directory"),
+                ));
+            }
+        }
+        let existing = existing_schemas(dir)?;
+
+        fs::create_dir_all(dir)?;
         for (rel, body) in &validated {
+            ensure_no_symlink_components(dir, rel)?;
             let target = dir.join(rel);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
+                ensure_no_symlink_components(dir, rel)?;
             }
             fs::write(&target, body)?;
+        }
+
+        // Prune stale schemas only after every write succeeded.
+        let expected_keys: BTreeSet<&str> = validated.keys().map(String::as_str).collect();
+        for stale in existing {
+            if !expected_keys.contains(stale.as_str()) {
+                ensure_no_symlink_components(dir, &stale)?;
+                fs::remove_file(dir.join(&stale))?;
+            }
         }
         Ok(validated.into_keys().collect())
     }
 
     /// Checks that `dir` holds exactly the rendered schemas in `self` with no
-    /// missing, out-of-date, or stale `*.schema.json` files.
+    /// missing, out-of-date, or stale `*.schema.json` files and no symlinks
+    /// beneath `dir`.
     ///
     /// # Errors
     ///
@@ -166,6 +274,15 @@ impl SchemaSet {
                 }]);
             }
         };
+        if dir.exists()
+            && let Ok(meta) = fs::symlink_metadata(dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(vec![SchemaCheckIssue::Io {
+                path: dir.display().to_string(),
+                detail: "schema directory is a symlink".to_owned(),
+            }]);
+        }
         let found = match existing_schemas(dir) {
             Ok(set) => set,
             Err(e) => {
@@ -177,6 +294,13 @@ impl SchemaSet {
         };
         let mut issues = Vec::new();
         for (rel, body) in &validated {
+            if let Err(e) = ensure_no_symlink_components(dir, rel) {
+                issues.push(SchemaCheckIssue::Io {
+                    path: rel.clone(),
+                    detail: e.to_string(),
+                });
+                continue;
+            }
             match fs::read_to_string(dir.join(rel)) {
                 Ok(actual) if actual == *body => {}
                 Ok(_) => issues.push(SchemaCheckIssue::OutOfDate(rel.clone())),
@@ -208,22 +332,85 @@ impl SchemaSet {
                     format!("invalid schema path `{key}`: {e:?}"),
                 )
             })?;
-            out.insert(rel.as_str().to_owned(), render_schema(value));
+            let normalized = rel.as_str().to_owned();
+            if out.contains_key(&normalized) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("duplicate normalized schema path `{normalized}`"),
+                ));
+            }
+            out.insert(normalized, render_schema(value));
         }
         Ok(out)
     }
 }
 
+/// Checks every path component of `rel` beneath `root` without following
+/// symlinks. Non-existent trailing components are allowed (they will be
+/// created by `write` or reported missing by `check`).
+fn ensure_no_symlink_components(root: &Path, rel: &str) -> io::Result<()> {
+    let mut cur = PathBuf::from(root);
+    for seg in rel.split('/') {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("symlink component at `{rel}` is not allowed"),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Recursively collects every `*.schema.json` file beneath `dir` (including
+/// hidden directories), refusing any symlink encountered anywhere in the tree.
 fn existing_schemas(dir: &Path) -> io::Result<BTreeSet<String>> {
     if !dir.exists() {
         return Ok(BTreeSet::new());
     }
-    let files = DirectorySource::new(dir)
-        .list()
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    Ok(files
-        .into_iter()
-        .map(|p| p.as_str().to_owned())
-        .filter(|p| p.ends_with(".schema.json"))
-        .collect())
+    let mut out = BTreeSet::new();
+    walk_schemas(dir, &mut Vec::new(), &mut out)?;
+    Ok(out)
+}
+
+fn walk_schemas(
+    dir: &Path,
+    prefix: &mut Vec<String>,
+    out: &mut BTreeSet<String>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy().into_owned();
+        if file_type.is_symlink() {
+            let rel = if prefix.is_empty() {
+                name_str
+            } else {
+                format!("{}/{name_str}", prefix.join("/"))
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("symlink `{rel}` under schema directory is not allowed"),
+            ));
+        }
+        if file_type.is_dir() {
+            prefix.push(name_str);
+            walk_schemas(&entry.path(), prefix, out)?;
+            prefix.pop();
+        } else if file_type.is_file() && name_str.ends_with(".schema.json") {
+            let rel = if prefix.is_empty() {
+                name_str
+            } else {
+                format!("{}/{name_str}", prefix.join("/"))
+            };
+            out.insert(rel);
+        }
+    }
+    Ok(())
 }

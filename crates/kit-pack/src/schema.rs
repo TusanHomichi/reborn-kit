@@ -20,7 +20,7 @@ use crate::ty::{
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
-pub use crate::schema_set::{SchemaCheckIssue, SchemaSet, render_schema};
+pub use crate::schema_set::{SchemaCheckIssue, SchemaSet, SchemaSetError, render_schema};
 
 /// The meta-schema URI every generated schema declares.
 pub const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";

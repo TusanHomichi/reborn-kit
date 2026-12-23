@@ -93,15 +93,24 @@ impl ResolvedPlan {
     pub fn describe_adjustments(&self) -> Option<String> {
         let mut kept: Vec<&str> = Vec::new();
         let mut dropped: Vec<&str> = Vec::new();
+        let mut duplicates: Vec<&str> = Vec::new();
         let mut added: Vec<&str> = Vec::new();
         let mut added_disabled: Vec<&str> = Vec::new();
+        let mut placed: Vec<String> = Vec::new();
+        let mut root_replaced: Vec<String> = Vec::new();
         for adjustment in &self.adjustments {
             match adjustment {
                 Adjustment::UnverifiedEntryKept { id } => kept.push(id.as_str()),
                 Adjustment::StaleEntryDropped { id } => dropped.push(id.as_str()),
+                Adjustment::DuplicateEntryDropped { id } => duplicates.push(id.as_str()),
                 Adjustment::NewModEnabled { id } => added.push(id.as_str()),
                 Adjustment::NewModDisabled { id } => added_disabled.push(id.as_str()),
-                _ => {}
+                Adjustment::NewModPlaced { id, index } => {
+                    placed.push(format!("{id} at position {}", index + 1));
+                }
+                Adjustment::RootReplaced { default, by } => {
+                    root_replaced.push(format!("`{by}` replaces default root `{default}`"));
+                }
             }
         }
         let mut parts: Vec<String> = Vec::new();
@@ -117,6 +126,12 @@ impl ResolvedPlan {
                 dropped.join(", ")
             ));
         }
+        if !duplicates.is_empty() {
+            parts.push(format!(
+                "duplicate mod list entries were dropped: {}",
+                duplicates.join(", ")
+            ));
+        }
         if !added.is_empty() {
             parts.push(format!(
                 "new packs were found and enabled: {}",
@@ -128,6 +143,15 @@ impl ResolvedPlan {
                 "new total conversions were found and left disabled (enabling one replaces the root): {}",
                 added_disabled.join(", ")
             ));
+        }
+        if !placed.is_empty() {
+            parts.push(format!(
+                "new packs were placed to satisfy load rules: {}",
+                placed.join(", ")
+            ));
+        }
+        if !root_replaced.is_empty() {
+            parts.push(root_replaced.join(", "));
         }
         parts.extend(self.invalid.iter().map(describe_invalid));
         (!parts.is_empty()).then(|| parts.join("; "))

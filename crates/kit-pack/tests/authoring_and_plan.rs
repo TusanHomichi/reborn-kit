@@ -12,7 +12,7 @@ use kit_pack::resolver::{
     ResolveInput, Strategy, resolve,
 };
 use kit_pack::scaffold::{relative_posix_path, resolve_schema_root, vscode_schema_settings};
-use kit_pack::schema::{SchemaCheckIssue, SchemaSet};
+use kit_pack::schema::{SchemaCheckIssue, SchemaSet, SchemaSetError};
 use kit_pack::source::{SourceError, SourceErrorKind};
 use kit_pack::ty::{DocSpec, Extras, FieldDef, Layout, PackSpec, StructTy, Ty};
 use semver::{Version, VersionReq};
@@ -220,6 +220,69 @@ fn resolver_presentation_unreadable_guard_and_mod_draft() {
         dep.to_string(),
         "`mod-b` requires `mod-a` ^2.0 (is installed at version 1.0.0)"
     );
+
+    // Duplicate saved entry, auto-placed new mod, and root replacement all appear in adjustments.
+    let tc = ModInfo {
+        id: id("tc-root"),
+        version: Version::new(1, 0, 0),
+        kind: PackKind::TotalConversion,
+        relations: Relations::default(),
+        source: "mods/tc-root".to_owned(),
+    };
+    let mut c_rel = Relations::default();
+    c_rel.load_before.insert(id("mod-b"));
+    let c = ModInfo {
+        id: id("mod-c"),
+        version: Version::new(1, 0, 0),
+        kind: PackKind::Overlay,
+        relations: c_rel,
+        source: "mods/mod-c".to_owned(),
+    };
+    let dup_saved = vec![
+        ModEntry {
+            id: id("tc-root"),
+            enabled: true,
+        },
+        ModEntry {
+            id: id("mod-b"),
+            enabled: true,
+        },
+        ModEntry {
+            id: id("mod-b"),
+            enabled: false,
+        },
+    ];
+    let adj_plan = resolve(
+        &ResolveInput {
+            default_root: Some(&id("base")),
+            roots: &[ModInfo {
+                id: id("base"),
+                version: Version::new(1, 0, 0),
+                kind: PackKind::Base,
+                relations: Relations::default(),
+                source: "base".to_owned(),
+            }],
+            candidates: &[
+                Candidate::Valid(tc),
+                Candidate::Valid(ModInfo {
+                    id: id("mod-b"),
+                    version: Version::new(1, 0, 0),
+                    kind: PackKind::Overlay,
+                    relations: Relations::default(),
+                    source: "mods/mod-b".to_owned(),
+                }),
+                Candidate::Valid(c),
+            ],
+            entries: &dup_saved,
+        },
+        Strategy::MinimalDisplacement,
+    );
+    let adj_text = adj_plan
+        .describe_adjustments()
+        .expect("must describe duplicate, placed, and root replacement");
+    assert!(adj_text.contains("duplicate mod list entries were dropped: mod-b"));
+    assert!(adj_text.contains("new packs were placed to satisfy load rules: mod-c"));
+    assert!(adj_text.contains("`tc-root` replaces default root `base`"));
 }
 
 #[test]
@@ -234,6 +297,14 @@ fn scaffold_helpers_compute_relative_paths_resolve_root_and_render_vscode() {
             Path::new("/repo/docs/schemas")
         ),
         "../../docs/schemas"
+    );
+    assert_eq!(
+        relative_posix_path(Path::new("mods/demo"), Path::new("docs/schemas")),
+        "../../docs/schemas"
+    );
+    assert_eq!(
+        relative_posix_path(Path::new("/repo/mods"), Path::new("/repo/../schemas")),
+        "../../schemas"
     );
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -251,6 +322,17 @@ fn scaffold_helpers_compute_relative_paths_resolve_root_and_render_vscode() {
         "../../fallback",
     );
     assert_eq!(discovered, "../../docs/schemas");
+
+    // Non-existent target directory still discovers schemas via its existing ancestor.
+    let future_mod_dir = tmp.path().join("mods/not-created-yet");
+    let discovered_missing = resolve_schema_root(
+        &future_mod_dir,
+        None,
+        &["docs/schemas", "schemas"],
+        "mod.schema.json",
+        "../../fallback",
+    );
+    assert_eq!(discovered_missing, "../../docs/schemas");
 
     let fallback = resolve_schema_root(
         &mod_dir,
@@ -303,14 +385,49 @@ fn schema_set_writes_checks_prunes_stale_and_rejects_traversal() {
     let mut set = SchemaSet::new();
     set.insert_manifest::<DemoExt>("mod.schema.json")
         .insert_pack_docs(&pack_spec, &no_caps)
+        .expect("no collisions")
         .insert_content_patches(&content_spec, &no_caps, |d| {
             format!("patches/{d}.patch.schema.json")
-        });
+        })
+        .expect("no patch collisions");
+
+    // Bulk collision detection (`items` + `items.patch` collide on `items.patch.schema.json`).
+    let mut colliding_docs = BTreeMap::new();
+    for doc_name in ["items", "items.patch"] {
+        colliding_docs.insert(
+            doc_name.to_owned(),
+            DocSpec {
+                root: Ty::Bool,
+                floats: FloatPolicy::Disallow,
+                layout: Layout::File,
+                extras: Extras::Refuse,
+            },
+        );
+    }
+    let colliding_spec = PackSpec {
+        docs: colliding_docs,
+        budgets: Vec::new(),
+    };
+    let mut empty = SchemaSet::new();
+    assert_eq!(
+        empty.insert_pack_docs(&colliding_spec, &no_caps),
+        Err(SchemaSetError::Collision(
+            "items.patch.schema.json".to_owned()
+        ))
+    );
+    assert!(empty.entries().is_empty());
 
     let tmp = tempfile::tempdir().expect("tempdir");
     // Pre-seed a stale schema file and an unrelated README that must NOT be pruned.
     fs::write(tmp.path().join("obsolete.schema.json"), "{}\n").expect("stale");
     fs::write(tmp.path().join("README.md"), "keep me\n").expect("readme");
+
+    // Failed write (destination is a directory) must NOT delete pre-existing stale schemas.
+    let fail_dir = tempfile::tempdir().expect("fail_dir");
+    fs::write(fail_dir.path().join("keep.schema.json"), "{}\n").expect("seed");
+    fs::create_dir(fail_dir.path().join("mod.schema.json")).expect("blocking dir");
+    assert!(set.write(fail_dir.path()).is_err());
+    assert!(fail_dir.path().join("keep.schema.json").exists());
 
     let written = set.write(tmp.path()).expect("write schemas");
     assert_eq!(
@@ -345,4 +462,18 @@ fn schema_set_writes_checks_prunes_stale_and_rejects_traversal() {
     bad.insert("../escape.schema.json", json!({}));
     assert!(bad.write(tmp.path()).is_err());
     assert!(bad.check(tmp.path()).is_err());
+
+    // Hidden symlink directory must be rejected by both `write` and `check`.
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().expect("outside");
+        let sym_root = tempfile::tempdir().expect("sym_root");
+        std::os::unix::fs::symlink(outside.path(), sym_root.path().join(".hidden"))
+            .expect("create hidden symlink");
+        let mut hidden_set = SchemaSet::new();
+        hidden_set.insert(".hidden/escape.schema.json", json!({}));
+        assert!(hidden_set.write(sym_root.path()).is_err());
+        assert!(!outside.path().join("escape.schema.json").exists());
+        assert!(hidden_set.check(sym_root.path()).is_err());
+    }
 }
