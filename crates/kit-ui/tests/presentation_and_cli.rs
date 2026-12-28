@@ -68,6 +68,10 @@ fn theme_registry_isolates_trusted_overlay_and_validates_tokens() {
     assert!(Rgba8::parse_hex("#123").is_err());
     assert!(Rgba8::parse_hex("112233").is_err());
     assert!(Rgba8::parse_hex("#11223z").is_err());
+    // Signed hex digits must be rejected (P3 #8).
+    assert!(Rgba8::parse_hex("#+12233").is_err());
+    assert!(Rgba8::parse_hex("#-12233").is_err());
+    assert!(Rgba8::parse_hex("#11+233").is_err());
 
     let mut trusted = ThemeSpec::default();
     trusted
@@ -85,7 +89,19 @@ fn theme_registry_isolates_trusted_overlay_and_validates_tokens() {
         .colors
         .insert("fg".to_owned(), Rgba8::new(240, 240, 240, 255));
 
-    let mut registry = ThemeRegistry::new(trusted.clone(), default_game);
+    // Trusted overlay fonts are cleared on construction so mods cannot hijack
+    // trusted typography via Content asset lookup (P2 #6).
+    let mut trusted_with_font = trusted.clone();
+    trusted_with_font
+        .fonts
+        .insert("body".to_owned(), "fonts/base".to_owned());
+    let mut registry = ThemeRegistry::new(trusted_with_font, default_game);
+    assert!(
+        registry
+            .theme_for(UiTrustZone::TrustedOverlay)
+            .font("body")
+            .is_none()
+    );
 
     // Mod overlay overrides Moddable colors completely (even transparent black),
     // but TrustedOverlay remains 100% immutable and readable!
@@ -133,6 +149,39 @@ fn theme_registry_isolates_trusted_overlay_and_validates_tokens() {
         errs.iter()
             .any(|e| matches!(e, ThemeError::MetricOutOfRange { .. }))
     );
+
+    // Oversized JSON payload and oversized collections fail fast with bounded diagnostics (P2 #4).
+    let tiny = ThemeLimits {
+        max_colors: 1,
+        max_json_bytes: 16,
+        max_diagnostics: 2,
+        ..ThemeLimits::default()
+    };
+    let json_err =
+        ThemeSpec::from_json_bounded(br##"{"colors":{"a":"#112233","b":"#445566"}}"##, &tiny)
+            .unwrap_err();
+    assert!(matches!(
+        json_err.as_slice(),
+        [ThemeError::LimitExceeded {
+            limit: "json input bytes",
+            ..
+        }]
+    ));
+    let mut oversized = ThemeSpec::default();
+    for i in 0..10 {
+        oversized
+            .colors
+            .insert(format!("bad key {i}"), Rgba8::new(1, 2, 3, 255));
+    }
+    let count_errs = oversized.validate(&tiny).unwrap_err();
+    assert_eq!(count_errs.len(), 1);
+    assert!(matches!(
+        count_errs[0],
+        ThemeError::LimitExceeded {
+            limit: "color count",
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -247,6 +296,74 @@ fn layout_validation_enforces_trust_zones_bounds_and_template_rendering() {
         "{HP}: 42/100 ({missing})"
     );
     assert_eq!(render_template("héllo {hp}", &bindings, 5), "héll");
+
+    // Strict JSON deserialization & round-trip work for minimal and nested screens,
+    // while unknown fields on UiNode are rejected (P1 #1).
+    let minimal_json = br#"{"id":"hud","root":{"kind":"panel"}}"#;
+    let parsed =
+        UiScreenSpec::from_json_bounded(minimal_json, &UiLayoutLimits::default(), true, &reserved)
+            .expect("minimal declarative screen must deserialize");
+    assert_eq!(parsed.id, "hud");
+    assert_eq!(parsed.root.kind, UiNodeKind::Panel);
+
+    let rt_json = serde_json::to_vec(&valid_hud).unwrap();
+    let rt_parsed =
+        UiScreenSpec::from_json_bounded(&rt_json, &UiLayoutLimits::default(), true, &reserved)
+            .expect("round-tripped screen must deserialize");
+    assert_eq!(rt_parsed, valid_hud);
+
+    let unknown_field_json = br#"{"id":"hud","root":{"kind":"panel","bogus":123}}"#;
+    let unknown_errs = UiScreenSpec::from_json_bounded(
+        unknown_field_json,
+        &UiLayoutLimits::default(),
+        true,
+        &reserved,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        unknown_errs.as_slice(),
+        [UiLayoutError::InvalidJson { .. }]
+    ));
+
+    // Template placeholders are validated with the shared parser (P2 #7),
+    // while escaped braces {{bad key}} remain literal text.
+    let bad_placeholder = UiScreenSpec {
+        id: "hud.bad_tpl".to_owned(),
+        trust_zone: UiTrustZone::Moddable,
+        root: UiNode {
+            id: None,
+            kind: UiNodeKind::Text {
+                template: "HP: {bad key}".to_owned(),
+            },
+            style: UiStyle::default(),
+            children: vec![],
+        },
+    };
+    let tpl_errs = bad_placeholder
+        .validate(&UiLayoutLimits::default(), true, &reserved)
+        .unwrap_err();
+    assert!(tpl_errs.iter().any(|e| matches!(
+        e,
+        UiLayoutError::InvalidReference {
+            field: "template_placeholder",
+            ..
+        }
+    )));
+    let escaped_ok = UiScreenSpec {
+        id: "hud.esc_ok".to_owned(),
+        trust_zone: UiTrustZone::Moddable,
+        root: UiNode {
+            id: None,
+            kind: UiNodeKind::Text {
+                template: "{{not a placeholder}}: {hp}".to_owned(),
+            },
+            style: UiStyle::default(),
+            children: vec![],
+        },
+    };
+    escaped_ok
+        .validate(&UiLayoutLimits::default(), true, &reserved)
+        .unwrap();
 }
 
 #[test]
@@ -321,6 +438,92 @@ fn wgsl_shader_validation_rejects_escapes_and_falls_back_fail_closed() {
     assert_eq!(resolved2.wgsl, good_mod);
     assert_eq!(resolved2.owner.map(PackId::as_str), Some("crt-mod"));
     assert!(!resolved2.used_fallback);
+
+    // WGSL Section 4.1 line breaks (\r, \u{2028}, \u{0085}) terminate `//`
+    // comments and count toward `max_lines`, and WGSL blankspace (\u{200E})
+    // cannot hide `@compute` (P1 #2).
+    for hidden in [
+        "// comment\r@compute fn cs() {}\n@fragment fn fs_main() {}",
+        "// comment\u{2028}var<storage> s: u32;\n@fragment fn fs_main() {}",
+        "// comment\u{0085}workgroupBarrier();\n@fragment fn fs_main() {}",
+        "@\u{200E}compute fn cs() {} @fragment fn fs_main() {}",
+    ] {
+        assert!(
+            validate_wgsl_source(
+                hidden,
+                &ShaderSlotSpec {
+                    slot_id: "post.crt".to_owned(),
+                    stage: ShaderStage::FragmentPostProcess,
+                    fragment_entry: "fs_main".to_owned(),
+                    vertex_entry: None,
+                    builtin_wgsl: builtin.to_owned(),
+                },
+                &ShaderLimits::default()
+            )
+            .is_err(),
+            "must reject WGSL lexer escape: {hidden:?}"
+        );
+    }
+    let cr_lines = "// a\r// b\r// c\r@fragment fn fs_main() {}";
+    let line_errs = validate_wgsl_source(
+        cr_lines,
+        &ShaderSlotSpec {
+            slot_id: "post.crt".to_owned(),
+            stage: ShaderStage::FragmentPostProcess,
+            fragment_entry: "fs_main".to_owned(),
+            vertex_entry: None,
+            builtin_wgsl: builtin.to_owned(),
+        },
+        &ShaderLimits {
+            max_lines: 3,
+            ..ShaderLimits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(line_errs.iter().any(|e| matches!(
+        e,
+        ShaderError::LimitExceeded {
+            limit: "line count",
+            found: 4,
+            max: 3
+        }
+    )));
+
+    // Truncated / unbalanced shaders cannot activate (P2 #3).
+    assert!(
+        !reg.apply_override(
+            "post.crt",
+            id("truncated"),
+            "@fragment fn fs_main(".to_owned(),
+            &ShaderLimits::default(),
+        )
+        .unwrap()
+    );
+    assert_eq!(reg.resolve("post.crt").unwrap().wgsl, builtin);
+    assert!(reg.resolve("post.crt").unwrap().used_fallback);
+
+    // Backend compile failure on a statically accepted override reverts fail-closed (P2 #3).
+    assert!(
+        reg.apply_override(
+            "post.crt",
+            id("runtime-err"),
+            good_mod.to_owned(),
+            &ShaderLimits::default(),
+        )
+        .unwrap()
+    );
+    assert!(
+        reg.mark_compile_failed("post.crt", "naga validation error")
+            .unwrap()
+    );
+    let after_fail = reg.resolve("post.crt").unwrap();
+    assert_eq!(after_fail.wgsl, builtin);
+    assert!(after_fail.owner.is_none());
+    assert!(after_fail.used_fallback);
+    assert!(matches!(
+        reg.diagnostics().last().unwrap().errors.as_slice(),
+        [ShaderError::CompileFailed { .. }]
+    ));
 }
 
 #[test]
@@ -333,14 +536,53 @@ fn audio_cue_routing_and_unified_cli_inspect_validate_and_scaffold() {
 
     fs::write(
         base.join("mod.json"),
-        r#"{"schema_version":1,"id":"base","name":"Base","version":"1.0.0","kind":"base"}"#,
+        r#"{"schema_version":1,"id":"base","name":"Base","version":"0.2.0","kind":"base"}"#,
     )
     .unwrap();
     fs::write(base.join("meta.json"), "{}").unwrap();
     fs::write(base.join("sfx/confirm.wav"), b"wav-base").unwrap();
     fs::write(base.join("sfx/fallback.wav"), b"wav-fb").unwrap();
 
-    // 1. Scaffold a starter overlay mod into `mods/my-mod`.
+    // 1. Scaffolding rejects self-dependency and bad version reqs before creating dir (P2 #5).
+    let self_dep_dir = mods.join("self-dep");
+    assert!(
+        scaffold_mod_dir(
+            &self_dep_dir,
+            &ScaffoldOptions {
+                id: id("self-dep"),
+                name: "Self Dep".to_owned(),
+                game_namespace: None,
+                base_id: Some(id("self-dep")),
+                base_version_req: None,
+                kind: PackKind::Overlay,
+                schemas_rel_path: None,
+                schema_mappings: vec![],
+            },
+        )
+        .is_err()
+    );
+    assert!(!self_dep_dir.exists());
+
+    let bad_req_dir = mods.join("bad-req");
+    assert!(
+        scaffold_mod_dir(
+            &bad_req_dir,
+            &ScaffoldOptions {
+                id: id("bad-req"),
+                name: "Bad Req".to_owned(),
+                game_namespace: None,
+                base_id: Some(id("base")),
+                base_version_req: Some("not-a-semver".to_owned()),
+                kind: PackKind::Overlay,
+                schemas_rel_path: None,
+                schema_mappings: vec![],
+            },
+        )
+        .is_err()
+    );
+    assert!(!bad_req_dir.exists());
+
+    // Scaffold a starter overlay mod into `mods/my-mod` targeting the 0.2.0 base (default `*`).
     let mod_dir = mods.join("my-mod");
     let written = scaffold_mod_dir(
         &mod_dir,
@@ -349,6 +591,7 @@ fn audio_cue_routing_and_unified_cli_inspect_validate_and_scaffold() {
             name: "My Starter Mod".to_owned(),
             game_namespace: Some("demo".to_owned()),
             base_id: Some(id("base")),
+            base_version_req: None,
             kind: PackKind::Overlay,
             schemas_rel_path: Some("../../schemas".to_owned()),
             schema_mappings: vec![("mod.schema.json".to_owned(), "mod.json".to_owned())],
@@ -366,6 +609,7 @@ fn audio_cue_routing_and_unified_cli_inspect_validate_and_scaffold() {
                 name: "Dup".to_owned(),
                 game_namespace: Some("demo".to_owned()),
                 base_id: Some(id("base")),
+                base_version_req: None,
                 kind: PackKind::Overlay,
                 schemas_rel_path: None,
                 schema_mappings: vec![],
@@ -380,8 +624,8 @@ fn audio_cue_routing_and_unified_cli_inspect_validate_and_scaffold() {
 
     // 2. Unified CLI inspect & validate work cleanly on the scanned catalog.
     let mut cat = PackCatalog::<DemoExt>::scan_with_roots(
-        &[ScanPath::Pack(base)],
-        &[ScanPath::Folder(mods)],
+        &[ScanPath::Pack(base.clone())],
+        &[ScanPath::Folder(mods.clone())],
         &[],
     );
     let saved = [ModEntry {
@@ -487,5 +731,93 @@ fn audio_cue_routing_and_unified_cli_inspect_validate_and_scaffold() {
     assert!(
         errs.iter()
             .any(|e| matches!(e, AudioCueError::PitchOutOfRange { .. }))
+    );
+
+    // 4. Moddable font lookup works via ThemeRegistry without exposing TrustedOverlay fonts.
+    fs::create_dir_all(mod_dir.join("assets/fonts")).unwrap();
+    fs::write(mod_dir.join("assets/fonts/pixel.ttf"), b"ttf-bytes").unwrap();
+    let mut cat2 = PackCatalog::<DemoExt>::scan_with_roots(
+        &[ScanPath::Pack(base.clone())],
+        &[ScanPath::Folder(mods.clone())],
+        &[],
+    );
+    let plan2 = cat2.plan(&[], None, &saved);
+    let content2 = cat2
+        .load_plan(&spec, &plan2, &LoadOptions::default())
+        .unwrap();
+    let mut mod_theme = ThemeSpec::default();
+    mod_theme
+        .fonts
+        .insert("body".to_owned(), "fonts/pixel".to_owned());
+    let mut themes = ThemeRegistry::new(ThemeSpec::default(), ThemeSpec::default());
+    themes
+        .apply_mod_overlay(&mod_theme, &ThemeLimits::default())
+        .unwrap();
+    let font_file = themes
+        .resolve_moddable_font_asset("body", &content2, &["ttf", "otf"])
+        .expect("moddable font should resolve");
+    assert_eq!(font_file.read().unwrap(), b"ttf-bytes");
+
+    // 5. CLI reports preserve individual located mount/validation errors (P3 #9).
+    let mut multi_docs = BTreeMap::new();
+    for doc_name in ["meta_a", "meta_b"] {
+        multi_docs.insert(
+            doc_name.to_owned(),
+            kit_pack::ty::DocSpec {
+                root: kit_pack::ty::Ty::Struct(kit_pack::ty::StructTy::of(vec![(
+                    "val",
+                    kit_pack::ty::FieldDef::req(kit_pack::ty::Ty::Int { min: 1, max: 10 }),
+                )])),
+                floats: FloatPolicy::Disallow,
+                layout: Layout::File,
+                extras: Extras::Refuse,
+            },
+        );
+    }
+    let strict_spec = ContentSpec::builder(PackSpec {
+        docs: multi_docs,
+        budgets: Vec::new(),
+    })
+    .file("meta_a", "meta_a.json")
+    .file("meta_b", "meta_b.json")
+    .build()
+    .unwrap();
+    fs::write(base.join("meta_a.json"), "{\n  \"val\": 99\n}\n").unwrap();
+    fs::write(base.join("meta_b.json"), "{\n  \"val\": 99\n}\n").unwrap();
+    let mut bad_cat = PackCatalog::<DemoExt>::scan_with_roots(
+        &[ScanPath::Pack(base)],
+        &[ScanPath::Folder(mods)],
+        &[],
+    );
+    let bad_inspect = inspect_catalog(
+        &mut bad_cat,
+        &strict_spec,
+        &policy,
+        &[],
+        None,
+        &saved,
+        &LoadOptions::default(),
+    );
+    assert_eq!(
+        bad_inspect.mount_errors.len(),
+        2,
+        "each error must stay a separate entry: {:?}",
+        bad_inspect.mount_errors
+    );
+    assert!(
+        bad_inspect
+            .mount_errors
+            .iter()
+            .any(|e| e.contains("meta_a.json:2:")),
+        "first error should carry file:line:col location: {:?}",
+        bad_inspect.mount_errors
+    );
+    assert!(
+        bad_inspect
+            .mount_errors
+            .iter()
+            .any(|e| e.contains("meta_b.json:2:")),
+        "second error should carry file:line:col location: {:?}",
+        bad_inspect.mount_errors
     );
 }

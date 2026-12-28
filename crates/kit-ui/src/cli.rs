@@ -2,13 +2,16 @@
 //! built on [`kit_pack::PackCatalog`], [`kit_pack::scaffold`], and
 //! [`kit_pack::loader::Content::stack_fingerprint`].
 
+use kit_diag::SourceMap;
 use kit_pack::catalog::PackCatalog;
 use kit_pack::content::ContentSpec;
 use kit_pack::loader::LoadOptions;
 use kit_pack::manifest::{GameExt, PackId, PackKind};
+use kit_pack::report::Report;
 use kit_pack::resolver::{ModEntry, ModInfo, PlanStatus};
 use kit_pack::saves::{PresentationPolicy, SaveScope, save_plan};
 use kit_pack::scaffold::vscode_schema_settings;
+use semver::VersionReq;
 use serde::Serialize;
 use serde_json::json;
 use std::fmt::Write as _;
@@ -77,7 +80,7 @@ pub struct ModInspectReport {
     pub invalid: Vec<InvalidPackSummary>,
     /// Every ignored entry.
     pub ignored: Vec<IgnoredPackSummary>,
-    /// Mount/validation errors, if mounting failed.
+    /// Individual located mount/validation errors, if mounting failed.
     pub mount_errors: Vec<String>,
 }
 
@@ -150,7 +153,7 @@ pub struct ModValidateReport {
     pub plan_summary: String,
     /// Active load order of pack IDs.
     pub load_order: Vec<String>,
-    /// All validation, plan, and invalid-pack error messages.
+    /// Individual located validation, plan, and invalid-pack error messages.
     pub errors: Vec<String>,
 }
 
@@ -173,6 +176,26 @@ impl ModValidateReport {
         }
         out
     }
+}
+
+/// Renders each individual [`kit_pack::KitPackError`] in `report` with its
+/// `source/path:line:col` location when present in `sources`, preserving one
+/// entry per error for both JSON arrays and human lists.
+fn render_report_errors(report: &Report, sources: &SourceMap) -> Vec<String> {
+    report
+        .errors
+        .iter()
+        .map(|error| {
+            if let Some(at) = &error.at
+                && let Some(file) = sources.file(at.file)
+            {
+                let (line, col) = kit_diag::line_col(&file.text, at.span.start);
+                format!("{error} ({}/{}:{line}:{col})", file.source_label, file.path)
+            } else {
+                error.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Inspects a scanned [`PackCatalog`], resolves the load plan, mounts and
@@ -207,7 +230,7 @@ pub fn inspect_catalog<Ext: GameExt>(
             id: fp.pack.manifest.id.as_str().to_owned(),
             name: fp.pack.manifest.name.clone(),
             version: fp.pack.manifest.version.to_string(),
-            kind: pack_kind_str(fp.pack.manifest.kind).to_owned(),
+            kind: fp.pack.manifest.kind.as_str().to_owned(),
             path: fp.path.as_ref().map(|p| p.display().to_string()),
             active: active_set.contains(fp.pack.manifest.id.as_str()),
         })
@@ -249,8 +272,8 @@ pub fn inspect_catalog<Ext: GameExt>(
                     Err(err) => stack_fingerprint_error = Some(err.to_string()),
                 }
             }
-            Err(err) => {
-                mount_errors.push(err.to_string());
+            Err(report) => {
+                mount_errors = render_report_errors(&report, catalog.sources());
             }
         }
     }
@@ -297,8 +320,8 @@ pub fn validate_catalog<Ext: GameExt>(
 
     if plan.status != PlanStatus::Ready {
         errors.push(plan_summary.clone());
-    } else if let Err(err) = catalog.check_plan(spec, &plan, options) {
-        errors.push(err.to_string());
+    } else if let Err(report) = catalog.check_plan(spec, &plan, options) {
+        errors.extend(render_report_errors(&report, catalog.sources()));
     }
 
     ModValidateReport {
@@ -320,6 +343,9 @@ pub struct ScaffoldOptions {
     pub game_namespace: Option<String>,
     /// Optional target root id to declare in `requires` (for overlays).
     pub base_id: Option<PackId>,
+    /// Optional SemVer requirement for `base_id` (defaults to `"*"` when `None`
+    /// so 0.x, 1.x, and 2.x roots are all accepted unless constrained).
+    pub base_version_req: Option<String>,
     /// Whether this starter mod is an overlay or total conversion.
     pub kind: PackKind,
     /// Optional relative POSIX path to schema directory for `.vscode/settings.json`.
@@ -336,15 +362,16 @@ pub struct ScaffoldOptions {
 /// # Errors
 ///
 /// Returns an [`std::io::Error`] if `target_dir` already exists, if `opts.kind`
-/// is not an authorable mod kind (`overlay` or `total_conversion`), or if
-/// creating any starter file fails.
+/// is not an authorable mod kind (`overlay` or `total_conversion`), if an
+/// overlay declares itself as its own `base_id`, if `base_version_req` is not
+/// a valid SemVer requirement, or if creating any starter file fails.
 pub fn scaffold_mod_dir(target_dir: &Path, opts: &ScaffoldOptions) -> std::io::Result<Vec<String>> {
     if !matches!(opts.kind, PackKind::Overlay | PackKind::TotalConversion) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
                 "scaffold kind must be overlay or total_conversion, got {}",
-                pack_kind_str(opts.kind)
+                opts.kind.as_str()
             ),
         ));
     }
@@ -362,6 +389,27 @@ pub fn scaffold_mod_dir(target_dir: &Path, opts: &ScaffoldOptions) -> std::io::R
             "scaffold game_namespace must not be empty when set",
         ));
     }
+    if opts.kind == PackKind::Overlay && opts.base_id.as_ref() == Some(&opts.id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "overlay `{}` cannot require itself as `base_id`",
+                opts.id.as_str()
+            ),
+        ));
+    }
+    let validated_req = if opts.kind == PackKind::Overlay && opts.base_id.is_some() {
+        let raw = opts.base_version_req.as_deref().unwrap_or("*");
+        VersionReq::parse(raw).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid base_version_req `{raw}`: {err}"),
+            )
+        })?;
+        Some(raw.to_owned())
+    } else {
+        None
+    };
 
     // Create parent chain, then atomically create `target_dir` itself so
     // concurrent or pre-existing directories fail closed with AlreadyExists.
@@ -377,15 +425,15 @@ pub fn scaffold_mod_dir(target_dir: &Path, opts: &ScaffoldOptions) -> std::io::R
         "id": opts.id.as_str(),
         "name": opts.name,
         "version": "0.1.0",
-        "kind": pack_kind_str(opts.kind),
+        "kind": opts.kind.as_str(),
     });
     if opts.kind == PackKind::Overlay
-        && let Some(base_id) = &opts.base_id
+        && let (Some(base_id), Some(req)) = (&opts.base_id, &validated_req)
     {
-        let mut req = serde_json::Map::new();
-        req.insert(base_id.as_str().to_owned(), json!("^1.0.0"));
+        let mut req_map = serde_json::Map::new();
+        req_map.insert(base_id.as_str().to_owned(), json!(req));
         if let Some(obj) = manifest.as_object_mut() {
-            obj.insert("requires".to_owned(), serde_json::Value::Object(req));
+            obj.insert("requires".to_owned(), serde_json::Value::Object(req_map));
         }
     }
     if let Some(ns) = &opts.game_namespace {
@@ -420,13 +468,4 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
     f.write_all(bytes)?;
     Ok(())
-}
-
-const fn pack_kind_str(kind: PackKind) -> &'static str {
-    match kind {
-        PackKind::Base => "base",
-        PackKind::Sandbox => "sandbox",
-        PackKind::Overlay => "overlay",
-        PackKind::TotalConversion => "total_conversion",
-    }
 }

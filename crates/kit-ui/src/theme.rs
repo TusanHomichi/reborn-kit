@@ -1,10 +1,33 @@
 //! Data-driven UI theme tokens with strict `#RRGGBB`/`#RRGGBBAA` validation
 //! and [`UiTrustZone`] isolation for trusted recovery/mod-manager overlays.
 
+use kit_pack::loader::{AssetFile, Content};
 use kit_pack::source::RelPath;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+
+/// Maximum byte length of an echoed invalid key/stem stored inside a diagnostic.
+pub(crate) const MAX_DIAG_SNIPPET_BYTES: usize = 128;
+
+pub(crate) fn truncate_snippet(raw: &str) -> String {
+    if raw.len() <= MAX_DIAG_SNIPPET_BYTES {
+        return raw.to_owned();
+    }
+    let mut cut = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        let end = idx + ch.len_utf8();
+        if end <= MAX_DIAG_SNIPPET_BYTES {
+            cut = end;
+        } else {
+            break;
+        }
+    }
+    let mut out = String::with_capacity(cut + 3);
+    out.push_str(&raw[..cut]);
+    out.push_str("...");
+    out
+}
 
 /// Trust classification separating moddable game UI from protected engine
 /// overlays (such as the recovery screen, mod manager, or fatal-error dialog).
@@ -13,8 +36,9 @@ use std::fmt;
 pub enum UiTrustZone {
     /// Normal gameplay HUD, title, dialog, and menu UI that packs may restyle.
     Moddable,
-    /// Protected shell overlay that always uses built-in trusted styling and
-    /// layout regardless of active mod overrides.
+    /// Protected shell overlay that always uses built-in trusted styling,
+    /// built-in engine font handles, and protected layouts regardless of
+    /// active mod overrides.
     TrustedOverlay,
 }
 
@@ -38,25 +62,26 @@ impl Rgba8 {
         Self { r, g, b, a }
     }
 
-    /// Parses strict `#RRGGBB` or `#RRGGBBAA` hex notation.
+    /// Parses strict `#RRGGBB` or `#RRGGBBAA` ASCII hexadecimal notation.
     ///
     /// # Errors
     ///
-    /// Returns [`ThemeError::InvalidColor`] on malformed strings.
+    /// Returns [`ThemeError::InvalidColor`] on malformed strings (including
+    /// signed digits such as `#+12233`).
     pub fn parse_hex(raw: &str) -> Result<Self, ThemeError> {
         let Some(hex) = raw.strip_prefix('#') else {
             return Err(ThemeError::InvalidColor {
-                raw: raw.to_owned(),
+                raw: truncate_snippet(raw),
             });
         };
-        if !hex.is_ascii() || (hex.len() != 6 && hex.len() != 8) {
+        if (hex.len() != 6 && hex.len() != 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ThemeError::InvalidColor {
-                raw: raw.to_owned(),
+                raw: truncate_snippet(raw),
             });
         }
         let byte = |range: std::ops::Range<usize>| {
             u8::from_str_radix(&hex[range], 16).map_err(|_| ThemeError::InvalidColor {
-                raw: raw.to_owned(),
+                raw: truncate_snippet(raw),
             })
         };
         let r = byte(0..2)?;
@@ -120,8 +145,14 @@ pub struct ThemeLimits {
     pub max_fonts: usize,
     /// Maximum byte length of any token key.
     pub max_key_bytes: usize,
+    /// Maximum byte length of any font asset stem.
+    pub max_stem_bytes: usize,
     /// Maximum pixel/logical-unit value for spacing or border metrics.
     pub max_metric_px: u16,
+    /// Maximum JSON input size in bytes for [`ThemeSpec::from_json_bounded`].
+    pub max_json_bytes: usize,
+    /// Maximum validation diagnostics collected before stopping early.
+    pub max_diagnostics: usize,
 }
 
 impl Default for ThemeLimits {
@@ -132,7 +163,10 @@ impl Default for ThemeLimits {
             max_borders: 64,
             max_fonts: 32,
             max_key_bytes: 64,
+            max_stem_bytes: 256,
             max_metric_px: 1024,
+            max_json_bytes: 256 * 1024,
+            max_diagnostics: 64,
         }
     }
 }
@@ -141,24 +175,29 @@ impl Default for ThemeLimits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ThemeError {
-    /// Hex color string was not `#RRGGBB` or `#RRGGBBAA`.
+    /// Input JSON failed to deserialize or exceeded `max_json_bytes`.
+    InvalidJson {
+        /// Diagnostic detail.
+        reason: String,
+    },
+    /// Hex color string was not strict `#RRGGBB` or `#RRGGBBAA`.
     InvalidColor {
-        /// Offending input string.
+        /// Offending input string (truncated).
         raw: String,
     },
     /// Token key was empty, overly long, or contained invalid characters.
     InvalidTokenKey {
-        /// Offending key.
+        /// Offending key (truncated).
         key: String,
     },
-    /// Font asset stem was not a valid pack-relative path.
+    /// Font asset stem was overly long or not a valid pack-relative path.
     InvalidFontStem {
-        /// Token key.
+        /// Token key (truncated).
         key: String,
-        /// Rejected stem.
+        /// Rejected stem (truncated).
         stem: String,
     },
-    /// Token map exceeded configured count limit.
+    /// Token map or JSON payload exceeded configured limit.
     LimitExceeded {
         /// Name of the exceeded limit.
         limit: &'static str,
@@ -169,7 +208,7 @@ pub enum ThemeError {
     },
     /// Spacing or border metric exceeded `ThemeLimits::max_metric_px`.
     MetricOutOfRange {
-        /// Token key.
+        /// Token key (truncated).
         key: String,
         /// Observed value.
         value: u16,
@@ -181,6 +220,7 @@ pub enum ThemeError {
 impl fmt::Display for ThemeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidJson { reason } => write!(f, "invalid theme JSON: {reason}"),
             Self::InvalidColor { raw } => {
                 write!(
                     f,
@@ -222,86 +262,200 @@ pub struct ThemeSpec {
     /// Named border widths/radii in logical pixels.
     #[serde(default)]
     pub borders: BTreeMap<String, u16>,
-    /// Named logical font asset stems (resolved via `kit_pack::Content::resolve_candidates`).
+    /// Named logical font asset stems for [`UiTrustZone::Moddable`] UI
+    /// (resolved via [`ThemeRegistry::resolve_moddable_font_asset`]).
+    ///
+    /// Protected [`UiTrustZone::TrustedOverlay`] screens MUST use built-in
+    /// engine font handles rather than pack-resolved assets so an overlay mod
+    /// cannot replace trusted typography.
     #[serde(default)]
     pub fonts: BTreeMap<String, String>,
 }
 
 impl ThemeSpec {
-    /// Validates every token key, count, metric bound, and font stem against `limits`.
+    /// Parses a JSON byte slice bounded by `limits.max_json_bytes` and
+    /// validates the resulting [`ThemeSpec`] against `limits`.
     ///
     /// # Errors
     ///
-    /// Returns every [`ThemeError`] encountered.
+    /// Returns [`ThemeError`]s if the input exceeds `max_json_bytes`, fails
+    /// strict JSON decoding, or violates any theme limit.
+    pub fn from_json_bounded(bytes: &[u8], limits: &ThemeLimits) -> Result<Self, Vec<ThemeError>> {
+        if bytes.len() > limits.max_json_bytes {
+            return Err(vec![ThemeError::LimitExceeded {
+                limit: "json input bytes",
+                found: bytes.len(),
+                max: limits.max_json_bytes,
+            }]);
+        }
+        let spec: Self = serde_json::from_slice(bytes).map_err(|err| {
+            vec![ThemeError::InvalidJson {
+                reason: truncate_snippet(&err.to_string()),
+            }]
+        })?;
+        spec.validate(limits)?;
+        Ok(spec)
+    }
+
+    /// Validates every token key, count, metric bound, and font stem against
+    /// `limits`. Oversized maps are rejected early without iterating every
+    /// entry, and diagnostic output is capped at `limits.max_diagnostics`.
+    ///
+    /// # Errors
+    ///
+    /// Returns up to `limits.max_diagnostics` [`ThemeError`]s encountered.
     pub fn validate(&self, limits: &ThemeLimits) -> Result<(), Vec<ThemeError>> {
+        let cap = limits.max_diagnostics.max(1);
         let mut errors = Vec::new();
-        if self.colors.len() > limits.max_colors {
-            errors.push(ThemeError::LimitExceeded {
-                limit: "color count",
-                found: self.colors.len(),
-                max: limits.max_colors,
-            });
+        let push_err = |errs: &mut Vec<ThemeError>, err: ThemeError| -> bool {
+            if errs.len() < cap {
+                errs.push(err);
+            }
+            errs.len() < cap
+        };
+
+        let colors_ok = self.colors.len() <= limits.max_colors;
+        if !colors_ok
+            && !push_err(
+                &mut errors,
+                ThemeError::LimitExceeded {
+                    limit: "color count",
+                    found: self.colors.len(),
+                    max: limits.max_colors,
+                },
+            )
+        {
+            return Err(errors);
         }
-        if self.spacing.len() > limits.max_spacing {
-            errors.push(ThemeError::LimitExceeded {
-                limit: "spacing count",
-                found: self.spacing.len(),
-                max: limits.max_spacing,
-            });
+        let spacing_ok = self.spacing.len() <= limits.max_spacing;
+        if !spacing_ok
+            && !push_err(
+                &mut errors,
+                ThemeError::LimitExceeded {
+                    limit: "spacing count",
+                    found: self.spacing.len(),
+                    max: limits.max_spacing,
+                },
+            )
+        {
+            return Err(errors);
         }
-        if self.borders.len() > limits.max_borders {
-            errors.push(ThemeError::LimitExceeded {
-                limit: "border count",
-                found: self.borders.len(),
-                max: limits.max_borders,
-            });
+        let borders_ok = self.borders.len() <= limits.max_borders;
+        if !borders_ok
+            && !push_err(
+                &mut errors,
+                ThemeError::LimitExceeded {
+                    limit: "border count",
+                    found: self.borders.len(),
+                    max: limits.max_borders,
+                },
+            )
+        {
+            return Err(errors);
         }
-        if self.fonts.len() > limits.max_fonts {
-            errors.push(ThemeError::LimitExceeded {
-                limit: "font count",
-                found: self.fonts.len(),
-                max: limits.max_fonts,
-            });
+        let fonts_ok = self.fonts.len() <= limits.max_fonts;
+        if !fonts_ok
+            && !push_err(
+                &mut errors,
+                ThemeError::LimitExceeded {
+                    limit: "font count",
+                    found: self.fonts.len(),
+                    max: limits.max_fonts,
+                },
+            )
+        {
+            return Err(errors);
         }
 
-        for key in self.colors.keys() {
-            if !is_valid_token_key(key, limits.max_key_bytes) {
-                errors.push(ThemeError::InvalidTokenKey { key: key.clone() });
+        if colors_ok {
+            for key in self.colors.keys() {
+                if !is_valid_token_key(key, limits.max_key_bytes)
+                    && !push_err(
+                        &mut errors,
+                        ThemeError::InvalidTokenKey {
+                            key: truncate_snippet(key),
+                        },
+                    )
+                {
+                    return Err(errors);
+                }
             }
         }
-        for (key, &val) in &self.spacing {
-            if !is_valid_token_key(key, limits.max_key_bytes) {
-                errors.push(ThemeError::InvalidTokenKey { key: key.clone() });
-            }
-            if val > limits.max_metric_px {
-                errors.push(ThemeError::MetricOutOfRange {
-                    key: key.clone(),
-                    value: val,
-                    max: limits.max_metric_px,
-                });
+        if spacing_ok {
+            for (key, &val) in &self.spacing {
+                if !is_valid_token_key(key, limits.max_key_bytes)
+                    && !push_err(
+                        &mut errors,
+                        ThemeError::InvalidTokenKey {
+                            key: truncate_snippet(key),
+                        },
+                    )
+                {
+                    return Err(errors);
+                }
+                if val > limits.max_metric_px
+                    && !push_err(
+                        &mut errors,
+                        ThemeError::MetricOutOfRange {
+                            key: truncate_snippet(key),
+                            value: val,
+                            max: limits.max_metric_px,
+                        },
+                    )
+                {
+                    return Err(errors);
+                }
             }
         }
-        for (key, &val) in &self.borders {
-            if !is_valid_token_key(key, limits.max_key_bytes) {
-                errors.push(ThemeError::InvalidTokenKey { key: key.clone() });
-            }
-            if val > limits.max_metric_px {
-                errors.push(ThemeError::MetricOutOfRange {
-                    key: key.clone(),
-                    value: val,
-                    max: limits.max_metric_px,
-                });
+        if borders_ok {
+            for (key, &val) in &self.borders {
+                if !is_valid_token_key(key, limits.max_key_bytes)
+                    && !push_err(
+                        &mut errors,
+                        ThemeError::InvalidTokenKey {
+                            key: truncate_snippet(key),
+                        },
+                    )
+                {
+                    return Err(errors);
+                }
+                if val > limits.max_metric_px
+                    && !push_err(
+                        &mut errors,
+                        ThemeError::MetricOutOfRange {
+                            key: truncate_snippet(key),
+                            value: val,
+                            max: limits.max_metric_px,
+                        },
+                    )
+                {
+                    return Err(errors);
+                }
             }
         }
-        for (key, stem) in &self.fonts {
-            if !is_valid_token_key(key, limits.max_key_bytes) {
-                errors.push(ThemeError::InvalidTokenKey { key: key.clone() });
-            }
-            if RelPath::parse(stem).is_err() {
-                errors.push(ThemeError::InvalidFontStem {
-                    key: key.clone(),
-                    stem: stem.clone(),
-                });
+        if fonts_ok {
+            for (key, stem) in &self.fonts {
+                if !is_valid_token_key(key, limits.max_key_bytes)
+                    && !push_err(
+                        &mut errors,
+                        ThemeError::InvalidTokenKey {
+                            key: truncate_snippet(key),
+                        },
+                    )
+                {
+                    return Err(errors);
+                }
+                if (stem.len() > limits.max_stem_bytes || RelPath::parse(stem).is_err())
+                    && !push_err(
+                        &mut errors,
+                        ThemeError::InvalidFontStem {
+                            key: truncate_snippet(key),
+                            stem: truncate_snippet(stem),
+                        },
+                    )
+                {
+                    return Err(errors);
+                }
             }
         }
 
@@ -366,6 +520,11 @@ pub(crate) fn is_valid_token_key(key: &str, max_bytes: usize) -> bool {
 
 /// Trust-zone-aware theme registry separating moddable game themes from the
 /// immutable trusted overlay theme.
+///
+/// Any `fonts` entries supplied on `trusted_overlay` are cleared on
+/// construction so [`UiTrustZone::TrustedOverlay`] screens can never be
+/// directed to pack-resolved font assets; trusted overlays must always render
+/// with built-in engine font handles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeRegistry {
     trusted_overlay: ThemeSpec,
@@ -376,8 +535,12 @@ pub struct ThemeRegistry {
 impl ThemeRegistry {
     /// Creates a registry with explicit immutable `trusted_overlay` and default
     /// `moddable` themes.
+    ///
+    /// Clears `trusted_overlay.fonts` so trusted overlays never resolve
+    /// pack-supplied font stems.
     #[must_use]
-    pub fn new(trusted_overlay: ThemeSpec, default_moddable: ThemeSpec) -> Self {
+    pub fn new(mut trusted_overlay: ThemeSpec, default_moddable: ThemeSpec) -> Self {
+        trusted_overlay.fonts.clear();
         Self {
             trusted_overlay,
             active_moddable: default_moddable.clone(),
@@ -417,5 +580,36 @@ impl ThemeRegistry {
             UiTrustZone::Moddable => &self.active_moddable,
             UiTrustZone::TrustedOverlay => &self.trusted_overlay,
         }
+    }
+
+    /// Resolves a font asset for [`UiTrustZone::Moddable`] against `content`
+    /// using `preferred_extensions` (e.g. `&["ttf", "otf"]`).
+    ///
+    /// Intentionally accepts no [`UiTrustZone`] argument: protected
+    /// [`UiTrustZone::TrustedOverlay`] UI must always use built-in engine font
+    /// handles so mods cannot substitute unreadable or spoofed typography.
+    #[must_use]
+    pub fn resolve_moddable_font_asset<'c>(
+        &self,
+        token: &str,
+        content: &'c Content,
+        preferred_extensions: &[&str],
+    ) -> Option<AssetFile<'c>> {
+        let stem = self.active_moddable.font(token)?;
+        let mut candidates = Vec::with_capacity(preferred_extensions.len());
+        for ext in preferred_extensions {
+            let ext = ext.trim_start_matches('.');
+            if ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                continue;
+            }
+            if let Ok(path) = RelPath::parse(&format!("{stem}.{ext}")) {
+                candidates.push(path);
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let refs: Vec<&RelPath> = candidates.iter().collect();
+        content.resolve_candidates(&refs)
     }
 }

@@ -81,6 +81,7 @@ fn presentation_and_cli_work_end_to_end_for_an_invented_game() {
             name: "Neon Skin".to_owned(),
             game_namespace: Some("starlight".to_owned()),
             base_id: Some(id("starlight-base")),
+            base_version_req: Some("^1.0.0".to_owned()),
             kind: PackKind::Overlay,
             schemas_rel_path: None,
             schema_mappings: vec![],

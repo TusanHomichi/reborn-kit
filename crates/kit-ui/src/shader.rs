@@ -1,5 +1,6 @@
-//! Validated pack `.wgsl` shader overrides with comment-aware static checks
-//! and fail-closed fallback to built-in shaders.
+//! Validated pack `.wgsl` shader overrides with WGSL-spec-compliant lexical
+//! scanning, delimiter & entry-point validation, and fail-closed fallback to
+//! built-in shaders.
 
 use kit_pack::manifest::PackId;
 use serde::{Deserialize, Serialize};
@@ -23,9 +24,9 @@ pub enum ShaderStage {
 pub struct ShaderLimits {
     /// Maximum source size in bytes.
     pub max_wgsl_bytes: usize,
-    /// Maximum line count.
+    /// Maximum line count (using WGSL Section 4.1 line breaks).
     pub max_lines: usize,
-    /// Whether `enable f16;` extension directives are permitted.
+    /// Whether `enable f16;` extension directives and `f16` tokens are permitted.
     pub allow_f16: bool,
 }
 
@@ -54,7 +55,7 @@ pub struct ShaderSlotSpec {
     pub builtin_wgsl: String,
 }
 
-/// Static validation failure on a pack-supplied `.wgsl` shader.
+/// Static or pipeline-compile failure on a pack-supplied `.wgsl` shader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ShaderError {
@@ -67,23 +68,30 @@ pub enum ShaderError {
         /// Allowed maximum.
         max: usize,
     },
-    /// Source was empty or contained NUL / unclosed block comment.
+    /// Source was empty, contained NUL, had an unclosed block comment, or had
+    /// unbalanced delimiters.
     MalformedSource {
         /// Diagnostic detail.
         reason: String,
     },
     /// Source used a construct forbidden for this [`ShaderStage`] (such as
-    /// `@compute`, `var<storage>`, or barriers).
+    /// `@compute`, `var<storage>`, `var<workgroup>`, atomics, or barriers).
     ForbiddenConstruct {
         /// Offending token/construct.
         construct: &'static str,
     },
-    /// Required stage attribute or entry-point function was missing.
+    /// Required stage attribute or complete entry-point function was missing.
     MissingEntryPoint {
         /// Expected stage attribute (e.g. `"@fragment"`).
         stage_attr: &'static str,
         /// Expected function name.
         entry_name: String,
+    },
+    /// Backend shader compilation (for example Naga/wgpu) failed after static
+    /// validation; reported via [`ShaderRegistry::mark_compile_failed`].
+    CompileFailed {
+        /// Backend compiler error message.
+        reason: String,
     },
     /// Target slot was not registered in [`ShaderRegistry`].
     UnknownSlot {
@@ -109,6 +117,9 @@ impl fmt::Display for ShaderError {
                 f,
                 "WGSL shader missing required {stage_attr} entry point `fn {entry_name}`"
             ),
+            Self::CompileFailed { reason } => {
+                write!(f, "WGSL shader failed backend compilation: {reason}")
+            }
             Self::UnknownSlot { slot_id } => write!(f, "unknown shader slot `{slot_id}`"),
         }
     }
@@ -116,15 +127,15 @@ impl fmt::Display for ShaderError {
 
 impl std::error::Error for ShaderError {}
 
-/// Diagnostic recorded when a mod shader override fails validation and falls
-/// back to the slot's built-in shader.
+/// Diagnostic recorded when a mod shader override fails validation or backend
+/// compilation and falls back to the slot's built-in shader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShaderDiagnostic {
     /// Target shader slot id.
     pub slot_id: String,
     /// Owning mod pack that supplied the rejected shader.
     pub owner: PackId,
-    /// Static validation errors explaining the fallback.
+    /// Validation or compile errors explaining the fallback.
     pub errors: Vec<ShaderError>,
 }
 
@@ -139,48 +150,99 @@ pub struct ResolvedShader<'a> {
     pub used_fallback: bool,
 }
 
-/// Strips WGSL `//` line comments and nested `/* ... */` block comments (WGSL
-/// supports nested block comments per spec), preserving newlines so line
-/// structure stays intact.
+/// WGSL Section 4.1 Line Breaks (matching Naga's lexer).
+const fn is_wgsl_line_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{000A}' // LF
+        | '\u{000B}' // VT
+        | '\u{000C}' // FF
+        | '\u{000D}' // CR
+        | '\u{0085}' // NEL
+        | '\u{2028}' // Line Separator
+        | '\u{2029}' // Paragraph Separator
+    )
+}
+
+/// WGSL Section 4.1 Blankspace (matching Naga's lexer).
+const fn is_wgsl_blankspace(ch: char) -> bool {
+    is_wgsl_line_break(ch)
+        || matches!(
+            ch,
+            '\u{0020}' // Space
+            | '\u{0009}' // Horizontal Tab
+            | '\u{200E}' // Left-to-Right Mark
+            | '\u{200F}' // Right-to-Left Mark
+        )
+}
+
+/// Counts lines using exact WGSL Section 4.1 line breaks (`\r\n` counts as a
+/// single line break; bare `\r`, VT, FF, NEL, LS, and PS each end a line).
+fn count_wgsl_lines(src: &str) -> usize {
+    if src.is_empty() {
+        return 0;
+    }
+    let mut lines = 1usize;
+    let mut chars = src.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if chars.peek().is_some() {
+                lines = lines.saturating_add(1);
+            }
+        } else if is_wgsl_line_break(ch) && chars.peek().is_some() {
+            lines = lines.saturating_add(1);
+        }
+    }
+    lines
+}
+
+/// Strips WGSL `//` line comments (terminated by ANY WGSL Section 4.1 line
+/// break) and nested `/* ... */` block comments, replacing comments with ASCII
+/// spaces/newlines so adjacent tokens never merge.
 fn strip_wgsl_comments(src: &str) -> Result<String, ShaderError> {
-    let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
-    let mut i = 0usize;
+    let mut chars = src.chars().peekable();
     let mut block_depth = 0usize;
 
-    while i < bytes.len() {
+    while let Some(ch) = chars.next() {
         if block_depth == 0 {
-            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
+            if ch == '/' {
+                match chars.peek() {
+                    Some('/') => {
+                        chars.next();
+                        out.push(' ');
+                        while let Some(&next) = chars.peek() {
+                            if is_wgsl_line_break(next) {
+                                break;
+                            }
+                            chars.next();
+                        }
+                        continue;
+                    }
+                    Some('*') => {
+                        chars.next();
+                        block_depth = 1;
+                        out.push(' ');
+                        continue;
+                    }
+                    _ => {}
                 }
-                continue;
             }
-            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                block_depth = 1;
-                out.push(' ');
-                i += 2;
-                continue;
-            }
-            let ch = src[i..].chars().next().expect("valid utf-8");
             out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                block_depth += 1;
-                i += 2;
-                continue;
+        } else if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            block_depth += 1;
+        } else if ch == '*' && chars.peek() == Some(&'/') {
+            chars.next();
+            block_depth -= 1;
+            if block_depth == 0 {
+                out.push(' ');
             }
-            if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'\n' {
-                out.push('\n');
-            }
-            i += 1;
+        } else if is_wgsl_line_break(ch) {
+            out.push('\n');
         }
     }
 
@@ -192,169 +254,244 @@ fn strip_wgsl_comments(src: &str) -> Result<String, ShaderError> {
     Ok(out)
 }
 
-fn contains_identifier_token(haystack: &str, ident: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let needle = ident.as_bytes();
-    if needle.is_empty() || needle.len() > bytes.len() {
-        return false;
-    }
-    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut pos = 0usize;
-    while let Some(rel) = haystack[pos..].find(ident) {
-        let start = pos + rel;
-        let end = start + needle.len();
-        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-        if left_ok && right_ok {
-            return true;
-        }
-        pos = start + 1;
-    }
-    false
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WgslToken<'a> {
+    At,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    LAngle,
+    RAngle,
+    Ident(&'a str),
+    Number(&'a str),
+    Punct(char),
 }
 
-fn has_attribute(stripped: &str, attr_name: &str) -> bool {
-    let bytes = stripped.as_bytes();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'@' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if stripped[j..].starts_with(attr_name) {
-                let end = j + attr_name.len();
-                if end == bytes.len() || !is_ident(bytes[end]) {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
+fn is_wgsl_ident_char(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
 }
 
-/// Checks whether a WGSL function `fn <name>(` is directly preceded by an
-/// attribute list containing `@<stage_attr>` (allowing additional `@...` or
-/// `@...(...)` attributes and whitespace between them).
-fn has_staged_entry_fn(stripped: &str, stage_attr: &str, fn_name: &str) -> bool {
-    let bytes = stripped.as_bytes();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut i = 0usize;
+/// Tokenizes comment-stripped WGSL source using exact WGSL Section 4.1
+/// blankspace rules.
+fn tokenize_wgsl(stripped: &str) -> Vec<WgslToken<'_>> {
+    let mut tokens = Vec::new();
+    let mut iter = stripped.char_indices().peekable();
 
-    while i < bytes.len() {
-        if bytes[i] != b'@' {
-            i += 1;
+    while let Some((idx, ch)) = iter.next() {
+        if is_wgsl_blankspace(ch) {
             continue;
         }
-
-        // Parse a contiguous run of attributes starting at `i`.
-        let mut cursor = i;
-        let mut saw_stage = false;
-        while cursor < bytes.len() {
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
+        match ch {
+            '@' => tokens.push(WgslToken::At),
+            '(' => tokens.push(WgslToken::LParen),
+            ')' => tokens.push(WgslToken::RParen),
+            '{' => tokens.push(WgslToken::LBrace),
+            '}' => tokens.push(WgslToken::RBrace),
+            '[' => tokens.push(WgslToken::LBracket),
+            ']' => tokens.push(WgslToken::RBracket),
+            '<' => tokens.push(WgslToken::LAngle),
+            '>' => tokens.push(WgslToken::RAngle),
+            c if c.is_ascii_digit() => {
+                let mut end = idx + c.len_utf8();
+                while let Some(&(next_idx, next_ch)) = iter.peek() {
+                    if next_ch.is_ascii_alphanumeric() || next_ch == '_' || next_ch == '.' {
+                        end = next_idx + next_ch.len_utf8();
+                        iter.next();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(WgslToken::Number(&stripped[idx..end]));
             }
-            if cursor >= bytes.len() || bytes[cursor] != b'@' {
+            c if is_wgsl_ident_char(c) => {
+                let mut end = idx + c.len_utf8();
+                while let Some(&(next_idx, next_ch)) = iter.peek() {
+                    if is_wgsl_ident_char(next_ch) {
+                        end = next_idx + next_ch.len_utf8();
+                        iter.next();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(WgslToken::Ident(&stripped[idx..end]));
+            }
+            other => tokens.push(WgslToken::Punct(other)),
+        }
+    }
+
+    tokens
+}
+
+fn check_balanced_delimiters(tokens: &[WgslToken<'_>]) -> Result<(), ShaderError> {
+    let mut stack: Vec<char> = Vec::new();
+    for &tok in tokens {
+        match tok {
+            WgslToken::LParen => stack.push('('),
+            WgslToken::LBrace => stack.push('{'),
+            WgslToken::LBracket => stack.push('['),
+            WgslToken::RParen | WgslToken::RBrace | WgslToken::RBracket => {
+                let (expected, closing) = match tok {
+                    WgslToken::RParen => ('(', ')'),
+                    WgslToken::RBrace => ('{', '}'),
+                    _ => ('[', ']'),
+                };
+                if stack.pop() != Some(expected) {
+                    return Err(ShaderError::MalformedSource {
+                        reason: format!("unmatched `{closing}` delimiter"),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(open) = stack.pop() {
+        return Err(ShaderError::MalformedSource {
+            reason: format!("unclosed `{open}` delimiter"),
+        });
+    }
+    Ok(())
+}
+
+fn has_attribute_tok(tokens: &[WgslToken<'_>], attr_name: &str) -> bool {
+    tokens
+        .windows(2)
+        .any(|w| matches!(w, [WgslToken::At, WgslToken::Ident(name)] if *name == attr_name))
+}
+
+fn contains_var_address_space_tok(tokens: &[WgslToken<'_>], space: &str) -> bool {
+    tokens.windows(3).any(|w| {
+        matches!(
+            w,
+            [
+                WgslToken::Ident("var"),
+                WgslToken::LAngle,
+                WgslToken::Ident(s)
+            ] if *s == space
+        )
+    })
+}
+
+fn contains_ident_tok(tokens: &[WgslToken<'_>], name: &str) -> bool {
+    tokens
+        .iter()
+        .any(|t| matches!(t, WgslToken::Ident(id) if *id == name))
+}
+
+fn contains_ident_prefix_tok(tokens: &[WgslToken<'_>], prefix: &str) -> bool {
+    tokens
+        .iter()
+        .any(|t| matches!(t, WgslToken::Ident(id) if id.starts_with(prefix)))
+}
+
+fn skip_balanced(
+    tokens: &[WgslToken<'_>],
+    start: usize,
+    open: WgslToken<'_>,
+    close: WgslToken<'_>,
+) -> Option<usize> {
+    if tokens.get(start) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut idx = start;
+    while idx < tokens.len() {
+        if tokens[idx] == open {
+            depth += 1;
+        } else if tokens[idx] == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx + 1);
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Verifies a top-level entry point exists with a contiguous attribute list
+/// containing `@<stage_attr>`, followed by `fn <fn_name>(<balanced>) ... { <balanced> }`.
+fn has_complete_staged_entry_fn(tokens: &[WgslToken<'_>], stage_attr: &str, fn_name: &str) -> bool {
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+
+    while i < tokens.len() {
+        match tokens[i] {
+            WgslToken::LBrace => {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            WgslToken::RBrace => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            WgslToken::At if brace_depth == 0 => {}
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+
+        // Parse contiguous attributes at module scope.
+        let mut cur = i;
+        let mut saw_stage = false;
+        while cur < tokens.len() && tokens[cur] == WgslToken::At {
+            cur += 1;
+            if let Some(WgslToken::Ident(attr)) = tokens.get(cur) {
+                if *attr == stage_attr {
+                    saw_stage = true;
+                }
+                cur += 1;
+                if tokens.get(cur) == Some(&WgslToken::LParen) {
+                    let Some(after_args) =
+                        skip_balanced(tokens, cur, WgslToken::LParen, WgslToken::RParen)
+                    else {
+                        return false;
+                    };
+                    cur = after_args;
+                }
+            } else {
                 break;
             }
-            cursor += 1;
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
-            }
-            let ident_start = cursor;
-            while cursor < bytes.len() && is_ident(bytes[cursor]) {
-                cursor += 1;
-            }
-            if &stripped[ident_start..cursor] == stage_attr {
-                saw_stage = true;
-            }
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
-            }
-            // Skip balanced attribute argument list `(...)` if present.
-            if cursor < bytes.len() && bytes[cursor] == b'(' {
-                let mut depth = 0usize;
-                while cursor < bytes.len() {
-                    if bytes[cursor] == b'(' {
-                        depth += 1;
-                    } else if bytes[cursor] == b')' {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            cursor += 1;
-                            break;
+        }
+
+        if saw_stage
+            && tokens.get(cur) == Some(&WgslToken::Ident("fn"))
+            && tokens.get(cur + 1) == Some(&WgslToken::Ident(fn_name))
+            && tokens.get(cur + 2) == Some(&WgslToken::LParen)
+            && let Some(mut sig_cur) =
+                skip_balanced(tokens, cur + 2, WgslToken::LParen, WgslToken::RParen)
+        {
+            // Advance past optional return type (`-> ...`) until `{` or `;`.
+            while sig_cur < tokens.len() {
+                match tokens[sig_cur] {
+                    WgslToken::LBrace => {
+                        if skip_balanced(tokens, sig_cur, WgslToken::LBrace, WgslToken::RBrace)
+                            .is_some()
+                        {
+                            return true;
                         }
+                        return false;
                     }
-                    cursor += 1;
+                    WgslToken::Punct(';') => break,
+                    _ => sig_cur += 1,
                 }
             }
         }
 
-        if saw_stage {
-            let rest = stripped[cursor..].trim_start();
-            if let Some(after_fn) = rest.strip_prefix("fn")
-                && after_fn
-                    .bytes()
-                    .next()
-                    .is_some_and(|b| b.is_ascii_whitespace())
-            {
-                let after_ws = after_fn.trim_start();
-                if let Some(after_name) = after_ws.strip_prefix(fn_name)
-                    && after_name.trim_start().starts_with('(')
-                {
-                    return true;
-                }
-            }
-        }
-
-        i = cursor.max(i + 1);
+        i = cur.max(i + 1);
     }
 
     false
 }
 
-fn contains_var_address_space(stripped: &str, space: &str) -> bool {
-    let mut rest = stripped;
-    while let Some(idx) = rest.find("var") {
-        let before_ok = idx == 0
-            || !(rest.as_bytes()[idx - 1].is_ascii_alphanumeric()
-                || rest.as_bytes()[idx - 1] == b'_');
-        let after = &rest[idx + 3..];
-        if before_ok {
-            let trimmed = after.trim_start();
-            if let Some(inside) = trimmed.strip_prefix('<') {
-                let inside_trimmed = inside.trim_start();
-                if inside_trimmed.starts_with(space)
-                    && inside_trimmed
-                        .as_bytes()
-                        .get(space.len())
-                        .is_none_or(|&b| !(b.is_ascii_alphanumeric() || b == b'_'))
-                {
-                    return true;
-                }
-            }
-        }
-        rest = &rest[idx + 3..];
-    }
-    false
-}
-
-fn contains_ident_prefix(haystack: &str, prefix: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut pos = 0usize;
-    while let Some(rel) = haystack[pos..].find(prefix) {
-        let start = pos + rel;
-        if start == 0 || !is_ident(bytes[start - 1]) {
-            return true;
-        }
-        pos = start + 1;
-    }
-    false
-}
-
-/// Statically validates pack-supplied WGSL `source` against `spec` and `limits`.
+/// Statically validates pack-supplied WGSL `source` against `spec` and `limits`
+/// using WGSL Section 4.1 line-break and blankspace rules, balanced delimiter
+/// checking, forbidden-construct rejection, and complete entry-point checks.
 ///
 /// # Errors
 ///
@@ -373,7 +510,7 @@ pub fn validate_wgsl_source(
         });
         return Err(errors);
     }
-    let lines = source.lines().count();
+    let lines = count_wgsl_lines(source);
     if lines > limits.max_lines {
         errors.push(ShaderError::LimitExceeded {
             limit: "line count",
@@ -381,7 +518,7 @@ pub fn validate_wgsl_source(
             max: limits.max_lines,
         });
     }
-    if source.trim().is_empty() {
+    if source.chars().all(is_wgsl_blankspace) {
         errors.push(ShaderError::MalformedSource {
             reason: "shader source is empty".to_owned(),
         });
@@ -401,28 +538,33 @@ pub fn validate_wgsl_source(
         }
     };
 
+    let tokens = tokenize_wgsl(&stripped);
+    if let Err(err) = check_balanced_delimiters(&tokens) {
+        errors.push(err);
+    }
+
     // Reject compute/storage/workgroup/atomic/barrier constructs across all render-only slots.
-    if has_attribute(&stripped, "compute") {
+    if has_attribute_tok(&tokens, "compute") {
         errors.push(ShaderError::ForbiddenConstruct {
             construct: "@compute",
         });
     }
-    if has_attribute(&stripped, "workgroup_size") {
+    if has_attribute_tok(&tokens, "workgroup_size") {
         errors.push(ShaderError::ForbiddenConstruct {
             construct: "@workgroup_size",
         });
     }
-    if contains_var_address_space(&stripped, "storage") {
+    if contains_var_address_space_tok(&tokens, "storage") {
         errors.push(ShaderError::ForbiddenConstruct {
             construct: "var<storage>",
         });
     }
-    if contains_var_address_space(&stripped, "workgroup") {
+    if contains_var_address_space_tok(&tokens, "workgroup") {
         errors.push(ShaderError::ForbiddenConstruct {
             construct: "var<workgroup>",
         });
     }
-    if contains_ident_prefix(&stripped, "texture_storage_") {
+    if contains_ident_prefix_tok(&tokens, "texture_storage_") {
         errors.push(ShaderError::ForbiddenConstruct {
             construct: "texture_storage_*",
         });
@@ -434,18 +576,18 @@ pub fn validate_wgsl_source(
         "textureBarrier",
         "workgroupUniformLoad",
     ] {
-        if contains_identifier_token(&stripped, forbidden) {
+        if contains_ident_tok(&tokens, forbidden) {
             errors.push(ShaderError::ForbiddenConstruct {
                 construct: forbidden,
             });
         }
     }
-    if !limits.allow_f16 && contains_identifier_token(&stripped, "f16") {
+    if !limits.allow_f16 && contains_ident_tok(&tokens, "f16") {
         errors.push(ShaderError::ForbiddenConstruct { construct: "f16" });
     }
 
-    // Require expected staged entry points for the slot's pipeline stage.
-    if !has_staged_entry_fn(&stripped, "fragment", &spec.fragment_entry) {
+    // Require complete top-level staged entry points for the slot's pipeline stage.
+    if !has_complete_staged_entry_fn(&tokens, "fragment", &spec.fragment_entry) {
         errors.push(ShaderError::MissingEntryPoint {
             stage_attr: "@fragment",
             entry_name: spec.fragment_entry.clone(),
@@ -453,7 +595,7 @@ pub fn validate_wgsl_source(
     }
     if spec.stage == ShaderStage::VertexAndFragment {
         let vert_name = spec.vertex_entry.as_deref().unwrap_or("vs_main");
-        if !has_staged_entry_fn(&stripped, "vertex", vert_name) {
+        if !has_complete_staged_entry_fn(&tokens, "vertex", vert_name) {
             errors.push(ShaderError::MissingEntryPoint {
                 stage_attr: "@vertex",
                 entry_name: vert_name.to_owned(),
@@ -504,10 +646,10 @@ impl ShaderRegistry {
 
     /// Validates and applies a mod shader override to `slot_id`.
     ///
-    /// On validation failure, retains the built-in fallback shader, records a
-    /// [`ShaderDiagnostic`], and returns `Ok(false)` (fail-closed fallback).
-    /// Returns `Err(ShaderError::UnknownSlot)` only when `slot_id` is not
-    /// registered.
+    /// On validation failure, clears any active override (reverting fail-closed
+    /// to the slot's built-in shader), records a [`ShaderDiagnostic`], and
+    /// returns `Ok(false)`. Returns `Err(ShaderError::UnknownSlot)` only when
+    /// `slot_id` is not registered.
     pub fn apply_override(
         &mut self,
         slot_id: &str,
@@ -539,6 +681,38 @@ impl ShaderRegistry {
         }
     }
 
+    /// Records a backend compilation failure (for example from Naga/wgpu) for
+    /// the active override on `slot_id`, reverting fail-closed to the built-in
+    /// shader and recording a [`ShaderDiagnostic`] attributing the failure to
+    /// the override's owning pack.
+    ///
+    /// Returns `Ok(true)` if an active mod override was reverted to fallback,
+    /// `Ok(false)` if the slot was already using its built-in shader, or
+    /// `Err(ShaderError::UnknownSlot)` if `slot_id` is not registered.
+    pub fn mark_compile_failed(
+        &mut self,
+        slot_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<bool, ShaderError> {
+        let Some(entry) = self.slots.get_mut(slot_id) else {
+            return Err(ShaderError::UnknownSlot {
+                slot_id: slot_id.to_owned(),
+            });
+        };
+        let Some((owner, _)) = entry.override_src.take() else {
+            return Ok(false);
+        };
+        entry.used_fallback = true;
+        self.diagnostics.push(ShaderDiagnostic {
+            slot_id: slot_id.to_owned(),
+            owner,
+            errors: vec![ShaderError::CompileFailed {
+                reason: reason.into(),
+            }],
+        });
+        Ok(true)
+    }
+
     /// Resolves the active WGSL source for `slot_id`.
     #[must_use]
     pub fn resolve(&self, slot_id: &str) -> Option<ResolvedShader<'_>> {
@@ -557,7 +731,8 @@ impl ShaderRegistry {
         }
     }
 
-    /// All fallback diagnostics recorded during override validation.
+    /// All fallback diagnostics recorded during override validation or backend
+    /// compilation failures.
     #[must_use]
     pub fn diagnostics(&self) -> &[ShaderDiagnostic] {
         &self.diagnostics

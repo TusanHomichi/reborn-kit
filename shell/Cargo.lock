@@ -3417,6 +3417,7 @@ version = "0.4.0"
 dependencies = [
  "kit-diag",
  "kit-pack",
+ "semver",
  "serde",
  "serde_json",
 ]

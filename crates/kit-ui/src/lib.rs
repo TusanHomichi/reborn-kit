@@ -12,7 +12,7 @@
 //!   rejecting compute/storage escapes in fragment slots) with fail-closed
 //!   fallback to built-in shaders and structured diagnostics.
 //! - [`audio_cues`]: logical audio cue routing tables with volume/pitch bounds
-//!   and priority-ordered [`kit_pack::Content::resolve_asset`] lookup.
+//!   and priority-ordered [`kit_pack::Content::resolve_candidates`] lookup.
 //! - [`cli`]: unified human-readable and JSON mod inspection, validation, and
 //!   starter-pack scaffolding built on [`kit_pack::PackCatalog`].
 

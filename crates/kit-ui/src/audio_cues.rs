@@ -1,7 +1,7 @@
 //! Logical audio cue routing tables with bounded gain/pitch parameters and
 //! deterministic [`kit_pack::Content::resolve_candidates`] lookup.
 
-use crate::theme::is_valid_token_key;
+use crate::theme::{is_valid_token_key, truncate_snippet};
 use kit_pack::loader::Content;
 use kit_pack::manifest::PackId;
 use kit_pack::source::RelPath;
@@ -32,10 +32,16 @@ pub struct AudioCueLimits {
     pub max_cues: usize,
     /// Maximum cue id length in bytes.
     pub max_id_bytes: usize,
+    /// Maximum asset stem length in bytes.
+    pub max_stem_bytes: usize,
     /// Maximum allowed volume percentage (`100` = unity gain).
     pub max_volume_pct: u16,
     /// Maximum absolute pitch shift in cents (`1200` = one octave).
     pub max_abs_pitch_cents: i16,
+    /// Maximum JSON input size in bytes for [`AudioCueTable::from_json_bounded`].
+    pub max_json_bytes: usize,
+    /// Maximum validation diagnostics collected before stopping early.
+    pub max_diagnostics: usize,
 }
 
 impl Default for AudioCueLimits {
@@ -43,8 +49,11 @@ impl Default for AudioCueLimits {
         Self {
             max_cues: 1024,
             max_id_bytes: 64,
+            max_stem_bytes: 256,
             max_volume_pct: 200,
             max_abs_pitch_cents: 1200,
+            max_json_bytes: 512 * 1024,
+            max_diagnostics: 64,
         }
     }
 }
@@ -53,6 +62,11 @@ impl Default for AudioCueLimits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AudioCueError {
+    /// Input JSON failed to deserialize or exceeded `max_json_bytes`.
+    InvalidJson {
+        /// Diagnostic detail.
+        reason: String,
+    },
     /// Cue count exceeded `AudioCueLimits::max_cues`.
     TooManyCues {
         /// Observed cue count.
@@ -62,19 +76,19 @@ pub enum AudioCueError {
     },
     /// Cue identifier was invalid.
     InvalidCueId {
-        /// Offending cue id.
+        /// Offending cue id (truncated).
         cue_id: String,
     },
-    /// Primary or fallback asset stem was not a valid pack-relative path.
+    /// Primary or fallback asset stem was overly long or not a valid pack-relative path.
     InvalidAssetStem {
-        /// Cue id.
+        /// Cue id (truncated).
         cue_id: String,
-        /// Rejected stem.
+        /// Rejected stem (truncated).
         stem: String,
     },
     /// Volume percentage exceeded `max_volume_pct`.
     VolumeOutOfRange {
-        /// Cue id.
+        /// Cue id (truncated).
         cue_id: String,
         /// Observed percentage.
         volume_pct: u16,
@@ -83,7 +97,7 @@ pub enum AudioCueError {
     },
     /// Pitch shift fell outside `[-max_abs_pitch_cents, +max_abs_pitch_cents]`.
     PitchOutOfRange {
-        /// Cue id.
+        /// Cue id (truncated).
         cue_id: String,
         /// Observed cents.
         pitch_cents: i16,
@@ -95,6 +109,7 @@ pub enum AudioCueError {
 impl fmt::Display for AudioCueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidJson { reason } => write!(f, "invalid audio cue JSON: {reason}"),
             Self::TooManyCues { found, max } => {
                 write!(f, "audio cue count ({found}) exceeds maximum of {max}")
             }
@@ -186,53 +201,117 @@ pub struct AudioCueTable {
 }
 
 impl AudioCueTable {
-    /// Validates every cue id, asset stem, volume, and pitch bound.
+    /// Parses a JSON byte slice bounded by `limits.max_json_bytes` and
+    /// validates the resulting [`AudioCueTable`] against `limits`.
     ///
     /// # Errors
     ///
-    /// Returns every [`AudioCueError`] found.
+    /// Returns [`AudioCueError`]s if input size, decoding, or validation fails.
+    pub fn from_json_bounded(
+        bytes: &[u8],
+        limits: &AudioCueLimits,
+    ) -> Result<Self, Vec<AudioCueError>> {
+        if bytes.len() > limits.max_json_bytes {
+            return Err(vec![AudioCueError::InvalidJson {
+                reason: format!(
+                    "audio cue JSON size ({} bytes) exceeds maximum of {} bytes",
+                    bytes.len(),
+                    limits.max_json_bytes
+                ),
+            }]);
+        }
+        let table: Self = serde_json::from_slice(bytes).map_err(|err| {
+            vec![AudioCueError::InvalidJson {
+                reason: truncate_snippet(&err.to_string()),
+            }]
+        })?;
+        table.validate(limits)?;
+        Ok(table)
+    }
+
+    /// Validates every cue id, asset stem, volume, and pitch bound. Oversized
+    /// tables return early without iterating every entry, and diagnostics are
+    /// capped at `limits.max_diagnostics`.
+    ///
+    /// # Errors
+    ///
+    /// Returns up to `limits.max_diagnostics` [`AudioCueError`]s found.
     pub fn validate(&self, limits: &AudioCueLimits) -> Result<(), Vec<AudioCueError>> {
-        let mut errors = Vec::new();
         if self.cues.len() > limits.max_cues {
-            errors.push(AudioCueError::TooManyCues {
+            return Err(vec![AudioCueError::TooManyCues {
                 found: self.cues.len(),
                 max: limits.max_cues,
-            });
+            }]);
         }
-        for (cue_id, spec) in &self.cues {
-            if !is_valid_token_key(cue_id, limits.max_id_bytes) {
-                errors.push(AudioCueError::InvalidCueId {
-                    cue_id: cue_id.clone(),
-                });
+
+        let cap = limits.max_diagnostics.max(1);
+        let mut errors = Vec::new();
+        let push_err = |errs: &mut Vec<AudioCueError>, err: AudioCueError| -> bool {
+            if errs.len() < cap {
+                errs.push(err);
             }
-            if RelPath::parse(&spec.asset_stem).is_err() {
-                errors.push(AudioCueError::InvalidAssetStem {
-                    cue_id: cue_id.clone(),
-                    stem: spec.asset_stem.clone(),
-                });
+            errs.len() < cap
+        };
+
+        for (cue_id, spec) in &self.cues {
+            if !is_valid_token_key(cue_id, limits.max_id_bytes)
+                && !push_err(
+                    &mut errors,
+                    AudioCueError::InvalidCueId {
+                        cue_id: truncate_snippet(cue_id),
+                    },
+                )
+            {
+                return Err(errors);
+            }
+            if (spec.asset_stem.len() > limits.max_stem_bytes
+                || RelPath::parse(&spec.asset_stem).is_err())
+                && !push_err(
+                    &mut errors,
+                    AudioCueError::InvalidAssetStem {
+                        cue_id: truncate_snippet(cue_id),
+                        stem: truncate_snippet(&spec.asset_stem),
+                    },
+                )
+            {
+                return Err(errors);
             }
             if let Some(fb) = &spec.fallback_stem
-                && RelPath::parse(fb).is_err()
+                && (fb.len() > limits.max_stem_bytes || RelPath::parse(fb).is_err())
+                && !push_err(
+                    &mut errors,
+                    AudioCueError::InvalidAssetStem {
+                        cue_id: truncate_snippet(cue_id),
+                        stem: truncate_snippet(fb),
+                    },
+                )
             {
-                errors.push(AudioCueError::InvalidAssetStem {
-                    cue_id: cue_id.clone(),
-                    stem: fb.clone(),
-                });
+                return Err(errors);
             }
-            if spec.volume_pct > limits.max_volume_pct {
-                errors.push(AudioCueError::VolumeOutOfRange {
-                    cue_id: cue_id.clone(),
-                    volume_pct: spec.volume_pct,
-                    max: limits.max_volume_pct,
-                });
+            if spec.volume_pct > limits.max_volume_pct
+                && !push_err(
+                    &mut errors,
+                    AudioCueError::VolumeOutOfRange {
+                        cue_id: truncate_snippet(cue_id),
+                        volume_pct: spec.volume_pct,
+                        max: limits.max_volume_pct,
+                    },
+                )
+            {
+                return Err(errors);
             }
             let abs_pitch = i32::from(spec.pitch_cents).unsigned_abs();
-            if abs_pitch > i32::from(limits.max_abs_pitch_cents).unsigned_abs() {
-                errors.push(AudioCueError::PitchOutOfRange {
-                    cue_id: cue_id.clone(),
-                    pitch_cents: spec.pitch_cents,
-                    max_abs: limits.max_abs_pitch_cents,
-                });
+            if abs_pitch > i32::from(limits.max_abs_pitch_cents).unsigned_abs()
+                && !push_err(
+                    &mut errors,
+                    AudioCueError::PitchOutOfRange {
+                        cue_id: truncate_snippet(cue_id),
+                        pitch_cents: spec.pitch_cents,
+                        max_abs: limits.max_abs_pitch_cents,
+                    },
+                )
+            {
+                return Err(errors);
             }
         }
         if errors.is_empty() {
