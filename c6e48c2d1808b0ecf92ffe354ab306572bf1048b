@@ -1,0 +1,79 @@
+{
+  "conary": "note v1",
+  "change": "2e4zvew31psmycrk4vyh3fdrnd",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "reborn-kit"
+  },
+  "pr": 56,
+  "url": "https://github.com/TusanHomichi/reborn-kit/pull/56",
+  "summary": "runtime, script: add deterministic hook, provider, command, and coroutine crates",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "cb9b44a650b6517ad62dbdde7175e6d9063b878d74b7dd2eceb6ad10e4a42713",
+    "before": "19c0aef395d3282b63b9834096ef117376588d16",
+    "after": "c6e48c2d1808b0ecf92ffe354ab306572bf1048b",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1798454895000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "rust-root",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52278493403/job/161672695131"
+    },
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52278493403/job/161672611257"
+    },
+    {
+      "kind": "ci",
+      "check": "links",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52278493403/job/161672610719"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52278492619/job/161672607498"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#56)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52278492619"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#56)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52278492619"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#56)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52278492619"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#56)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52278492619"
+    }
+  ]
+}
