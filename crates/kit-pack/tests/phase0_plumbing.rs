@@ -649,3 +649,151 @@ fn catalog_rejects_stale_untrusted_root_plans_keeps_tc_candidate_and_preserves_a
         Some(archive_path.as_path())
     );
 }
+
+#[test]
+fn open_dirs_handles_total_conversion_order_multiple_tcs_and_selectable_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("base");
+    let sandbox = tmp.path().join("sandbox");
+    let tc1 = tmp.path().join("tc1");
+    let tc2 = tmp.path().join("tc2");
+    for (dir, id, kind) in [
+        (&base, "base", "base"),
+        (&sandbox, "sandbox", "sandbox"),
+        (&tc1, "tc1", "total_conversion"),
+        (&tc2, "tc2", "total_conversion"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("mod.json"), manifest(id, kind, "")).unwrap();
+        fs::write(dir.join("meta.json"), "{}").unwrap();
+    }
+
+    // Both orders `[sandbox, tc1]` and `[tc1, sandbox]` resolve ready with tc1 replacing sandbox.
+    for order in [[&sandbox, &tc1], [&tc1, &sandbox]] {
+        let mut cat = PackCatalog::<TestExt>::open_dirs(order).unwrap();
+        let plan = cat.plan_in_order(&[]);
+        assert_eq!(plan.status, PlanStatus::Ready, "{plan:?}");
+        assert_eq!(
+            plan.load_order,
+            vec![PackId::new("tc1").unwrap()],
+            "{plan:?}"
+        );
+        assert!(
+            cat.load_plan(&minimal_spec(), &plan, &LoadOptions::default())
+                .is_ok()
+        );
+    }
+
+    // Standalone total conversion resolves ready.
+    let mut standalone = PackCatalog::<TestExt>::open_dirs([&tc1]).unwrap();
+    let plan = standalone.plan_in_order(&[]);
+    assert_eq!(plan.status, PlanStatus::Ready);
+    assert!(
+        standalone
+            .load_plan(&minimal_spec(), &plan, &LoadOptions::default())
+            .is_ok()
+    );
+
+    // Two distinct total conversions are blocked with MultipleTotalConversions.
+    let two_tcs = PackCatalog::<TestExt>::open_dirs([&tc1, &tc2]).unwrap();
+    let plan = two_tcs.plan_in_order(&[]);
+    assert_eq!(plan.status, PlanStatus::Blocked);
+    assert!(
+        plan.errors.iter().any(|e| matches!(
+            e,
+            kit_pack::resolver::PlanError::MultipleTotalConversions { .. }
+        )),
+        "expected MultipleTotalConversions, got {plan:?}"
+    );
+
+    // Explicit `open_dirs([sandbox, base])` allows selecting either via `plan`,
+    // while `plan_in_order` treats `sandbox` as the first root and refuses `base`.
+    let both_roots = PackCatalog::<TestExt>::open_dirs([&sandbox, &base]).unwrap();
+    let select_base = both_roots.plan(&[], Some(&PackId::new("base").unwrap()), &[]);
+    assert_eq!(select_base.status, PlanStatus::Ready);
+    assert_eq!(select_base.root, Some(PackId::new("base").unwrap()));
+    let in_order = both_roots.plan_in_order(&[]);
+    assert_eq!(in_order.status, PlanStatus::Blocked);
+    assert_eq!(in_order.root, Some(PackId::new("sandbox").unwrap()));
+}
+
+#[test]
+fn stale_ready_plan_rejects_changed_dependencies_ordering_and_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("base");
+    let mods = tmp.path().join("mods");
+    let mod_a = mods.join("mod-a");
+    let mod_b = mods.join("mod-b");
+    fs::create_dir_all(&base).unwrap();
+    fs::create_dir_all(&mod_a).unwrap();
+    fs::create_dir_all(&mod_b).unwrap();
+    fs::write(base.join("mod.json"), manifest("base", "base", "")).unwrap();
+    fs::write(base.join("meta.json"), "{}").unwrap();
+    fs::write(mod_a.join("mod.json"), manifest("mod-a", "overlay", "")).unwrap();
+    fs::write(mod_b.join("mod.json"), manifest("mod-b", "overlay", "")).unwrap();
+
+    let cat1 = PackCatalog::<TestExt>::scan_with_roots(
+        &[ScanPath::Pack(base.clone())],
+        &[ScanPath::Folder(mods.clone())],
+        &[],
+    );
+    let ready_plan = cat1.plan(
+        &[],
+        None,
+        &[
+            ModEntry {
+                id: PackId::new("mod-a").unwrap(),
+                enabled: true,
+            },
+            ModEntry {
+                id: PackId::new("mod-b").unwrap(),
+                enabled: true,
+            },
+        ],
+    );
+    assert_eq!(ready_plan.status, PlanStatus::Ready);
+
+    // 1. mod-b now requires an absent dependency -> stale plan rejected.
+    fs::write(
+        mod_b.join("mod.json"),
+        manifest("mod-b", "overlay", r#","requires":{"missing":"^1.0"}"#),
+    )
+    .unwrap();
+    let mut cat_missing = PackCatalog::<TestExt>::scan_with_roots(
+        &[ScanPath::Pack(base.clone())],
+        &[ScanPath::Folder(mods.clone())],
+        &[],
+    );
+    assert!(cat_missing.packs_for_plan(&ready_plan).is_none());
+    assert!(
+        cat_missing
+            .load_plan(&minimal_spec(), &ready_plan, &LoadOptions::default())
+            .is_err()
+    );
+
+    // 2. mod-b now conflicts with mod-a -> stale plan rejected.
+    fs::write(
+        mod_b.join("mod.json"),
+        manifest("mod-b", "overlay", r#","conflicts":{"mod-a":"*"}"#),
+    )
+    .unwrap();
+    let cat_conflict = PackCatalog::<TestExt>::scan_with_roots(
+        &[ScanPath::Pack(base.clone())],
+        &[ScanPath::Folder(mods.clone())],
+        &[],
+    );
+    assert!(cat_conflict.packs_for_plan(&ready_plan).is_none());
+
+    // 3. mod-b now declares load_before mod-a (violating [base, mod-a, mod-b]) -> rejected.
+    fs::write(
+        mod_b.join("mod.json"),
+        manifest("mod-b", "overlay", r#","load_before":["mod-a"]"#),
+    )
+    .unwrap();
+    let cat_order = PackCatalog::<TestExt>::scan_with_roots(
+        &[ScanPath::Pack(base)],
+        &[ScanPath::Folder(mods)],
+        &[],
+    );
+    assert!(cat_order.packs_for_plan(&ready_plan).is_none());
+}

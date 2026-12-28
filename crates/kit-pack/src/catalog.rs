@@ -19,7 +19,7 @@ use crate::resolver::{
 };
 use crate::source::{ContainerFormat, DirectorySource};
 use kit_diag::SourceMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -265,6 +265,11 @@ impl<Ext: GameExt> PackCatalog<Ext> {
     /// `--pack` arguments), deduplicating canonical paths. Every directory must
     /// hold a valid `mod.json`.
     ///
+    /// Selectable root kinds (`base` and `sandbox`) are marked as trusted
+    /// roots; `total_conversion` and `overlay` packs remain mod candidates so
+    /// explicit lists containing a total conversion in any position or multiple
+    /// total conversions obey the resolver's exact total-conversion rules.
+    ///
     /// # Errors
     ///
     /// The first directory whose `mod.json` fails to open or validate, paired
@@ -277,7 +282,6 @@ impl<Ext: GameExt> PackCatalog<Ext> {
         let mut sources = SourceMap::new();
         let mut found = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut have_root = false;
         for dir in dirs {
             let dir = dir.as_ref();
             if !seen.insert(canonical_or_owned(dir)) {
@@ -285,10 +289,7 @@ impl<Ext: GameExt> PackCatalog<Ext> {
             }
             let pack = open_pack::<Ext>(Arc::new(DirectorySource::new(dir)), &mut sources)
                 .map_err(|err| (dir.to_path_buf(), err))?;
-            let trusted = !have_root && pack.manifest.kind.is_root();
-            if trusted {
-                have_root = true;
-            }
+            let trusted = matches!(pack.manifest.kind, PackKind::Base | PackKind::Sandbox);
             found.push(found_from_open(pack, trusted));
         }
         Ok(Self {
@@ -406,12 +407,18 @@ impl<Ext: GameExt> PackCatalog<Ext> {
         )
     }
 
-    /// Resolves packs in explicit order (as from `--pack` flags): the trusted
-    /// root loads first, and every remaining pack is treated as an enabled
+    /// Resolves packs in explicit order (as from `--pack` flags): the fixed
+    /// root (if opened with [`Self::open_with_fixed_root`]) or the first
+    /// trusted selectable root (`base` or `sandbox`) in supplied order loads
+    /// as the default root, and every remaining pack is treated as an enabled
     /// entry in the order supplied.
     #[must_use]
     pub fn plan_in_order(&self, reserved_roots: &[ModInfo]) -> ResolvedPlan {
-        let default_root = self.default_root(None);
+        let default_root = if self.fixed_root.is_some() {
+            self.default_root(None)
+        } else {
+            self.found.iter().find(|f| f.trusted_root)
+        };
         let mods: Vec<&FoundPack<Ext>> = self
             .found
             .iter()
@@ -586,5 +593,46 @@ fn resolve_packs_for_plan<'a, Ext>(
         }
         packs.push(&entry.pack);
     }
+
+    // Revalidate every manifest relation across the resolved load order so a
+    // stale ready plan from an earlier catalog cannot bypass newly introduced
+    // missing dependencies, version mismatches, ordering constraints, or conflicts.
+    let positions: BTreeMap<&PackId, (usize, &OpenPack<Ext>)> = packs
+        .iter()
+        .enumerate()
+        .map(|(idx, pack)| (&pack.manifest.id, (idx, *pack)))
+        .collect();
+    for (idx, pack) in packs.iter().enumerate() {
+        let rel = &pack.manifest.relations;
+        for (dep_id, req) in &rel.requires {
+            let &(dep_idx, dep_pack) = positions.get(dep_id)?;
+            if dep_idx >= idx || !req.matches(&dep_pack.manifest.version) {
+                return None;
+            }
+        }
+        for other_id in &rel.load_after {
+            if let Some(&(other_idx, _)) = positions.get(other_id)
+                && other_idx >= idx
+            {
+                return None;
+            }
+        }
+        for other_id in &rel.load_before {
+            if let Some(&(other_idx, _)) = positions.get(other_id)
+                && idx >= other_idx
+            {
+                return None;
+            }
+        }
+        for (other_id, req) in &rel.conflicts {
+            if let Some(&(_, other_pack)) = positions.get(other_id)
+                && other_id != &pack.manifest.id
+                && req.matches(&other_pack.manifest.version)
+            {
+                return None;
+            }
+        }
+    }
+
     Some(packs)
 }
