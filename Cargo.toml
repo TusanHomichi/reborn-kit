@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/kit-diag",
+  "crates/kit-expr",
   "crates/kit-io",
   "crates/kit-oracle",
   "crates/kit-pack",
@@ -27,6 +28,7 @@ name = "reborn-kit"
 
 [workspace.dependencies]
 kit-diag = { path = "crates/kit-diag" }
+kit-expr = { path = "crates/kit-expr" }
 kit-io = { path = "crates/kit-io" }
 kit-oracle = { path = "crates/kit-oracle" }
 kit-pack = { path = "crates/kit-pack" }
