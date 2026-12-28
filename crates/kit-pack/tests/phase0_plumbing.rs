@@ -797,3 +797,70 @@ fn stale_ready_plan_rejects_changed_dependencies_ordering_and_conflicts() {
     );
     assert!(cat_order.packs_for_plan(&ready_plan).is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn non_regular_files_in_packs_and_mods_never_block_discovery_or_fingerprinting() {
+    use kit_pack::report::KitPackErrorKind;
+    use kit_pack::source::SourceErrorKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("base");
+    let mods = tmp.path().join("mods");
+    fs::create_dir_all(base.join("assets")).unwrap();
+    fs::create_dir_all(&mods).unwrap();
+
+    fs::write(base.join("mod.json"), manifest("base", "base", "")).unwrap();
+    fs::write(base.join("meta.json"), "{}").unwrap();
+    let asset = base.join("assets/sprite.bin");
+    fs::write(&asset, b"real-bytes").unwrap();
+
+    // 1. A FIFO directly in `mods/` is rejected as Invalid(NotRegularFile) without blocking.
+    let mod_fifo = mods.join("rogue.zip");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&mod_fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut cat = PackCatalog::<TestExt>::scan_with_roots(
+        &[ScanPath::Pack(base.clone())],
+        &[ScanPath::Folder(mods.clone())],
+        &[],
+    );
+    assert_eq!(cat.invalid().len(), 1);
+    assert!(matches!(
+        cat.invalid()[0].error.kind.as_ref(),
+        KitPackErrorKind::Source(src) if matches!(src.kind, SourceErrorKind::NotRegularFile)
+    ));
+
+    // 2. Mount the valid base pack, then swap the regular asset for a FIFO
+    //    before fingerprinting: `stack_fingerprint` must return NotRegularFile
+    //    instead of blocking indefinitely.
+    let plan = cat.plan(&[], None, &[]);
+    assert_eq!(plan.status, PlanStatus::Ready);
+    let content = cat
+        .load_plan(&minimal_spec(), &plan, &LoadOptions::default())
+        .unwrap();
+    fs::remove_file(&asset).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&asset)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let fp_err = content
+        .stack_fingerprint()
+        .expect_err("FIFO asset must fail fingerprinting without blocking");
+    assert!(matches!(fp_err.kind, SourceErrorKind::NotRegularFile));
+
+    // 3. Re-scanning a pack containing that FIFO fails discovery cleanly with NotRegularFile.
+    let (_, open_err) = PackCatalog::<TestExt>::open_dirs(&[base])
+        .expect_err("open_dirs must reject a pack containing a FIFO");
+    assert!(matches!(
+        open_err.kind.as_ref(),
+        KitPackErrorKind::Source(src) if matches!(src.kind, SourceErrorKind::NotRegularFile)
+    ));
+}

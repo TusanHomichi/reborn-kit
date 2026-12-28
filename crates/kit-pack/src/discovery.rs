@@ -391,6 +391,18 @@ fn candidate<Ext: GameExt>(
         }
         return entry;
     }
+    if !metadata.is_file() {
+        return DiscoveryEntry::Invalid {
+            label: label.clone(),
+            id: None,
+            error: KitPackErrorKind::Source(SourceError {
+                source_label: label,
+                path: None,
+                kind: SourceErrorKind::NotRegularFile,
+            })
+            .into(),
+        };
+    }
     match containers.iter().find(|c| c.claims(&file_name(path))) {
         Some(format) => match format.open(path) {
             Ok(source) => entry_for(Arc::from(source), Some(path.to_path_buf()), label, sources),
