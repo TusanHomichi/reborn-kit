@@ -13,13 +13,21 @@
 use crate::manifest::{GameExt, LEGACY_MANIFEST_FILES, MANIFEST_FILE, PackId, PackManifest};
 use crate::report::{KitPackError, KitPackErrorKind};
 use crate::source::{
-    ContainerFormat, DirectorySource, PackSource, SourceError, SourceErrorKind, read_json,
+    ContainerFormat, DirectorySource, PackSource, SourceError, SourceErrorKind, read_json_hashed,
 };
 use kit_diag::{FileId, JsonNode, SourceMap};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Internal metadata retained alongside an opened pack (boxed so
+/// `OpenPack` and `DiscoveryEntry` stay compact).
+#[derive(Debug)]
+pub(crate) struct OpenPackMeta {
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) discovery_path: Option<PathBuf>,
+}
 
 /// A pack whose `mod.json` decoded and validated.
 pub struct OpenPack<Ext> {
@@ -30,6 +38,20 @@ pub struct OpenPack<Ext> {
     pub source: Arc<dyn PackSource>,
     /// The parsed `mod.json` in the source map.
     pub manifest_file: FileId,
+    /// Manifest raw digest and lossless discovery path.
+    pub(crate) meta: Box<OpenPackMeta>,
+}
+
+impl<Ext> OpenPack<Ext> {
+    /// Lossless filesystem path of this pack (from discovery or its directory
+    /// source), if it came from disk.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.meta
+            .discovery_path
+            .as_deref()
+            .or_else(|| self.source.path())
+    }
 }
 
 impl<Ext: std::fmt::Debug> std::fmt::Debug for OpenPack<Ext> {
@@ -102,12 +124,13 @@ pub fn open_pack<Ext: GameExt>(
     source: Arc<dyn PackSource>,
     sources: &mut SourceMap,
 ) -> Result<OpenPack<Ext>, KitPackError> {
-    open_claiming(source, sources).map_err(|(error, _)| error)
+    open_claiming(source, None, sources).map_err(|(error, _)| error)
 }
 
 /// [`open_pack`], with the id a failed `mod.json` claims.
 fn open_claiming<Ext: GameExt>(
     source: Arc<dyn PackSource>,
+    discovery_path: Option<PathBuf>,
     sources: &mut SourceMap,
 ) -> Result<OpenPack<Ext>, (KitPackError, Option<PackId>)> {
     let files = source
@@ -125,7 +148,7 @@ fn open_claiming<Ext: GameExt>(
     let Some(manifest_path) = files.iter().find(|f| f.as_str() == MANIFEST_FILE) else {
         return Err((KitPackErrorKind::MissingManifest.into(), None));
     };
-    let (file, node) = read_json(sources, source.as_ref(), manifest_path)
+    let (file, node, manifest_sha256) = read_json_hashed(sources, source.as_ref(), manifest_path)
         .map_err(|e| (KitPackError::file(e), None))?;
     let manifest =
         PackManifest::<Ext>::from_node(file, &node).map_err(|e| (e, claimed_id(&node)))?;
@@ -133,6 +156,10 @@ fn open_claiming<Ext: GameExt>(
         manifest,
         source,
         manifest_file: file,
+        meta: Box::new(OpenPackMeta {
+            manifest_sha256,
+            discovery_path,
+        }),
     })
 }
 
@@ -348,7 +375,12 @@ fn candidate<Ext: GameExt>(
                 Ok(true) => {}
             }
         }
-        let entry = entry_for(Arc::new(DirectorySource::new(path)), label.clone(), sources);
+        let entry = entry_for(
+            Arc::new(DirectorySource::new(path)),
+            Some(path.to_path_buf()),
+            label.clone(),
+            sources,
+        );
         // A scanned folder passed has_descriptor. Losing the descriptor
         // before the source lists its files is also an incomplete scan.
         if !named
@@ -361,7 +393,7 @@ fn candidate<Ext: GameExt>(
     }
     match containers.iter().find(|c| c.claims(&file_name(path))) {
         Some(format) => match format.open(path) {
-            Ok(source) => entry_for(Arc::from(source), label, sources),
+            Ok(source) => entry_for(Arc::from(source), Some(path.to_path_buf()), label, sources),
             Err(e) => DiscoveryEntry::Invalid {
                 label,
                 id: None,
@@ -377,10 +409,11 @@ fn candidate<Ext: GameExt>(
 
 fn entry_for<Ext: GameExt>(
     source: Arc<dyn PackSource>,
+    discovery_path: Option<PathBuf>,
     label: String,
     sources: &mut SourceMap,
 ) -> DiscoveryEntry<Ext> {
-    match open_claiming(source, sources) {
+    match open_claiming(source, discovery_path, sources) {
         Ok(pack) => DiscoveryEntry::Pack(pack),
         Err((error, id)) => DiscoveryEntry::Invalid { label, id, error },
     }

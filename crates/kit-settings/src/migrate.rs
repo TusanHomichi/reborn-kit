@@ -132,10 +132,12 @@ impl MigrationScan {
         }
     }
 
-    /// Discovered pack context.
+    /// Discovered packs (read-only inspection; pass `&scan` or `scan.input()`
+    /// to [`crate::Store::open`] or [`crate::load`] so incomplete-scan locks
+    /// are always preserved).
     #[must_use]
-    pub const fn context(&self) -> &MigrationContext {
-        &self.context
+    pub fn packs(&self) -> &[KnownPack] {
+        &self.context.packs
     }
 
     /// Reason the scan is incomplete, if any.
@@ -145,13 +147,19 @@ impl MigrationScan {
     }
 
     /// Borrows this scan as a [`MigrationInput`] for [`crate::Store::open`] or
-    /// [`crate::load`].
+    /// [`crate::load`], always preserving any incomplete-scan gap.
     #[must_use]
     pub fn input(&self) -> MigrationInput<'_> {
         match &self.gap {
             Some(reason) => self.context.incomplete(reason.clone()),
             None => (&self.context).into(),
         }
+    }
+}
+
+impl<'a> From<&'a MigrationScan> for MigrationInput<'a> {
+    fn from(scan: &'a MigrationScan) -> Self {
+        scan.input()
     }
 }
 

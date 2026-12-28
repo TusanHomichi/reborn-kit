@@ -332,10 +332,22 @@ pub fn read_json(
     source: &dyn PackSource,
     path: &RelPath,
 ) -> Result<(FileId, JsonNode), FileError> {
+    read_json_hashed(sources, source, path).map(|(file, node, _)| (file, node))
+}
+
+/// As [`read_json`], additionally returning the SHA-256 digest of the exact raw
+/// source bytes prior to UTF-8 BOM stripping or `SourceMap` text storage.
+pub(crate) fn read_json_hashed(
+    sources: &mut SourceMap,
+    source: &dyn PackSource,
+    path: &RelPath,
+) -> Result<(FileId, JsonNode, [u8; 32]), FileError> {
     let bytes = source.read(path).map_err(FileError::Source)?;
-    sources
+    let digest = crate::loader::fingerprint::sha256_bytes(&bytes);
+    let (file, node) = sources
         .parse(source.label(), path.as_str(), bytes)
-        .map_err(|(file, e)| FileError::Syntax(file, e))
+        .map_err(|(file, e)| FileError::Syntax(file, e))?;
+    Ok((file, node, digest))
 }
 
 /// A file that could not be read or parsed.

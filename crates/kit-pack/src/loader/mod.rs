@@ -15,7 +15,7 @@ mod assets;
 mod budget;
 mod checks;
 pub(crate) mod doc;
-mod fingerprint;
+pub(crate) mod fingerprint;
 pub(crate) mod locate;
 mod mount;
 mod precheck;
@@ -42,7 +42,7 @@ use crate::manifest::{GameExt, PackId, PackKind};
 use crate::node::Node;
 use crate::provenance::{Conflict, Ledger, Off, Policy};
 use crate::report::{KitPackError, KitPackErrorKind, Report};
-use crate::source::{PackSource, RelPath, read_json};
+use crate::source::{PackSource, RelPath, read_json_hashed};
 use crate::ty::{Ty, named_tables};
 use crate::wire::encode;
 use doc::{BaseData, ComposeCx, DocComposed, DocState};
@@ -401,11 +401,13 @@ impl Content {
         let mut state = state.clone();
         let mut errors = Vec::new();
         let layer0 = &self.layers[0];
+        let mut base_digests: Vec<(RelPath, [u8; 32])> = Vec::new();
         for base in state.base.values_mut().filter(|b| b.is_unread()) {
-            match read_json(sources, layer0.source.as_ref(), &base.path) {
-                Ok((file, node)) => {
+            match read_json_hashed(sources, layer0.source.as_ref(), &base.path) {
+                Ok((file, node, digest)) => {
                     base.file = Some(file);
                     base.data = BaseData::Value(node.to_value());
+                    base_digests.push((base.path.clone(), digest));
                 }
                 Err(e) => errors.push(KitPackError::file(e).in_pack(&layer0.id)),
             }
@@ -465,33 +467,18 @@ impl Content {
         if !errors.is_empty() {
             return Err(Report { errors });
         }
+        for (path, digest) in base_digests {
+            self.accepted_digests.insert((0, path), digest);
+        }
         if purpose == Composition::ValidateLazy {
             // Only keep the verified input. doc() will publish the tree,
             // provenance and conflicts together on first access, and a
             // reload before that point must still report Pending.
             for base in state.base.values_mut() {
-                if let Some(file_id) = base.file
-                    && let Some(src) = sources.file(file_id)
-                {
-                    self.accepted_digests.insert(
-                        (0, base.path.clone()),
-                        fingerprint::sha256_bytes(src.text.as_bytes()),
-                    );
-                }
                 base.compact();
             }
             self.docs.insert(name.to_owned(), state);
             return Ok(());
-        }
-        for base in state.base.values() {
-            if let Some(file_id) = base.file
-                && let Some(src) = sources.file(file_id)
-            {
-                self.accepted_digests.insert(
-                    (0, base.path.clone()),
-                    fingerprint::sha256_bytes(src.text.as_bytes()),
-                );
-            }
         }
         let compact = self.spec.is_compact(&state.spec);
         state.budget_changes = changes;

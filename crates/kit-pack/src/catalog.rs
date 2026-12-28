@@ -76,7 +76,7 @@ fn canonical_or_owned(path: &Path) -> PathBuf {
 }
 
 fn found_from_open<Ext>(pack: OpenPack<Ext>, trusted_root: bool) -> FoundPack<Ext> {
-    let path = pack.source.path().map(Path::to_path_buf);
+    let path = pack.path().map(Path::to_path_buf);
     let label = pack.source.label().to_owned();
     FoundPack {
         path,
@@ -147,10 +147,13 @@ impl<Ext: GameExt> PackCatalog<Ext> {
         for entry in discover::<Ext>(root_places, containers, &mut sources) {
             match entry {
                 DiscoveryEntry::Pack(pack) => {
-                    if let Some(p) = pack.source.path() {
+                    if let Some(p) = pack.path() {
                         seen_paths.insert(canonical_or_owned(p));
                     }
-                    let trusted = pack.manifest.kind.is_root();
+                    // Selectable-root discovery trusts only built-in root kinds
+                    // (`base`/`sandbox`); a `total_conversion` stays a mod
+                    // candidate so it starts disabled until enabled.
+                    let trusted = matches!(pack.manifest.kind, PackKind::Base | PackKind::Sandbox);
                     found.push(found_from_open(pack, trusted));
                 }
                 DiscoveryEntry::Invalid { label, id, error } => {
@@ -169,7 +172,7 @@ impl<Ext: GameExt> PackCatalog<Ext> {
         for entry in discover::<Ext>(mod_places, containers, &mut sources) {
             match entry {
                 DiscoveryEntry::Pack(pack) => {
-                    if let Some(p) = pack.source.path()
+                    if let Some(p) = pack.path()
                         && !seen_paths.insert(canonical_or_owned(p))
                     {
                         continue;
@@ -229,7 +232,7 @@ impl<Ext: GameExt> PackCatalog<Ext> {
         for entry in discover::<Ext>(mod_places, containers, &mut sources) {
             match entry {
                 DiscoveryEntry::Pack(pack) => {
-                    if let Some(p) = pack.source.path()
+                    if let Some(p) = pack.path()
                         && !seen_paths.insert(canonical_or_owned(p))
                     {
                         continue;
@@ -436,7 +439,7 @@ impl<Ext: GameExt> PackCatalog<Ext> {
     /// missing/ambiguous pack ids, or has an incompatible root/overlay layout.
     #[must_use]
     pub fn packs_for_plan(&self, plan: &ResolvedPlan) -> Option<Vec<&OpenPack<Ext>>> {
-        resolve_packs_for_plan(&self.found, plan)
+        resolve_packs_for_plan(&self.found, self.fixed_root.as_ref(), plan)
     }
 
     /// Mounts a [`PlanStatus::Ready`] plan using this catalog's own
@@ -452,7 +455,8 @@ impl<Ext: GameExt> PackCatalog<Ext> {
         plan: &ResolvedPlan,
         options: &LoadOptions,
     ) -> Result<Content, Report> {
-        let Some(packs) = resolve_packs_for_plan(&self.found, plan) else {
+        let Some(packs) = resolve_packs_for_plan(&self.found, self.fixed_root.as_ref(), plan)
+        else {
             return Err(Report {
                 errors: vec![KitPackError::from(KitPackErrorKind::BadLoadOrder {
                     index: 0,
@@ -477,7 +481,8 @@ impl<Ext: GameExt> PackCatalog<Ext> {
         plan: &ResolvedPlan,
         options: &LoadOptions,
     ) -> Result<Content, Report> {
-        let Some(packs) = resolve_packs_for_plan(&self.found, plan) else {
+        let Some(packs) = resolve_packs_for_plan(&self.found, self.fixed_root.as_ref(), plan)
+        else {
             return Err(Report {
                 errors: vec![KitPackError::from(KitPackErrorKind::BadLoadOrder {
                     index: 0,
@@ -527,20 +532,42 @@ impl<Ext: GameExt> PackCatalog<Ext> {
 
 fn resolve_packs_for_plan<'a, Ext>(
     found: &'a [FoundPack<Ext>],
+    fixed_root: Option<&PackId>,
     plan: &ResolvedPlan,
 ) -> Option<Vec<&'a OpenPack<Ext>>> {
     if plan.status != PlanStatus::Ready || plan.load_order.is_empty() {
         return None;
     }
+    if plan.root.as_ref() != Some(&plan.load_order[0]) {
+        return None;
+    }
+    let mut seen_order = BTreeSet::new();
     let mut packs = Vec::with_capacity(plan.load_order.len());
     for (idx, id) in plan.load_order.iter().enumerate() {
+        if !seen_order.insert(id) {
+            return None;
+        }
         let mut matches = found.iter().filter(|f| f.pack.manifest.id == *id);
         let entry = matches.next()?;
         if matches.next().is_some() {
             return None;
         }
-        let is_root = entry.pack.manifest.kind.is_root();
-        if (idx == 0) != is_root {
+        let kind = entry.pack.manifest.kind;
+        if idx == 0 {
+            if !kind.is_root() {
+                return None;
+            }
+            if matches!(kind, PackKind::Base | PackKind::Sandbox) {
+                if !entry.trusted_root {
+                    return None;
+                }
+                if let Some(fixed) = fixed_root
+                    && id != fixed
+                {
+                    return None;
+                }
+            }
+        } else if kind.is_root() {
             return None;
         }
         packs.push(&entry.pack);

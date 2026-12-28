@@ -117,15 +117,22 @@ fn validation_runs_before_canonicalize_and_enforces_size_and_depth_ceilings() {
         })
     ));
 
-    // Wire format stays compact and rejects duplicates/unknowns.
-    let raw = r#"{"schema_version":1,"flags":{"story-mod:met":true},"vars":{"story-mod:n":42}}"#;
+    // Wire format stays compact, canonicalizes valid false/0 entries, and
+    // rejects duplicates & unknown top-level fields.
+    let raw = r#"{"schema_version":1,"flags":{"story-mod:met":true,"story-mod:off":false},"vars":{"story-mod:n":42,"story-mod:z":0}}"#;
     let parsed = parse_mod_state_str(raw).unwrap();
     assert_eq!(parsed.schema_version, MOD_STATE_SCHEMA_VERSION);
+    assert!(!parsed.flags.contains_key("story-mod:off"));
+    assert!(!parsed.vars.contains_key("story-mod:z"));
     let encoded =
         String::from_utf8(parsed.to_json_bytes(&StateLimits::default()).unwrap()).unwrap();
     assert!(!encoded.contains("\"modules\""));
     assert!(matches!(
         parse_mod_state_str(r#"{"schema_version":1,"flags":{"a:x":true,"a:x":true}}"#),
+        Err(StateError::Decode(_))
+    ));
+    assert!(matches!(
+        parse_mod_state_str(r#"{"schema_version":1,"unknown_field":1}"#),
         Err(StateError::Decode(_))
     ));
 }
@@ -200,14 +207,38 @@ fn migrator_rejects_bad_configs_and_validates_noop_depth() {
             ..
         })
     ));
+
+    // Missing intermediate migration step fails closed.
+    let gap = ModuleMigrator::new(pack, 3).unwrap().step(1, Ok).unwrap();
+    assert!(matches!(
+        gap.migrate(&entry, &limits),
+        Err(StateError::MissingModuleMigration { from: 2, to: 3, .. })
+    ));
 }
 
 #[test]
-fn slot_paths_reject_aliasing_and_traversal() {
+fn slot_paths_reject_aliasing_case_collisions_staging_namespaces_and_traversal() {
     let tmp = tempfile::tempdir().unwrap();
-    // Primary colliding with sidecar (`slot_1.mod_state.json`).
+    // Primary colliding with sidecar (exact and case-insensitive).
     assert!(matches!(
         PairedSlotPaths::for_slot(tmp.path(), "slot_1", "mod_state.json"),
+        Err(StateError::InvalidSlotPaths(_))
+    ));
+    assert!(matches!(
+        PairedSlotPaths::for_slot(tmp.path(), "slot_1", "MOD_STATE.JSON"),
+        Err(StateError::InvalidSlotPaths(_))
+    ));
+    // Live lock name matching staging filename grammar (`stage.1.1` vs `stage`).
+    assert!(matches!(
+        PairedSlotPaths::custom(
+            tmp.path(),
+            "a.sav",
+            "a.mod.json",
+            ".a.txn",
+            "stage.1.1",
+            "stage",
+            ".mod.tmp",
+        ),
         Err(StateError::InvalidSlotPaths(_))
     ));
     // Traversal in stem or extension.
@@ -224,7 +255,7 @@ fn slot_paths_reject_aliasing_and_traversal() {
             ".a.txn",
             ".a.lock",
             ".same.tmp",
-            ".same.tmp",
+            ".SAME.TMP",
         ),
         Err(StateError::InvalidSlotPaths(_))
     ));
@@ -430,4 +461,60 @@ fn parse_with_limits_rejects_oversized_input() {
         parse_mod_state_str_with_limits(r#"{"schema_version":1}"#, &limits),
         Err(StateError::LimitExceeded { .. })
     ));
+}
+
+#[test]
+fn cross_process_reader_starting_without_lockfile_never_observes_mixed_generations() {
+    const ENV_DIR: &str = "KIT_STATE_CROSS_PROC_DIR";
+    if let Ok(dir) = std::env::var(ENV_DIR) {
+        let paths = PairedSlotPaths::for_slot(&dir, "slot_1", "sram").unwrap();
+        let limits = StateLimits::default();
+        let key = StateKey::parse("xproc:gen").unwrap();
+        for generation in 1i64..=60 {
+            let primary = format!("GEN:{generation}").into_bytes();
+            let mut state = ModStateFile::empty();
+            state.set_var(&key, generation);
+            commit_paired(&paths, &primary, Some(&state), &limits).unwrap();
+        }
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = PairedSlotPaths::for_slot(tmp.path(), "slot_1", "sram").unwrap();
+    let limits = StateLimits::default();
+    let key = StateKey::parse("xproc:gen").unwrap();
+
+    // Seed a legacy save with NO lock file on disk.
+    let mut initial = ModStateFile::empty();
+    initial.set_var(&key, 0);
+    fs::write(paths.primary_path(), b"GEN:0").unwrap();
+    fs::write(
+        paths.sidecar_path(),
+        initial.to_json_bytes(&limits).unwrap(),
+    )
+    .unwrap();
+    assert!(!paths.lock_path().exists());
+
+    let exe = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("cross_process_reader_starting_without_lockfile_never_observes_mixed_generations")
+        .env(ENV_DIR, tmp.path())
+        .spawn()
+        .unwrap();
+
+    // Hammer read_paired_readonly while the child process creates the lockfile
+    // and commits generations 1..=60.
+    while child.try_wait().unwrap().is_none() {
+        if let Some(view) = read_paired_readonly(&paths, &limits).unwrap() {
+            let p_str = String::from_utf8(view.primary_bytes).unwrap();
+            let p_gen: i64 = p_str.strip_prefix("GEN:").unwrap().parse().unwrap();
+            let s_gen = view.sidecar.map_or(0, |s| s.var(&key));
+            assert_eq!(p_gen, s_gen, "cross-process reader saw mixed generations!");
+        }
+    }
+    assert!(child.wait().unwrap().success());
+    let final_view = read_paired_readonly(&paths, &limits).unwrap().unwrap();
+    assert_eq!(final_view.primary_bytes, b"GEN:60");
+    assert_eq!(final_view.sidecar.unwrap().var(&key), 60);
 }

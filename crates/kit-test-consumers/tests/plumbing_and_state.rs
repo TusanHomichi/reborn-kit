@@ -92,7 +92,7 @@ fn shared_catalog_logical_assets_semantics_fingerprint_and_state_work_together()
     );
     let scan = MigrationScan::from_catalog(&catalog);
     assert!(scan.gap().is_none());
-    assert_eq!(scan.context().packs.len(), 3);
+    assert_eq!(scan.packs().len(), 3);
 
     let plan = catalog.plan(
         &[],

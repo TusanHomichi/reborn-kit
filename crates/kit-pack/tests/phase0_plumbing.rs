@@ -5,13 +5,15 @@ use kit_diag::SourceMap;
 use kit_pack::catalog::PackCatalog;
 use kit_pack::content::ContentSpec;
 use kit_pack::discovery::{OpenPack, ScanPath, open_pack};
-use kit_pack::loader::{LoadOptions, SemanticClaim, load};
+use kit_pack::loader::{LoadOptions, Reloaded, SemanticClaim, load, load_checked};
 use kit_pack::manifest::{GameExt, PackId, PackKind, PackManifest};
 use kit_pack::num::FloatPolicy;
 use kit_pack::provenance::ConflictKind;
 use kit_pack::report::KitPackErrorKind;
 use kit_pack::resolver::{ModEntry, ModInfo, PlanError, PlanStatus};
-use kit_pack::source::{DirectorySource, MemorySource, RelPath};
+use kit_pack::source::{
+    ContainerFormat, DirectorySource, MemorySource, PackSource, RelPath, SourceError,
+};
 use kit_pack::ty::{DocSpec, Extras, FieldDef, Layout, PackSpec, StructTy, Ty};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -443,4 +445,157 @@ fn pack_catalog_prevents_root_impersonation_and_mounts_with_own_source_map() {
     assert_eq!(tc_content.layer_id(0).unwrap().as_str(), "my-tc");
 
     let _manifest_check: Option<PackManifest<TestExt>> = None;
+}
+
+#[test]
+fn fingerprint_handles_assets_bom_released_sources_and_pending_lazy_reload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base_dir = tmp.path().join("base");
+    fs::create_dir_all(base_dir.join("art")).unwrap();
+    fs::write(base_dir.join("mod.json"), manifest("base", "base", "")).unwrap();
+    fs::write(base_dir.join("meta.json"), r#"{"hp": 10}"#).unwrap();
+    // BOM-prefixed lazy document.
+    fs::write(base_dir.join("lazy.json"), "\u{FEFF}{\"hp\": 20}").unwrap();
+    fs::write(base_dir.join("art/hero.png"), b"v1").unwrap();
+
+    let mut docs = BTreeMap::new();
+    let doc_spec = || DocSpec {
+        root: Ty::Struct(StructTy::of(vec![(
+            "hp",
+            FieldDef::opt(Ty::Int { min: 1, max: 999 }),
+        )])),
+        floats: FloatPolicy::Disallow,
+        layout: Layout::File,
+        extras: Extras::Refuse,
+    };
+    docs.insert("meta".to_owned(), doc_spec());
+    docs.insert("lazy".to_owned(), doc_spec());
+    let spec = ContentSpec::builder(PackSpec {
+        docs,
+        budgets: Vec::new(),
+    })
+    .file("meta", "meta.json")
+    .file("lazy", "lazy.json")
+    .lazy("lazy")
+    .build()
+    .unwrap();
+
+    let mut sources = SourceMap::new();
+    let root =
+        open_pack::<TestExt>(Arc::new(DirectorySource::new(&base_dir)), &mut sources).unwrap();
+    let mut content = load(&spec, &[&root], &LoadOptions::default(), &mut sources).unwrap();
+    let fp_before_compose = content.stack_fingerprint().unwrap();
+
+    // Composing a BOM-prefixed lazy document MUST NOT change its fingerprint!
+    let _ = content.doc("lazy", &mut sources).unwrap();
+    assert_eq!(content.stack_fingerprint().unwrap(), fp_before_compose);
+
+    // Releasing diagnostic text from SourceMap MUST NOT affect fingerprint.
+    sources.release_text(root.manifest_file);
+    assert_eq!(content.stack_fingerprint().unwrap(), fp_before_compose);
+
+    // Asset-only change changes fingerprint.
+    fs::write(base_dir.join("art/hero.png"), b"v2").unwrap();
+    assert_ne!(
+        content.stack_fingerprint().unwrap().sha256,
+        fp_before_compose.sha256
+    );
+
+    // `load_checked` caches lazy base digest; reloading that base before
+    // `doc()` returns `Pending` and MUST invalidate the stale digest!
+    let mut s2 = SourceMap::new();
+    let root2 = open_pack::<TestExt>(Arc::new(DirectorySource::new(&base_dir)), &mut s2).unwrap();
+    let mut checked = load_checked(&spec, &[&root2], &LoadOptions::default(), &mut s2).unwrap();
+    let fp_checked_v1 = checked.stack_fingerprint().unwrap();
+    fs::write(base_dir.join("lazy.json"), r#"{"hp": 30}"#).unwrap();
+    let reloaded = checked
+        .reload(
+            &PackId::new("base").unwrap(),
+            &RelPath::parse("lazy.json").unwrap(),
+            &mut s2,
+        )
+        .unwrap();
+    assert_eq!(reloaded, Reloaded::Pending("lazy".to_owned()));
+    assert_ne!(
+        checked.stack_fingerprint().unwrap().sha256,
+        fp_checked_v1.sha256
+    );
+}
+
+#[test]
+fn catalog_rejects_stale_untrusted_root_plans_keeps_tc_candidate_and_preserves_archive_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_dir = tmp.path().join("roots");
+    let base_dir = root_dir.join("base");
+    let tc_dir = root_dir.join("tc");
+    let mods_dir = tmp.path().join("mods");
+    fs::create_dir_all(&base_dir).unwrap();
+    fs::create_dir_all(&tc_dir).unwrap();
+    fs::create_dir_all(&mods_dir).unwrap();
+
+    fs::write(base_dir.join("mod.json"), manifest("base", "base", "")).unwrap();
+    fs::write(base_dir.join("meta.json"), "{}").unwrap();
+    fs::write(
+        tc_dir.join("mod.json"),
+        manifest("tc", "total_conversion", ""),
+    )
+    .unwrap();
+    fs::write(tc_dir.join("meta.json"), "{}").unwrap();
+
+    // `scan_with_roots` keeps TotalConversion as a disabled candidate (not
+    // promoted to a trusted default root).
+    let cat1 = PackCatalog::<TestExt>::scan_with_roots(
+        &[ScanPath::Folder(root_dir.clone())],
+        &[ScanPath::Folder(mods_dir.clone())],
+        &[],
+    );
+    let plan1 = cat1.plan(&[], None, &[]);
+    assert_eq!(plan1.status, PlanStatus::Ready);
+    assert_eq!(plan1.load_order, vec![PackId::new("base").unwrap()]);
+
+    // Now remove the trusted `base` root and drop a fake `base` inside `mods/`:
+    // replaying the stale Ready plan from `cat1` against `cat2` MUST fail in
+    // BOTH `load_plan` and `check_plan`!
+    fs::remove_dir_all(&base_dir).unwrap();
+    let fake_base = mods_dir.join("fake-base");
+    fs::create_dir_all(&fake_base).unwrap();
+    fs::write(fake_base.join("mod.json"), manifest("base", "base", "")).unwrap();
+    fs::write(fake_base.join("meta.json"), "{}").unwrap();
+
+    let mut cat2 = PackCatalog::<TestExt>::scan_with_roots(
+        &[ScanPath::Folder(root_dir)],
+        &[ScanPath::Folder(mods_dir.clone())],
+        &[],
+    );
+    assert!(cat2.packs_for_plan(&plan1).is_none());
+    assert!(
+        cat2.load_plan(&minimal_spec(), &plan1, &LoadOptions::default())
+            .is_err()
+    );
+    assert!(
+        cat2.check_plan(&minimal_spec(), &plan1, &LoadOptions::default())
+            .is_err()
+    );
+
+    // Container format backed by `MemorySource` still preserves archive PathBuf!
+    struct FakeZip;
+    impl ContainerFormat for FakeZip {
+        fn claims(&self, file_name: &str) -> bool {
+            file_name.ends_with(".fakepack")
+        }
+        fn open(&self, path: &std::path::Path) -> Result<Box<dyn PackSource>, SourceError> {
+            let mut mem = MemorySource::new(format!("archive:{}", path.display()));
+            mem.insert("mod.json", manifest("zipped", "overlay", "").into_bytes());
+            Ok(Box::new(mem))
+        }
+    }
+    let archive_path = mods_dir.join("my_mod.fakepack");
+    fs::write(&archive_path, b"dummy").unwrap();
+    let archive_cat =
+        PackCatalog::<TestExt>::scan(&[ScanPath::Pack(archive_path.clone())], &[&FakeZip]);
+    assert_eq!(archive_cat.found().len(), 1);
+    assert_eq!(
+        archive_cat.found()[0].path.as_deref(),
+        Some(archive_path.as_path())
+    );
 }

@@ -10,12 +10,11 @@
 //! changes nothing and reports why.
 
 use super::doc::{BaseData, DocState, PatchFile};
-use super::fingerprint::sha256_bytes;
 use super::{Content, PackFile, unknown_one};
 use crate::content::{Load, PATCHES_DIR};
 use crate::manifest::PackId;
 use crate::report::{KitPackError, KitPackErrorKind, Report};
-use crate::source::{RelPath, read_json};
+use crate::source::{RelPath, read_json_hashed};
 use kit_diag::SourceMap;
 
 /// What a reload did.
@@ -86,9 +85,8 @@ impl Content {
         };
         let patch_digest = if is_patch {
             let source = self.layers[layer].source.clone();
-            let (file, node) = read_json(sources, source.as_ref(), path)
+            let (file, node, digest) = read_json_hashed(sources, source.as_ref(), path)
                 .map_err(|e| fail(KitPackError::file(e)))?;
-            let digest = sources.file(file).map(|f| sha256_bytes(f.text.as_bytes()));
             state.layer_mut(layer).files.insert(
                 member,
                 PatchFile {
@@ -97,7 +95,7 @@ impl Content {
                 },
             );
             state.classify(&self.reach);
-            digest
+            Some(digest)
         } else {
             let Some(base) = state.base.get_mut(&member) else {
                 return Err(fail(unknown_one(&doc)));
@@ -115,6 +113,8 @@ impl Content {
             self.docs.insert(doc.clone(), state);
             if let Some(digest) = patch_digest {
                 self.accepted_digests.insert((layer, path.clone()), digest);
+            } else {
+                self.accepted_digests.remove(&(0, path.clone()));
             }
             if is_patch {
                 self.list_patch(&doc, &target);

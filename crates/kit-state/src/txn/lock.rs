@@ -1,4 +1,5 @@
-//! Per-slot locking and safe, bounded, no-follow file I/O helpers.
+//! Per-slot locking (weak-referenced process-local mutexes + OS advisory locks)
+//! and safe, bounded, no-follow file I/O helpers.
 
 use super::PairedSlotPaths;
 use crate::state::StateError;
@@ -7,10 +8,11 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-/// Process-local lock registry keyed by canonical slot lock path.
-static PROCESS_LOCKS: LazyLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> =
+/// Process-local weak lock registry keyed by canonical slot lock path so
+/// probed slots do not retain memory indefinitely.
+static PROCESS_LOCKS: LazyLock<Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 fn process_slot_mutex(lock_path: &Path) -> Arc<Mutex<()>> {
@@ -22,7 +24,15 @@ fn process_slot_mutex(lock_path: &Path) -> Arc<Mutex<()>> {
             |p| p.join(lock_path.file_name().unwrap_or_default()),
         );
     let mut table = PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(table.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    if table.len() > 64 {
+        table.retain(|_, weak| weak.strong_count() > 0);
+    }
+    if let Some(existing) = table.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let fresh = Arc::new(Mutex::new(()));
+    table.insert(key, Arc::downgrade(&fresh));
+    fresh
 }
 
 fn open_lock_file_exclusive(paths: &PairedSlotPaths) -> Result<File, StateError> {
@@ -88,26 +98,40 @@ pub(super) fn with_exclusive_lock<T>(
     f()
 }
 
+/// Runs a read-only probe under a shared OS lock when the lock file exists.
+///
+/// If the lock file did not exist yet (for example a legacy save predating the
+/// lock file), performs an unlocked read without creating any file on disk and
+/// then rechecks whether a writer created the lock file concurrently; if it
+/// appeared, retries under the shared OS lock so cross-process writers can
+/// never expose mixed generations.
 pub(super) fn with_shared_lock_readonly<T>(
     paths: &PairedSlotPaths,
-    f: impl FnOnce() -> Result<T, StateError>,
+    mut f: impl FnMut() -> Result<T, StateError>,
 ) -> Result<T, StateError> {
     if !ensure_real_directory(paths.dir(), false)? {
         return f();
     }
     let mutex = process_slot_mutex(&paths.lock_path());
     let _proc = mutex.lock().unwrap_or_else(|e| e.into_inner());
-    // Acquire OS shared lock if the lock file already exists (never create a
-    // file on disk during a read-only probe).
-    let _file = match open_regular_nofollow(&paths.lock_path()) {
-        Ok(file) => {
-            file.lock_shared()?;
-            Some(file)
+    loop {
+        match open_regular_nofollow(&paths.lock_path()) {
+            Ok(file) => {
+                file.lock_shared()?;
+                return f();
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let result = f();
+                // If another process created the lock file while we read,
+                // retry under the shared lock to guarantee a consistent view.
+                if check_regular_or_missing(&paths.lock_path())? {
+                    continue;
+                }
+                return result;
+            }
+            Err(err) => return Err(StateError::Io(err)),
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(StateError::Io(err)),
-    };
-    f()
+    }
 }
 
 pub(super) fn read_regular_bounded(

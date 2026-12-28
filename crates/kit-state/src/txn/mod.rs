@@ -34,8 +34,8 @@ mod lock;
 
 use crate::state::{ModStateFile, StateError, StateLimits, parse_mod_state_str_with_limits};
 use journal::{
-    PrimaryOp, SidecarOp, StagedExpectation, TxnJournal, ValidatedPrimary, ValidatedSidecar,
-    read_and_validate_journal, verify_staged_or_installed, write_journal_durable,
+    JournalPublishError, PrimaryOp, SidecarOp, StagedExpectation, TxnJournal, ValidatedPrimary,
+    ValidatedSidecar, read_and_validate_journal, verify_staged_or_installed, write_journal_durable,
 };
 use kit_io::{check_regular_or_missing, is_staging_name, stage_named_bytes, sync_dir};
 use lock::{
@@ -158,23 +158,33 @@ impl PairedSlotPaths {
         ];
         for i in 0..live.len() {
             for j in (i + 1)..live.len() {
-                if live[i].1 == live[j].1 {
+                if live[i].1.eq_ignore_ascii_case(live[j].1) {
                     return Err(StateError::InvalidSlotPaths(format!(
-                        "{} and {} must be distinct (both `{}`)",
-                        live[i].0, live[j].0, live[i].1
+                        "{} and {} must be distinct (case-insensitive collision: `{}` vs `{}`)",
+                        live[i].0, live[j].0, live[i].1, live[j].1
                     )));
                 }
             }
         }
-        if primary_stage_prefix == sidecar_stage_prefix {
+        if primary_stage_prefix.eq_ignore_ascii_case(&sidecar_stage_prefix) {
             return Err(StateError::InvalidSlotPaths(format!(
-                "primary_stage_prefix and sidecar_stage_prefix must be distinct (both `{primary_stage_prefix}`)"
+                "primary_stage_prefix and sidecar_stage_prefix must be distinct (case-insensitive collision: `{primary_stage_prefix}` vs `{sidecar_stage_prefix}`)"
             )));
         }
+        let matches_stage_namespace = |live_name: &str, prefix: &str| {
+            let live_lower = live_name.to_ascii_lowercase();
+            let prefix_lower = prefix.to_ascii_lowercase();
+            live_lower == prefix_lower
+                || live_lower
+                    .strip_prefix(&prefix_lower)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        };
         for (label, live_name) in live {
-            if live_name == primary_stage_prefix || live_name == sidecar_stage_prefix {
+            if matches_stage_namespace(live_name, &primary_stage_prefix)
+                || matches_stage_namespace(live_name, &sidecar_stage_prefix)
+            {
                 return Err(StateError::InvalidSlotPaths(format!(
-                    "{label} `{live_name}` must not equal a staging prefix"
+                    "{label} `{live_name}` collides with a staging filename namespace"
                 )));
             }
         }
@@ -403,21 +413,28 @@ pub fn commit_paired(
                 _ => SidecarOp::Remove,
             },
         };
-        if let Err(err) = write_journal_durable(paths, &forward_journal) {
-            let _ = fs::remove_file(&primary_tmp);
-            if let Some(tmp) = &sidecar_tmp {
-                let _ = fs::remove_file(tmp);
+        match write_journal_durable(paths, &forward_journal) {
+            Ok(()) => {}
+            Err(JournalPublishError::BeforePublish(err)) => {
+                let _ = fs::remove_file(&primary_tmp);
+                if let Some(tmp) = &sidecar_tmp {
+                    let _ = fs::remove_file(tmp);
+                }
+                return Err(err);
             }
-            return Err(err);
+            Err(JournalPublishError::SyncAfterPublish(err)) => {
+                // Journal is already published on disk: retain referenced
+                // stages intact so the next recovery completes deterministically.
+                return Err(StateError::Io(err));
+            }
         }
 
         if let Err(err) = fs::rename(&primary_tmp, &primary_path) {
-            let _ = fs::remove_file(&primary_tmp);
-            if let Some(tmp) = &sidecar_tmp {
-                let _ = fs::remove_file(tmp);
-            }
-            let _ = remove_if_exists_regular(&paths.journal_path());
-            let _ = sync_dir(&paths.dir);
+            abort_published_journal_before_live_mutation(
+                paths,
+                &primary_tmp,
+                sidecar_tmp.as_deref(),
+            );
             return Err(StateError::Io(err));
         }
 
@@ -432,6 +449,22 @@ pub fn commit_paired(
 
         finalize_committed_journal(paths)
     })
+}
+
+/// Safely aborts a published forward journal after primary rename failed
+/// without mutating either live file: removes and syncs the journal FIRST, and
+/// deletes staged files ONLY once journal removal is durable on disk.
+fn abort_published_journal_before_live_mutation(
+    paths: &PairedSlotPaths,
+    primary_tmp: &Path,
+    sidecar_tmp: Option<&Path>,
+) {
+    if remove_if_exists_regular(&paths.journal_path()).is_ok() && sync_dir(&paths.dir).is_ok() {
+        let _ = fs::remove_file(primary_tmp);
+        if let Some(tmp) = sidecar_tmp {
+            let _ = fs::remove_file(tmp);
+        }
+    }
 }
 
 fn rollback_after_sidecar_failure(
@@ -454,9 +487,17 @@ fn rollback_after_sidecar_failure(
                 primary: PrimaryOp::Put(StagedExpectation::from_bytes(rb_name, old_bytes)),
                 sidecar: SidecarOp::Keep,
             };
-            if write_journal_durable(paths, &journal).is_err() {
-                let _ = fs::remove_file(&rb_tmp);
-                return;
+            match write_journal_durable(paths, &journal) {
+                Ok(()) => {}
+                Err(JournalPublishError::BeforePublish(_)) => {
+                    let _ = fs::remove_file(&rb_tmp);
+                    return;
+                }
+                Err(JournalPublishError::SyncAfterPublish(_)) => {
+                    // Rollback journal was already published; keep rb_tmp intact
+                    // so recovery can complete the rollback cleanly.
+                    return;
+                }
             }
             if let Some(tmp) = sidecar_tmp {
                 let _ = fs::remove_file(tmp);
@@ -524,7 +565,7 @@ pub fn erase_paired(
             primary: PrimaryOp::Remove,
             sidecar: SidecarOp::Remove,
         };
-        write_journal_durable(paths, &journal)?;
+        write_journal_durable(paths, &journal).map_err(JournalPublishError::into_state_error)?;
         remove_if_exists_regular(&paths.primary_path())?;
         remove_if_exists_regular(&paths.sidecar_path())?;
         finalize_committed_journal(paths)
@@ -645,12 +686,72 @@ mod tests {
                 b"{}",
             )),
         };
-        write_journal_durable(&paths, &fwd).unwrap();
+        write_journal_durable(&paths, &fwd).unwrap_or_else(|_| panic!("journal write"));
 
         rollback_after_sidecar_failure(&paths, Some(b"OLD-PRIMARY"), Some(&sidecar_tmp));
         assert_eq!(fs::read(paths.primary_path()).unwrap(), b"OLD-PRIMARY");
         assert!(!sidecar_tmp.exists());
         assert!(!paths.journal_path().exists());
+    }
+
+    #[test]
+    fn journal_sync_failure_after_publish_retains_referenced_stages_for_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = PairedSlotPaths::for_slot(tmp.path(), "slot_1", "sram").unwrap();
+        let limits = StateLimits::default();
+
+        let p_tmp =
+            stage_named_bytes(paths.dir(), paths.primary_stage_prefix(), b"V2-PRIM").unwrap();
+        let mut s = ModStateFile::empty();
+        s.set_flag(&crate::StateKey::parse("mod:ok").unwrap(), true);
+        let s_bytes = s.to_json_bytes(&limits).unwrap();
+        let s_tmp = stage_named_bytes(paths.dir(), paths.sidecar_stage_prefix(), &s_bytes).unwrap();
+        let fwd = TxnJournal {
+            primary: PrimaryOp::Put(StagedExpectation::from_bytes(
+                file_name_string(&p_tmp).unwrap(),
+                b"V2-PRIM",
+            )),
+            sidecar: SidecarOp::Put(StagedExpectation::from_bytes(
+                file_name_string(&s_tmp).unwrap(),
+                &s_bytes,
+            )),
+        };
+
+        let res = journal::write_journal_durable_with_sync(&paths, &fwd, |_| {
+            Err(std::io::Error::other("simulated sync_dir failure"))
+        });
+        assert!(matches!(res, Err(JournalPublishError::SyncAfterPublish(_))));
+        // Journal is published AND both stages remain on disk -> recovery succeeds!
+        assert!(paths.journal_path().exists());
+        assert!(p_tmp.exists());
+        assert!(s_tmp.exists());
+        assert!(recover_paired(&paths, &limits).unwrap());
+        assert_eq!(fs::read(paths.primary_path()).unwrap(), b"V2-PRIM");
+    }
+
+    #[test]
+    fn abort_before_live_mutation_removes_journal_before_deleting_stages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = PairedSlotPaths::for_slot(tmp.path(), "slot_1", "sram").unwrap();
+
+        let p_tmp = stage_named_bytes(paths.dir(), paths.primary_stage_prefix(), b"NEW").unwrap();
+        let s_tmp = stage_named_bytes(paths.dir(), paths.sidecar_stage_prefix(), b"{}").unwrap();
+        let fwd = TxnJournal {
+            primary: PrimaryOp::Put(StagedExpectation::from_bytes(
+                file_name_string(&p_tmp).unwrap(),
+                b"NEW",
+            )),
+            sidecar: SidecarOp::Put(StagedExpectation::from_bytes(
+                file_name_string(&s_tmp).unwrap(),
+                b"{}",
+            )),
+        };
+        write_journal_durable(&paths, &fwd).unwrap_or_else(|_| panic!("journal write"));
+
+        abort_published_journal_before_live_mutation(&paths, &p_tmp, Some(&s_tmp));
+        assert!(!paths.journal_path().exists());
+        assert!(!p_tmp.exists());
+        assert!(!s_tmp.exists());
     }
 
     #[test]
@@ -691,7 +792,7 @@ mod tests {
                 b"{}",
             )),
         };
-        write_journal_durable(&paths, &fwd).unwrap();
+        write_journal_durable(&paths, &fwd).unwrap_or_else(|_| panic!("journal write"));
 
         rollback_after_sidecar_failure(&paths, Some(b"OLD-PRIMARY"), Some(&sidecar_tmp));
         assert!(paths.journal_path().exists());

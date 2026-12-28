@@ -245,16 +245,48 @@ fn verify_bytes_against(
     Ok(())
 }
 
+/// Distinguishes a journal write failure *before* the journal became visible
+/// from a directory sync failure *after* publication (where referenced stages
+/// MUST be retained on disk so recovery succeeds).
+pub(super) enum JournalPublishError {
+    BeforePublish(StateError),
+    SyncAfterPublish(std::io::Error),
+}
+
+impl JournalPublishError {
+    pub(super) fn into_state_error(self) -> StateError {
+        match self {
+            Self::BeforePublish(err) => err,
+            Self::SyncAfterPublish(err) => StateError::Io(err),
+        }
+    }
+}
+
 pub(super) fn write_journal_durable(
     paths: &PairedSlotPaths,
     journal: &TxnJournal,
-) -> Result<(), StateError> {
+) -> Result<(), JournalPublishError> {
+    write_journal_durable_with_sync(paths, journal, sync_dir)
+}
+
+pub(super) fn write_journal_durable_with_sync(
+    paths: &PairedSlotPaths,
+    journal: &TxnJournal,
+    sync_fn: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), JournalPublishError> {
     let journal_path = paths.journal_path();
-    let _ = check_regular_or_missing(&journal_path)?;
-    let mut staged = StagedFile::create(&journal_path)?;
-    staged.file_mut().write_all(journal.encode().as_bytes())?;
-    staged.commit_replace(&journal_path)?;
-    sync_dir(paths.dir())?;
+    let _ = check_regular_or_missing(&journal_path)
+        .map_err(|e| JournalPublishError::BeforePublish(StateError::Io(e)))?;
+    let mut staged = StagedFile::create(&journal_path)
+        .map_err(|e| JournalPublishError::BeforePublish(StateError::Io(e)))?;
+    staged
+        .file_mut()
+        .write_all(journal.encode().as_bytes())
+        .map_err(|e| JournalPublishError::BeforePublish(StateError::Io(e)))?;
+    staged
+        .commit_replace(&journal_path)
+        .map_err(|e| JournalPublishError::BeforePublish(StateError::Io(e)))?;
+    sync_fn(paths.dir()).map_err(JournalPublishError::SyncAfterPublish)?;
     Ok(())
 }
 
