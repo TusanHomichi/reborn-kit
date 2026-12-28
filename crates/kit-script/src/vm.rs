@@ -4,7 +4,7 @@
 use crate::ir::{Instr, ScriptLimits, ScriptProgram, ScriptValidateError, YieldKind};
 use crate::scheduler::CoroutineId;
 use crate::val::ScriptVal;
-use kit_expr::{EvalBudget, EvalError, HostEnv, NoHost, eval_with_host_counted};
+use kit_expr::{EvalBudget, EvalError, ExprRunner, ExprStep, HostEnv, NoHost};
 use kit_pack::manifest::PackId;
 use std::fmt;
 use std::sync::Arc;
@@ -276,6 +276,7 @@ pub struct ScriptVm<HostOp> {
     pc: usize,
     frames: Vec<Frame>,
     stack: Vec<ScriptVal>,
+    pending_expr: Option<(usize, ExprRunner)>,
     state: VmState,
 }
 
@@ -300,6 +301,7 @@ impl<HostOp> ScriptVm<HostOp> {
                 locals,
             }],
             stack: Vec::with_capacity(16),
+            pending_expr: None,
             state: VmState::Running,
         })
     }
@@ -498,6 +500,52 @@ impl<HostOp> ScriptVm<HostOp> {
         Ok(self.stack.pop().expect("frame_stack_len > 0"))
     }
 
+    fn step_pending_expr(
+        &mut self,
+        program: &ScriptProgram<HostOp>,
+        ctx: &ExecContext<'_>,
+        host: &mut dyn ScriptHost<HostOp>,
+        budget: ScriptBudget,
+        shared_remaining: u32,
+        steps: &mut u32,
+    ) -> Result<Option<VmYield>, ScriptError> {
+        let Some((expr_index, mut runner)) = self.pending_expr.take() else {
+            return Ok(None);
+        };
+        let per_tick_rem = budget.max_steps_per_tick.saturating_sub(*steps);
+        let shared_rem = shared_remaining.saturating_sub(*steps);
+        let expr_budget = EvalBudget {
+            max_steps: budget.max_steps_per_tick,
+            max_stack: budget.max_stack,
+            max_string_bytes: budget.max_string_bytes,
+        };
+        let mut fallback = NoHost;
+        let expr_host: &mut dyn HostEnv = host.expr_host_opt(ctx).unwrap_or(&mut fallback);
+        match runner.step(
+            &program.exprs[expr_index],
+            expr_host,
+            expr_budget,
+            per_tick_rem,
+            shared_rem,
+        ) {
+            ExprStep::Done(val, used) => {
+                *steps = steps.saturating_add(used);
+                self.push(ScriptVal::from_expr_val(val), budget)?;
+                self.pc += 1;
+                Ok(None)
+            }
+            ExprStep::Deferred(used) => {
+                *steps = steps.saturating_add(used);
+                self.pending_expr = Some((expr_index, runner));
+                Ok(Some(VmYield::Deferred))
+            }
+            ExprStep::Err(error, used) => {
+                *steps = steps.saturating_add(used);
+                Err(ScriptError::ExprError { pc: self.pc, error })
+            }
+        }
+    }
+
     fn run_loop(
         &mut self,
         ctx: &ExecContext<'_>,
@@ -508,6 +556,11 @@ impl<HostOp> ScriptVm<HostOp> {
     ) -> Result<VmYield, ScriptError> {
         let program = Arc::clone(&self.program);
         loop {
+            if let Some(yielded) =
+                self.step_pending_expr(&program, ctx, host, budget, shared_remaining, steps)?
+            {
+                return Ok(yielded);
+            }
             if self.pc >= program.code.len() {
                 self.state = VmState::Completed;
                 return Ok(VmYield::Completed(ScriptVal::Unit));
@@ -613,6 +666,12 @@ impl<HostOp> ScriptVm<HostOp> {
                     // Drop any unconsumed temporaries left by the returning frame.
                     self.stack.truncate(frame.stack_base);
                     if self.frames.is_empty() {
+                        if ret_val.string_len() > budget.max_string_bytes {
+                            return Err(ScriptError::StringTooLong {
+                                len: ret_val.string_len(),
+                                limit: budget.max_string_bytes,
+                            });
+                        }
                         self.state = VmState::Completed;
                         return Ok(VmYield::Completed(ret_val));
                     }
@@ -639,25 +698,25 @@ impl<HostOp> ScriptVm<HostOp> {
                         })?;
                         expr_args.push(ev);
                     }
-                    let expr_prog = &program.exprs[*expr_index as usize];
-                    let effective_limit = budget.max_steps_per_tick.min(shared_remaining);
-                    let remaining = effective_limit.saturating_sub(*steps);
+                    let idx = *expr_index as usize;
                     let expr_budget = EvalBudget {
-                        max_steps: remaining,
+                        max_steps: budget.max_steps_per_tick,
                         max_stack: budget.max_stack,
                         max_string_bytes: budget.max_string_bytes,
                     };
-                    let mut fallback = NoHost;
-                    let expr_host: &mut dyn HostEnv =
-                        host.expr_host_opt(ctx).unwrap_or(&mut fallback);
-                    let (eval_res, expr_steps) =
-                        eval_with_host_counted(expr_prog, &expr_args, expr_host, expr_budget);
-                    // ALWAYS charge exact expression steps on BOTH success and failure!
-                    *steps = steps.saturating_add(expr_steps);
-                    let res =
-                        eval_res.map_err(|error| ScriptError::ExprError { pc: self.pc, error })?;
-                    self.push(ScriptVal::from_expr_val(res), budget)?;
-                    self.pc += 1;
+                    let runner = ExprRunner::new(&program.exprs[idx], &expr_args, expr_budget)
+                        .map_err(|error| ScriptError::ExprError { pc: self.pc, error })?;
+                    self.pending_expr = Some((idx, runner));
+                    if let Some(yielded) = self.step_pending_expr(
+                        &program,
+                        ctx,
+                        host,
+                        budget,
+                        shared_remaining,
+                        steps,
+                    )? {
+                        return Ok(yielded);
+                    }
                 }
                 Instr::ReadFlag(key) => {
                     if self.stack.len() >= budget.max_stack {

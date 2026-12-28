@@ -14,7 +14,7 @@ use kit_pack::source::MemorySource;
 use kit_pack::ty::{DocSpec, Extras, Layout, PackSpec, StructTy, Ty};
 use kit_runtime::{
     CapabilitySet, CommandBuffer, CommandPolicy, HookId, HookMeta, HookPhase, HookRegistry,
-    PackOrderGraph, ProviderRegistry, ProviderSlotId, ProviderSource,
+    OrderGraphError, PackOrderGraph, ProviderRegistry, ProviderSlotId, ProviderSource,
 };
 use kit_script::{
     ExecContext, HostStep, Instr, SchedulerBudget, SchedulerLimits, ScriptBudget, ScriptError,
@@ -172,8 +172,31 @@ fn pack_order_drives_hooks_providers_and_mixed_owner_capability_isolation() {
         &mut sources,
     )
     .unwrap();
-    let order = PackOrderGraph::from_content(&content);
+    let order = PackOrderGraph::from_content(&content).unwrap();
     assert!(order.may_override(2, 1));
+
+    // Mounted content with duplicate pack IDs (root + overlay sharing ID) must
+    // be rejected by PackOrderGraph::from_content just like from_layers.
+    let mut dup_sources = SourceMap::new();
+    let dup_overlay_src = MemorySource::new("dup-base").with(
+        "mod.json",
+        json!({"schema_version":1,"id":"base","name":"Dup","version":"1.0.0","kind":"overlay"})
+            .to_string(),
+    );
+    let dup_overlay = open_pack::<Ext>(Arc::new(dup_overlay_src), &mut dup_sources).unwrap();
+    let dup_content = load(
+        &minimal_spec(),
+        &[&base, &dup_overlay],
+        &opts,
+        &mut dup_sources,
+    )
+    .unwrap();
+    assert_eq!(
+        PackOrderGraph::from_content(&dup_content),
+        Err(OrderGraphError::DuplicatePackId {
+            pack: PackId::new("base").unwrap()
+        })
+    );
 
     // Register hooks & subsystem providers over the mounted order graph.
     let hook = HookId::new("battle.turn").unwrap();

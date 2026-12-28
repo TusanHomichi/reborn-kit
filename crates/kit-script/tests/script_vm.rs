@@ -3,7 +3,7 @@
 //! waits, call-frame stack isolation, shared-budget deferral, authoritative
 //! `ExecContext`, static validation, and deterministic multi-coroutine scheduling.
 
-use kit_expr::{CompileLimits, HostRegistry, Signature, ValTy, compile};
+use kit_expr::{CompileLimits, EvalError, HostEnv, HostRegistry, Signature, Val, ValTy, compile};
 use kit_pack::manifest::PackId;
 use kit_script::{
     CoroutineId, ExecContext, HostStep, Instr, SchedulerBudget, SchedulerLimits, ScriptBudget,
@@ -164,8 +164,9 @@ fn coroutine_runs_embedded_expr_waits_frames_0_1_2_and_resumes_host_choice() {
 }
 
 #[test]
-fn failing_expressions_still_charge_shared_steps_and_shared_budget_defers_siblings() {
-    // Expensive expression that runs a loop then divides by zero near the end!
+fn failing_expression_charges_exact_steps_and_resumable_expr_defers_without_replaying_host_calls() {
+    // 1. Late DivisionByZero under a sufficient shared budget reports the exact
+    //    arithmetic error AND charges every expression step into `TickReport.steps_used`.
     let sig = Signature::new(ValTy::Int).param("d", ValTy::Int);
     let fail_expr = compile(
         "sum(20, 1) / d",
@@ -187,57 +188,179 @@ fn failing_expressions_still_charge_shared_steps_and_shared_budget_defers_siblin
         ],
     ));
 
-    // Sibling coroutine that needs 4 steps and waits 1 tick before running.
-    let prog_sibling = Arc::new(ScriptProgram::<DemoOp>::new(
-        0,
-        vec![],
-        vec![
-            Instr::Nop,
-            Instr::Nop,
-            Instr::Push(ScriptVal::Int(77)),
-            Instr::Return,
-        ],
-    ));
-
     let mut sched = ScriptScheduler::new(SchedulerLimits::default());
     let id_fail = sched
         .spawn(1, PackId::new("bad").unwrap(), prog_fail)
         .unwrap();
-    let id_sib = sched
-        .spawn(2, PackId::new("good").unwrap(), prog_sibling)
-        .unwrap();
-
     let mut host = DemoHost::default();
-    // Shared tick budget of 120: `prog_fail` burns >100 steps inside `sum(20, 1) / 0`
-    // before dividing by zero, leaving too few steps for `prog_sibling` to finish.
-    let rep1 = sched.tick_all(
+    let rep = sched.tick_all(
         &mut host,
         SchedulerBudget {
-            max_total_steps_per_tick: 120,
+            max_total_steps_per_tick: 500,
             coroutine: ScriptBudget {
                 max_steps_per_tick: 500,
                 ..ScriptBudget::default()
             },
         },
     );
-    assert_eq!(rep1.faulted.len(), 1);
-    assert_eq!(rep1.faulted[0].0, id_fail);
-    assert!(matches!(rep1.faulted[0].2, ScriptError::ExprError { .. }));
-    assert!(
-        rep1.steps_used > 100,
-        "failed expression steps must be charged, got {}",
-        rep1.steps_used
-    );
-    // Sibling MUST be deferred (NOT faulted or removed!).
-    assert_eq!(rep1.deferred, vec![id_sib]);
-    assert_eq!(sched.active_count(), 1);
+    assert_eq!(rep.faulted.len(), 1);
+    assert_eq!(rep.faulted[0].0, id_fail);
+    assert!(matches!(
+        rep.faulted[0].2,
+        ScriptError::ExprError {
+            pc: 1,
+            error: EvalError::DivisionByZero
+        }
+    ));
+    assert_eq!(rep.steps_used, 130, "exact 2 script + 128 expr steps");
 
-    // Next tick: deferred sibling completes cleanly!
-    let rep2 = sched.tick_all(&mut host, SchedulerBudget::default());
-    assert!(rep2.faulted.is_empty());
-    assert_eq!(rep2.completed.len(), 1);
-    assert_eq!(rep2.completed[0].0, id_sib);
-    assert_eq!(rep2.completed[0].2, ScriptVal::Int(77));
+    // 2. Shared-budget deferral mid-expression (including 1 shared step left
+    //    entering EvalExpr and mid-loop stateful host calls) resumes cleanly
+    //    across ticks with ZERO duplicated host calls and ZERO faults!
+    struct CountingExprHost {
+        draws: u32,
+    }
+    impl HostEnv for CountingExprHost {
+        fn call(&mut self, index: usize, _args: &[Val]) -> Result<Val, String> {
+            assert_eq!(index, 0);
+            self.draws += 1;
+            Ok(Val::Int(i64::from(self.draws)))
+        }
+    }
+    struct WrappedHost {
+        expr_host: CountingExprHost,
+    }
+    impl ScriptHost<DemoOp> for WrappedHost {
+        fn exec(
+            &mut self,
+            _ctx: &ExecContext<'_>,
+            _op: &DemoOp,
+            _args: &[ScriptVal],
+        ) -> Result<HostStep, String> {
+            Ok(HostStep::Return(ScriptVal::Unit))
+        }
+        fn expr_host_opt(&mut self, _ctx: &ExecContext<'_>) -> Option<&mut dyn HostEnv> {
+            Some(&mut self.expr_host)
+        }
+    }
+
+    let mut expr_hosts = HostRegistry::new();
+    expr_hosts.register("draw", vec![], ValTy::Int, 2);
+    let sum_draws = compile(
+        "sum(6, draw())",
+        &Signature::new(ValTy::Int),
+        &expr_hosts,
+        &CompileLimits::default(),
+    )
+    .unwrap();
+    let prog_draws = Arc::new(ScriptProgram::<DemoOp>::new(
+        0,
+        vec![sum_draws],
+        vec![
+            Instr::EvalExpr {
+                expr_index: 0,
+                arg_count: 0,
+            },
+            Instr::Return,
+        ],
+    ));
+    let prog_sibling = Arc::new(ScriptProgram::<DemoOp>::new(
+        0,
+        vec![],
+        vec![Instr::Push(ScriptVal::Int(77)), Instr::Return],
+    ));
+
+    let mut sched2 = ScriptScheduler::new(SchedulerLimits::default());
+    let id_draws = sched2
+        .spawn(1, PackId::new("rng-mod").unwrap(), prog_draws)
+        .unwrap();
+    let id_sib = sched2
+        .spawn(2, PackId::new("sib-mod").unwrap(), prog_sibling)
+        .unwrap();
+
+    let mut wrapped = WrappedHost {
+        expr_host: CountingExprHost { draws: 0 },
+    };
+    // Tiny shared budget of 5 steps/tick forces deferral mid-expression and
+    // defers the sibling without faulting either coroutine.
+    let tiny_shared = SchedulerBudget {
+        max_total_steps_per_tick: 5,
+        coroutine: ScriptBudget {
+            max_steps_per_tick: 500,
+            ..ScriptBudget::default()
+        },
+    };
+    let mut completed = BTreeMap::new();
+    let mut saw_deferral = false;
+    for _ in 0..30 {
+        if sched2.active_count() == 0 {
+            break;
+        }
+        let r = sched2.tick_all(&mut wrapped, tiny_shared);
+        assert!(
+            r.faulted.is_empty(),
+            "shared deferral must never fault: {r:?}"
+        );
+        if !r.deferred.is_empty() {
+            saw_deferral = true;
+        }
+        for (cid, _, val) in r.completed {
+            completed.insert(cid, val);
+        }
+    }
+    assert!(
+        saw_deferral,
+        "expected mid-expression shared-budget deferrals"
+    );
+    assert_eq!(sched2.active_count(), 0);
+    // 1 + 2 + 3 + 4 + 5 + 6 = 21 with EXACTLY 6 host calls (no replays!).
+    assert_eq!(wrapped.expr_host.draws, 6);
+    assert_eq!(completed.get(&id_draws), Some(&ScriptVal::Int(21)));
+    assert_eq!(completed.get(&id_sib), Some(&ScriptVal::Int(77)));
+}
+
+#[test]
+fn top_level_return_enforces_current_max_string_bytes_across_suspension() {
+    let prog = Arc::new(ScriptProgram::<DemoOp>::new(
+        0,
+        vec![],
+        vec![
+            Instr::Push(ScriptVal::str("01234567890123456789")), // 20 bytes
+            Instr::Yield(YieldKind::WaitFrames(1)),
+            Instr::Return,
+        ],
+    ));
+    let owner = PackId::new("str-mod").unwrap();
+    let ctx = demo_ctx(&owner);
+    let mut host = DemoHost::default();
+    let mut vm = ScriptVm::new(prog, &ScriptLimits::default()).unwrap();
+
+    // Tick 1 under permissive 64-byte string limit pushes and yields.
+    assert_eq!(
+        vm.step_tick(
+            &ctx,
+            &mut host,
+            ScriptBudget {
+                max_string_bytes: 64,
+                ..ScriptBudget::default()
+            }
+        )
+        .unwrap(),
+        VmYield::Suspended(WaitReason::Frames(0))
+    );
+
+    // Tick 2 under stricter 8-byte string limit MUST reject top-level Return!
+    let err = vm
+        .step_tick(
+            &ctx,
+            &mut host,
+            ScriptBudget {
+                max_string_bytes: 8,
+                ..ScriptBudget::default()
+            },
+        )
+        .expect_err("top-level return must enforce current max_string_bytes");
+    assert_eq!(err, ScriptError::StringTooLong { len: 20, limit: 8 });
 }
 
 #[test]
@@ -396,20 +519,40 @@ fn deliver_signal_wakes_valid_waiters_and_reaps_stack_overflowing_waiter() {
 }
 
 #[test]
-fn static_validator_enforces_embedded_expr_string_and_instruction_limits() {
+fn static_validator_enforces_all_embedded_expr_limits_independently() {
     let big_lit = format!("\"{}\"", "z".repeat(200));
-    let expr = compile(
+    let str_expr = compile(
         &big_lit,
         &Signature::new(ValTy::Str),
         &HostRegistry::new(),
         &CompileLimits::default(),
     )
     .unwrap();
-    let prog = ScriptProgram::<DemoOp>::new(0, vec![expr.clone(), expr], vec![Instr::Halt]);
-    let errs = prog
+
+    // 1. Single embedded string literal > max_string_bytes.
+    let prog_single = ScriptProgram::<DemoOp>::new(0, vec![str_expr.clone()], vec![Instr::Halt]);
+    let errs = prog_single
+        .validate(&ScriptLimits {
+            max_string_bytes: 100,
+            max_total_string_bytes: 10_000,
+            ..ScriptLimits::default()
+        })
+        .expect_err("single embedded literal must enforce max_string_bytes");
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        ScriptValidateError::LimitExceeded {
+            limit: "embedded expression string byte length",
+            ..
+        }
+    )));
+
+    // 2. Aggregate embedded string bytes > max_total_string_bytes.
+    let prog_agg =
+        ScriptProgram::<DemoOp>::new(0, vec![str_expr.clone(), str_expr], vec![Instr::Halt]);
+    let errs = prog_agg
         .validate(&ScriptLimits {
             max_string_bytes: 256,
-            max_total_string_bytes: 300, // 2 * 200 = 400 > 300!
+            max_total_string_bytes: 300,
             ..ScriptLimits::default()
         })
         .expect_err("embedded expression constants must count against max_total_string_bytes");
@@ -417,6 +560,54 @@ fn static_validator_enforces_embedded_expr_string_and_instruction_limits() {
         e,
         ScriptValidateError::LimitExceeded {
             limit: "total string bytes",
+            ..
+        }
+    )));
+
+    // 3. Aggregate embedded expression instructions > max_total_expr_instructions.
+    let math_expr = compile(
+        "1 + 2 + 3 + 4",
+        &Signature::new(ValTy::Int),
+        &HostRegistry::new(),
+        &CompileLimits::default(),
+    )
+    .unwrap();
+    let prog_instrs =
+        ScriptProgram::<DemoOp>::new(0, vec![math_expr.clone(), math_expr], vec![Instr::Halt]);
+    let errs = prog_instrs
+        .validate(&ScriptLimits {
+            max_total_expr_instructions: 4,
+            ..ScriptLimits::default()
+        })
+        .expect_err("aggregate expression instructions must be enforced");
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        ScriptValidateError::LimitExceeded {
+            limit: "total embedded expression instruction count",
+            ..
+        }
+    )));
+
+    // 4. Aggregate embedded lookup-table points > max_total_expr_table_points.
+    let tbl_expr = compile(
+        "lookup(x, 0, 10, 5, 20, 10, 30)",
+        &Signature::new(ValTy::Int).param("x", ValTy::Int),
+        &HostRegistry::new(),
+        &CompileLimits::default(),
+    )
+    .unwrap();
+    let prog_tbl =
+        ScriptProgram::<DemoOp>::new(0, vec![tbl_expr.clone(), tbl_expr], vec![Instr::Halt]);
+    let errs = prog_tbl
+        .validate(&ScriptLimits {
+            max_total_expr_table_points: 4,
+            ..ScriptLimits::default()
+        })
+        .expect_err("aggregate expression table points must be enforced");
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        ScriptValidateError::LimitExceeded {
+            limit: "total embedded expression table points",
             ..
         }
     )));

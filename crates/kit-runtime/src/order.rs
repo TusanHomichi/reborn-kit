@@ -42,11 +42,29 @@ pub struct PackOrderGraph {
 }
 
 impl PackOrderGraph {
-    /// Builds a [`PackOrderGraph`] directly from mounted `kit-pack` [`Content`].
-    #[must_use]
-    pub fn from_content(content: &Content) -> Self {
-        let packs: Vec<PackId> = content.packs.iter().map(|p| p.id.clone()).collect();
-        let mut ancestors = vec![BTreeSet::new(); packs.len()];
+    /// Builds a [`PackOrderGraph`] directly from mounted `kit-pack` [`Content`],
+    /// using authoritative [`Content::layer_id`] entries and rejecting duplicate
+    /// pack IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OrderGraphError::DuplicatePackId`] if two mounted layers share
+    /// the same [`PackId`].
+    pub fn from_content(content: &Content) -> Result<Self, OrderGraphError> {
+        let count = content.layer_count();
+        let mut packs = Vec::with_capacity(count);
+        let mut seen = BTreeSet::new();
+        for layer in 0..count {
+            let id = content
+                .layer_id(layer)
+                .expect("layer < layer_count")
+                .clone();
+            if !seen.insert(id.clone()) {
+                return Err(OrderGraphError::DuplicatePackId { pack: id });
+            }
+            packs.push(id);
+        }
+        let mut ancestors = vec![BTreeSet::new(); count];
         for (later, anc) in ancestors.iter_mut().enumerate().skip(1) {
             for earlier in 1..later {
                 if content.is_ordered_after(later, earlier) {
@@ -54,7 +72,7 @@ impl PackOrderGraph {
                 }
             }
         }
-        Self { packs, ancestors }
+        Ok(Self { packs, ancestors })
     }
 
     /// Builds a [`PackOrderGraph`] explicitly from unique `packs` (layer `0` is
