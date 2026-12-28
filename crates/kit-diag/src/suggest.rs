@@ -49,28 +49,29 @@ pub fn distance_within(a: &str, b: &str, bound: usize) -> Option<usize> {
     if a.len().abs_diff(b.len()) > bound {
         return None;
     }
-    let inf = bound.saturating_add(1);
-    let band_len = bound.saturating_mul(2).saturating_add(1);
+    let eff_bound = bound.min(a.len().max(b.len()));
+    let inf = eff_bound.saturating_add(1);
+    let band_len = eff_bound.saturating_mul(2).saturating_add(1);
     let get = |band: &[usize], r: usize, c: usize| -> usize {
-        if c + bound < r {
+        if c + eff_bound < r {
             return inf;
         }
-        let idx = c + bound - r;
+        let idx = c + eff_bound - r;
         band.get(idx).copied().unwrap_or(inf)
     };
 
     let mut before = vec![inf; band_len];
     let mut prev = vec![inf; band_len];
-    for c in 0..=bound.min(b.len()) {
-        prev[bound + c] = c;
+    for c in 0..=eff_bound.min(b.len()) {
+        prev[eff_bound + c] = c;
     }
     let mut row = vec![inf; band_len];
 
     for i in 0..a.len() {
         let r = i + 1;
         row.fill(inf);
-        let c_min = r.saturating_sub(bound);
-        let c_max = r.saturating_add(bound).min(b.len());
+        let c_min = r.saturating_sub(eff_bound);
+        let c_max = r.saturating_add(eff_bound).min(b.len());
         let mut row_min = inf;
         for c in c_min..=c_max {
             let d = if c == 0 {
@@ -86,10 +87,10 @@ pub fn distance_within(a: &str, b: &str, bound: usize) -> Option<usize> {
                 }
                 d
             };
-            row[c + bound - r] = d;
+            row[c + eff_bound - r] = d;
             row_min = row_min.min(d);
         }
-        if row_min > bound {
+        if row_min > eff_bound {
             return None;
         }
         std::mem::swap(&mut before, &mut prev);
@@ -204,6 +205,8 @@ mod tests {
         assert_eq!(distance_within("abcdef", "abcdfe", 1), Some(1));
         assert_eq!(distance_within("abc", "abc", 0), Some(0));
         assert_eq!(distance_within("abc", "abd", 0), None);
+        assert_eq!(distance_within("a", "b", usize::MAX), Some(1));
+        assert_eq!(distance_within("", "", usize::MAX), Some(0));
         // Long near-identical identifiers stay O(len * bound) and complete immediately.
         let long_a = format!("{}a", "x".repeat(8188));
         let long_b = format!("{}b", "x".repeat(8188));

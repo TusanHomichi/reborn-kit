@@ -248,9 +248,12 @@ impl CompiledRuleTable {
         let mut total_table_points = 0usize;
 
         for (index, entry) in entries.iter().enumerate() {
-            // Check rule ID size BEFORE cloning it into errors or compiled rules.
+            // Check rule ID size BEFORE cloning it into errors or compiled rules,
+            // while still checking `when` and `value` so no field diagnostic is suppressed.
+            let mut rule_ok = true;
             let id_len = entry.id.as_deref().map_or(0, str::len);
-            if id_len > limits.expr.max_string_bytes {
+            let diag_id = if id_len > limits.expr.max_string_bytes {
+                rule_ok = false;
                 errors.push(RuleCompileError {
                     index,
                     id: None,
@@ -264,28 +267,29 @@ impl CompiledRuleTable {
                         },
                     ),
                 });
-                continue;
-            }
-            let next_str_with_id = total_string_bytes.saturating_add(id_len);
-            if next_str_with_id > limits.max_total_string_bytes {
-                errors.push(RuleCompileError {
-                    index,
-                    id: None,
-                    field: "table",
-                    error: CompileError::new(
-                        Span { start: 0, end: 0 },
-                        CompileErrorKind::LimitExceeded {
-                            limit: "rule table total string bytes",
-                            found: next_str_with_id,
-                            max: limits.max_total_string_bytes,
-                        },
-                    ),
-                });
-                break;
-            }
-            total_string_bytes = next_str_with_id;
+                None
+            } else {
+                let next_str_with_id = total_string_bytes.saturating_add(id_len);
+                if next_str_with_id > limits.max_total_string_bytes {
+                    errors.push(RuleCompileError {
+                        index,
+                        id: None,
+                        field: "table",
+                        error: CompileError::new(
+                            Span { start: 0, end: 0 },
+                            CompileErrorKind::LimitExceeded {
+                                limit: "rule table total string bytes",
+                                found: next_str_with_id,
+                                max: limits.max_total_string_bytes,
+                            },
+                        ),
+                    });
+                    break;
+                }
+                total_string_bytes = next_str_with_id;
+                entry.id.as_deref()
+            };
 
-            let mut rule_ok = true;
             let when = match &entry.when {
                 Some(src) => match compile(src, &cond_sig, hosts, &limits.expr) {
                     Ok(prog) => Some(prog),
@@ -293,7 +297,7 @@ impl CompiledRuleTable {
                         rule_ok = false;
                         errors.push(RuleCompileError {
                             index,
-                            id: entry.id.clone(),
+                            id: diag_id.map(str::to_owned),
                             field: "when",
                             error,
                         });
@@ -308,7 +312,7 @@ impl CompiledRuleTable {
                     rule_ok = false;
                     errors.push(RuleCompileError {
                         index,
-                        id: entry.id.clone(),
+                        id: diag_id.map(str::to_owned),
                         field: "value",
                         error,
                     });

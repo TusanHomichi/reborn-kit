@@ -800,12 +800,12 @@ fn rule_ids_count_against_aggregate_string_storage_limits() {
     assert_eq!(errs[0].field, "table");
     assert!(errs[0].id.is_none());
 
-    // Oversized single rule id rejected before cloning.
+    // Oversized single rule id rejected before cloning AND still reports `when`/`value` errors.
     let huge_entries = vec![RuleEntry {
         id: Some("r".repeat(10_000)),
         priority: 0,
-        when: None,
-        value: "1".to_owned(),
+        when: Some("bad_when == 1".to_owned()),
+        value: "bad_val + 1".to_owned(),
     }];
     let errs = CompiledRuleTable::compile_with_limits(
         &huge_entries,
@@ -814,8 +814,11 @@ fn rule_ids_count_against_aggregate_string_storage_limits() {
         &RuleTableLimits::default(),
     )
     .expect_err("oversized rule id must fail");
+    assert_eq!(errs.len(), 3);
     assert_eq!(errs[0].field, "id");
-    assert!(errs[0].id.is_none());
+    assert_eq!(errs[1].field, "when");
+    assert_eq!(errs[2].field, "value");
+    assert!(errs.iter().all(|e| e.id.is_none()));
 }
 
 #[test]
