@@ -185,6 +185,12 @@ impl Program {
         self.strings.iter().map(String::len).sum()
     }
 
+    /// Maximum byte size of any single string constant stored in this program.
+    #[must_use]
+    pub fn max_string_bytes(&self) -> usize {
+        self.strings.iter().map(String::len).max().unwrap_or(0)
+    }
+
     /// Total number of `(key, value)` table points stored in this program.
     #[must_use]
     pub fn table_point_count(&self) -> usize {

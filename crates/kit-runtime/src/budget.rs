@@ -1,4 +1,4 @@
-//! Deterministic per-event execution budgets and reentrancy guards.
+//! Deterministic per-event execution budgets and unwind-safe reentrancy guards.
 
 use std::fmt;
 
@@ -54,7 +54,99 @@ impl fmt::Display for RuntimeBudgetError {
 
 impl std::error::Error for RuntimeBudgetError {}
 
+struct DepthGuard<'a> {
+    depth: &'a mut usize,
+}
+
+impl Drop for DepthGuard<'_> {
+    fn drop(&mut self) {
+        *self.depth = self.depth.saturating_sub(1);
+    }
+}
+
+/// Scoped dispatch handle passed into [`DispatchTracker::enter`] callbacks.
+///
+/// Tracks hook invocations for the current event against
+/// [`RuntimeBudget::max_hooks_per_event`] and opens nested dispatch frames
+/// without exposing the outer tracker's depth counter to direct replacement.
+#[derive(Debug)]
+pub struct DispatchScope<'a> {
+    depth: &'a mut usize,
+    budget: RuntimeBudget,
+    hooks_used: usize,
+}
+
+impl DispatchScope<'_> {
+    /// Current nesting depth (`>= 1`).
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        *self.depth
+    }
+
+    /// Number of hook handlers charged so far in this event scope.
+    #[must_use]
+    pub const fn hooks_used(&self) -> usize {
+        self.hooks_used
+    }
+
+    /// Charges one hook handler execution against
+    /// [`RuntimeBudget::max_hooks_per_event`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeBudgetError::TooManyHooks`] when the limit would be
+    /// exceeded.
+    pub fn record_hook(&mut self) -> Result<(), RuntimeBudgetError> {
+        let next = self.hooks_used.saturating_add(1);
+        if next > self.budget.max_hooks_per_event {
+            return Err(RuntimeBudgetError::TooManyHooks {
+                limit: self.budget.max_hooks_per_event,
+            });
+        }
+        self.hooks_used = next;
+        Ok(())
+    }
+
+    /// Enters a nested event dispatch frame under the same [`RuntimeBudget`],
+    /// restoring depth even if `f` panics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeBudgetError::ReentryLimitExceeded`] if nesting exceeds
+    /// `max_reentry_depth`.
+    pub fn enter_nested<T>(
+        &mut self,
+        f: impl FnOnce(&mut DispatchScope<'_>) -> T,
+    ) -> Result<T, RuntimeBudgetError> {
+        enter_depth(self.depth, self.budget, f)
+    }
+}
+
+fn enter_depth<T>(
+    depth: &mut usize,
+    budget: RuntimeBudget,
+    f: impl FnOnce(&mut DispatchScope<'_>) -> T,
+) -> Result<T, RuntimeBudgetError> {
+    let next = depth.saturating_add(1);
+    if next > budget.max_reentry_depth {
+        return Err(RuntimeBudgetError::ReentryLimitExceeded {
+            limit: budget.max_reentry_depth,
+        });
+    }
+    *depth = next;
+    let guard = DepthGuard { depth };
+    let mut scope = DispatchScope {
+        depth: guard.depth,
+        budget,
+        hooks_used: 0,
+    };
+    Ok(f(&mut scope))
+}
+
 /// Tracks active hook dispatch depth to reject infinite reentrant loops.
+///
+/// Unwind-safe: if a callback panics and the caller catches the unwind, the
+/// active depth is automatically restored.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DispatchTracker {
     depth: usize,
@@ -74,7 +166,7 @@ impl DispatchTracker {
     }
 
     /// Runs `f` inside one nested event dispatch frame, failing closed if
-    /// `depth + 1 > budget.max_reentry_depth`.
+    /// `depth + 1 > budget.max_reentry_depth` and restoring depth on unwind.
     ///
     /// # Errors
     ///
@@ -83,17 +175,8 @@ impl DispatchTracker {
     pub fn enter<T>(
         &mut self,
         budget: RuntimeBudget,
-        f: impl FnOnce(&mut Self) -> T,
+        f: impl FnOnce(&mut DispatchScope<'_>) -> T,
     ) -> Result<T, RuntimeBudgetError> {
-        let next = self.depth.saturating_add(1);
-        if next > budget.max_reentry_depth {
-            return Err(RuntimeBudgetError::ReentryLimitExceeded {
-                limit: budget.max_reentry_depth,
-            });
-        }
-        self.depth = next;
-        let out = f(self);
-        self.depth -= 1;
-        Ok(out)
+        enter_depth(&mut self.depth, budget, f)
     }
 }

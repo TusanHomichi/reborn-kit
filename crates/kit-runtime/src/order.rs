@@ -3,17 +3,42 @@
 use kit_pack::Content;
 use kit_pack::manifest::PackId;
 use std::collections::BTreeSet;
+use std::fmt;
+
+/// Failure constructing a [`PackOrderGraph`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OrderGraphError {
+    /// Two layers declared the same [`PackId`].
+    DuplicatePackId {
+        /// Repeated pack identifier.
+        pack: PackId,
+    },
+}
+
+impl fmt::Display for OrderGraphError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicatePackId { pack } => {
+                write!(f, "duplicate pack id `{pack}` in pack order graph")
+            }
+        }
+    }
+}
+
+impl std::error::Error for OrderGraphError {}
 
 /// Snapshot of active pack layers and their transitive ordering relations
 /// (`requires`, `load_after`, `load_before`).
 ///
-/// Layer `0` is always the root pack; overlays occupy `1..layer_count()`.
+/// Layer `0` is always the root pack; overlays occupy `1..layer_count()`. Every
+/// layer has a distinct [`PackId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackOrderGraph {
     packs: Vec<PackId>,
-    /// Pairs `(later_layer, earlier_layer)` where `later_layer` is explicitly
-    /// or transitively ordered after `earlier_layer`.
-    ordered_after: BTreeSet<(usize, usize)>,
+    /// For each layer `l`, all earlier overlay layers (`1..l`) that `l` is
+    /// transitively ordered after.
+    ancestors: Vec<BTreeSet<usize>>,
 }
 
 impl PackOrderGraph {
@@ -21,51 +46,57 @@ impl PackOrderGraph {
     #[must_use]
     pub fn from_content(content: &Content) -> Self {
         let packs: Vec<PackId> = content.packs.iter().map(|p| p.id.clone()).collect();
-        let mut ordered_after = BTreeSet::new();
-        for later in 1..packs.len() {
+        let mut ancestors = vec![BTreeSet::new(); packs.len()];
+        for (later, anc) in ancestors.iter_mut().enumerate().skip(1) {
             for earlier in 1..later {
                 if content.is_ordered_after(later, earlier) {
-                    ordered_after.insert((later, earlier));
+                    anc.insert(earlier);
                 }
             }
         }
-        Self {
-            packs,
-            ordered_after,
-        }
+        Self { packs, ancestors }
     }
 
-    /// Builds a [`PackOrderGraph`] explicitly from `packs` (layer `0` is root)
-    /// and direct/transitive `(later_layer, earlier_layer)` edges.
+    /// Builds a [`PackOrderGraph`] explicitly from unique `packs` (layer `0` is
+    /// root) and direct `(later_layer, earlier_layer)` edges.
     ///
-    /// Transitive closure is computed automatically over edges with
+    /// Computes the exact transitive closure in a single ascending-layer pass
+    /// (`O(V * (V + E))`) because every valid edge satisfies
     /// `0 < earlier < later < packs.len()`.
-    #[must_use]
-    pub fn from_layers(packs: Vec<PackId>, edges: &[(usize, usize)]) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OrderGraphError::DuplicatePackId`] if any [`PackId`] appears
+    /// more than once in `packs`.
+    pub fn from_layers(
+        packs: Vec<PackId>,
+        edges: &[(usize, usize)],
+    ) -> Result<Self, OrderGraphError> {
+        let mut seen = BTreeSet::new();
+        for pack in &packs {
+            if !seen.insert(pack) {
+                return Err(OrderGraphError::DuplicatePackId { pack: pack.clone() });
+            }
+        }
+
         let n = packs.len();
-        let mut ordered_after = BTreeSet::new();
+        let mut direct: Vec<Vec<usize>> = vec![Vec::new(); n];
         for &(later, earlier) in edges {
             if earlier > 0 && earlier < later && later < n {
-                ordered_after.insert((later, earlier));
+                direct[later].push(earlier);
             }
         }
-        // Compute transitive closure (small N: active pack stack).
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let current: Vec<(usize, usize)> = ordered_after.iter().copied().collect();
-            for &(c, b) in &current {
-                for &(b2, a) in &current {
-                    if b == b2 && ordered_after.insert((c, a)) {
-                        changed = true;
-                    }
-                }
+
+        let mut ancestors: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+        for later in 1..n {
+            let mut acc = BTreeSet::new();
+            for &earlier in &direct[later] {
+                acc.insert(earlier);
+                acc.extend(ancestors[earlier].iter().copied());
             }
+            ancestors[later] = acc;
         }
-        Self {
-            packs,
-            ordered_after,
-        }
+        Ok(Self { packs, ancestors })
     }
 
     /// Number of active layers (root + overlays).
@@ -92,6 +123,6 @@ impl PackOrderGraph {
         if earlier_layer == 0 {
             return true;
         }
-        self.ordered_after.contains(&(later_layer, earlier_layer))
+        self.ancestors[later_layer].contains(&earlier_layer)
     }
 }

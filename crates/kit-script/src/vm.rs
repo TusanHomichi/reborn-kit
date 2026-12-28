@@ -2,19 +2,37 @@
 //! [`ScriptProgram`].
 
 use crate::ir::{Instr, ScriptLimits, ScriptProgram, ScriptValidateError, YieldKind};
+use crate::scheduler::CoroutineId;
 use crate::val::ScriptVal;
 use kit_expr::{EvalBudget, EvalError, HostEnv, NoHost, eval_with_host_counted};
+use kit_pack::manifest::PackId;
 use std::fmt;
 use std::sync::Arc;
+
+/// Authoritative identity of the currently executing coroutine passed into
+/// every [`ScriptHost`] callback so authorization and capability checks cannot
+/// be spoofed across packs sharing one scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecContext<'a> {
+    /// Deterministic coroutine identifier (`CoroutineId(0)` for standalone VMs).
+    pub coroutine: CoroutineId,
+    /// Authoritative owning pack identifier.
+    pub owner: &'a PackId,
+    /// Load-order layer index of `owner`.
+    pub layer: usize,
+}
 
 /// Deterministic resource budget for one [`ScriptVm::step_tick`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScriptBudget {
-    /// Maximum bytecode, expression, and host-call steps permitted in one tick.
+    /// Maximum bytecode, expression, and host-call steps permitted for this
+    /// coroutine in one tick.
     pub max_steps_per_tick: u32,
     /// Maximum operand stack height permitted.
     pub max_stack: usize,
-    /// Maximum nested subroutine call frames permitted.
+    /// Maximum nested subroutine calls permitted (`0` forbids all `Call`
+    /// instructions; `1` allows one active subroutine call beneath the root
+    /// frame).
     pub max_call_depth: usize,
     /// Maximum byte length permitted for any string value pushed or returned.
     pub max_string_bytes: usize,
@@ -46,53 +64,64 @@ pub enum HostStep {
 
 /// Game-implemented host environment for a [`ScriptVm`].
 pub trait ScriptHost<HostOp> {
-    /// Executes one game-defined host opcode with positional `args` popped from
-    /// the operand stack.
+    /// Executes one game-defined host opcode on behalf of `ctx` with positional
+    /// `args` popped from the operand stack.
     ///
     /// # Errors
     ///
     /// Returns a human-readable error message mapped to [`ScriptError::HostError`].
-    fn exec(&mut self, op: &HostOp, args: &[ScriptVal]) -> Result<HostStep, String>;
+    fn exec(
+        &mut self,
+        ctx: &ExecContext<'_>,
+        op: &HostOp,
+        args: &[ScriptVal],
+    ) -> Result<HostStep, String>;
 
-    /// Reads a namespaced boolean flag (default: `false`).
+    /// Reads a namespaced boolean flag on behalf of `ctx` (default: `false`).
     ///
     /// # Errors
     ///
     /// Returns an error string on invalid key or denied capability.
-    fn read_flag(&mut self, _key: &str) -> Result<bool, String> {
+    fn read_flag(&mut self, _ctx: &ExecContext<'_>, _key: &str) -> Result<bool, String> {
         Ok(false)
     }
 
-    /// Writes a namespaced boolean flag.
+    /// Writes a namespaced boolean flag on behalf of `ctx`.
     ///
     /// # Errors
     ///
     /// Returns an error string on invalid key or denied capability.
-    fn write_flag(&mut self, key: &str, _value: bool) -> Result<(), String> {
+    fn write_flag(
+        &mut self,
+        _ctx: &ExecContext<'_>,
+        key: &str,
+        _value: bool,
+    ) -> Result<(), String> {
         Err(format!("host does not support writing flag `{key}`"))
     }
 
-    /// Reads a namespaced integer variable (default: `0`).
+    /// Reads a namespaced integer variable on behalf of `ctx` (default: `0`).
     ///
     /// # Errors
     ///
     /// Returns an error string on invalid key or denied capability.
-    fn read_var(&mut self, _key: &str) -> Result<i64, String> {
+    fn read_var(&mut self, _ctx: &ExecContext<'_>, _key: &str) -> Result<i64, String> {
         Ok(0)
     }
 
-    /// Writes a namespaced integer variable.
+    /// Writes a namespaced integer variable on behalf of `ctx`.
     ///
     /// # Errors
     ///
     /// Returns an error string on invalid key or denied capability.
-    fn write_var(&mut self, key: &str, _value: i64) -> Result<(), String> {
+    fn write_var(&mut self, _ctx: &ExecContext<'_>, key: &str, _value: i64) -> Result<(), String> {
         Err(format!("host does not support writing var `{key}`"))
     }
 
-    /// Optional [`kit_expr::HostEnv`] used when executing [`Instr::EvalExpr`].
-    /// Returning `None` evaluates pure expressions with [`NoHost`].
-    fn expr_host_opt(&mut self) -> Option<&mut dyn HostEnv> {
+    /// Optional [`kit_expr::HostEnv`] used when executing [`Instr::EvalExpr`]
+    /// on behalf of `ctx`. Returning `None` evaluates pure expressions with
+    /// [`NoHost`].
+    fn expr_host_opt(&mut self, _ctx: &ExecContext<'_>) -> Option<&mut dyn HostEnv> {
         None
     }
 }
@@ -113,6 +142,10 @@ pub enum WaitReason {
 pub enum VmYield {
     /// Coroutine suspended cleanly and will continue on a future tick/signal.
     Suspended(WaitReason),
+    /// Coroutine was deferred because a shared scheduler tick budget reached
+    /// zero before this coroutine exceeded its own per-coroutine step limit.
+    /// The coroutine remains [`VmState::Running`] and resumes on the next tick.
+    Deferred,
     /// Coroutine ran to completion with final return value.
     Completed(ScriptVal),
 }
@@ -136,12 +169,12 @@ pub enum VmState {
 pub enum ScriptError {
     /// Bytecode failed mount-time static validation.
     Validation(Vec<ScriptValidateError>),
-    /// Coroutine exhausted its per-tick step budget without yielding or halting.
+    /// Coroutine exhausted its own per-tick step budget without yielding or halting.
     BudgetExhausted {
         /// Configured step limit.
         limit: u32,
     },
-    /// Operand stack underflowed.
+    /// Operand stack underflowed within the active call frame.
     StackUnderflow {
         /// Instruction index.
         pc: usize,
@@ -151,9 +184,9 @@ pub enum ScriptError {
         /// Instruction index.
         pc: usize,
     },
-    /// Subroutine call stack exceeded `max_call_depth`.
+    /// Subroutine call nesting exceeded `max_call_depth`.
     CallDepthExceeded {
-        /// Maximum call frames permitted.
+        /// Maximum nested subroutine calls permitted.
         limit: usize,
     },
     /// Instruction expected a different runtime value type.
@@ -229,6 +262,10 @@ impl std::error::Error for ScriptError {}
 #[derive(Debug, Clone)]
 struct Frame {
     return_pc: usize,
+    /// Lowest operand-stack index owned by this frame; instructions inside this
+    /// frame cannot read or pop below `stack_base`, and `Return` truncates back
+    /// to `stack_base` before pushing the return value.
+    stack_base: usize,
     locals: Vec<ScriptVal>,
 }
 
@@ -259,6 +296,7 @@ impl<HostOp> ScriptVm<HostOp> {
             pc: 0,
             frames: vec![Frame {
                 return_pc: 0,
+                stack_base: 0,
                 locals,
             }],
             stack: Vec::with_capacity(16),
@@ -285,7 +323,8 @@ impl<HostOp> ScriptVm<HostOp> {
     ///
     /// Returns [`ScriptError::InvalidState`] if the coroutine is not waiting on
     /// `signal`, or [`ScriptError::StringTooLong`] / [`ScriptError::StackOverflow`]
-    /// if `value` violates `budget`.
+    /// if `value` violates `budget` (transitioning the VM to [`VmState::Faulted`]
+    /// on stack overflow).
     pub fn resume_signal(
         &mut self,
         signal: &str,
@@ -307,7 +346,8 @@ impl<HostOp> ScriptVm<HostOp> {
     ///
     /// Returns [`ScriptError::InvalidState`] if the coroutine is not waiting on
     /// `token`, or [`ScriptError::StringTooLong`] / [`ScriptError::StackOverflow`]
-    /// if `value` violates `budget`.
+    /// if `value` violates `budget` (transitioning the VM to [`VmState::Faulted`]
+    /// on stack overflow).
     pub fn resume_host(
         &mut self,
         token: u64,
@@ -342,7 +382,8 @@ impl<HostOp> ScriptVm<HostOp> {
         Ok(())
     }
 
-    /// Advances this coroutine for one simulation tick under `budget`.
+    /// Advances this coroutine for one simulation tick under `budget` and
+    /// authoritative execution identity `ctx`.
     ///
     /// # Errors
     ///
@@ -351,17 +392,23 @@ impl<HostOp> ScriptVm<HostOp> {
     /// faulted coroutine, which returns [`ScriptError::InvalidState`]).
     pub fn step_tick(
         &mut self,
+        ctx: &ExecContext<'_>,
         host: &mut dyn ScriptHost<HostOp>,
         budget: ScriptBudget,
     ) -> Result<VmYield, ScriptError> {
         let mut steps = 0u32;
-        self.step_tick_counted(host, budget, &mut steps)
+        self.step_tick_bounded(ctx, host, budget, budget.max_steps_per_tick, &mut steps)
     }
 
-    pub(crate) fn step_tick_counted(
+    /// Advances this coroutine with both an individual `budget.max_steps_per_tick`
+    /// limit (violation faults the coroutine) and a `shared_remaining` limit
+    /// (reaching it defers the coroutine cleanly without faulting).
+    pub(crate) fn step_tick_bounded(
         &mut self,
+        ctx: &ExecContext<'_>,
         host: &mut dyn ScriptHost<HostOp>,
         budget: ScriptBudget,
+        shared_remaining: u32,
         steps: &mut u32,
     ) -> Result<VmYield, ScriptError> {
         match &self.state {
@@ -384,7 +431,7 @@ impl<HostOp> ScriptVm<HostOp> {
             VmState::Running => {}
         }
 
-        match self.run_loop(host, budget, steps) {
+        match self.run_loop(ctx, host, budget, shared_remaining, steps) {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
                 self.state = VmState::Faulted;
@@ -393,15 +440,41 @@ impl<HostOp> ScriptVm<HostOp> {
         }
     }
 
-    fn charge(steps: &mut u32, cost: u32, limit: u32) -> Result<(), ScriptError> {
+    /// Attempts to charge `cost` against `budget.max_steps_per_tick` and
+    /// `shared_remaining`.
+    /// - Returns `Ok(true)` if charged cleanly.
+    /// - Returns `Ok(false)` if `cost` fits within `per_coro_limit` but exceeds
+    ///   `shared_remaining` (caller should defer without advancing `pc`).
+    /// - Returns `Err(BudgetExhausted)` if `cost` exceeds `per_coro_limit`.
+    fn try_charge(
+        steps: &mut u32,
+        cost: u32,
+        per_coro_limit: u32,
+        shared_remaining: u32,
+    ) -> Result<bool, ScriptError> {
         let Some(next) = steps.checked_add(cost) else {
-            return Err(ScriptError::BudgetExhausted { limit });
+            return Err(ScriptError::BudgetExhausted {
+                limit: per_coro_limit,
+            });
         };
-        if next > limit {
-            return Err(ScriptError::BudgetExhausted { limit });
+        if next > per_coro_limit {
+            return Err(ScriptError::BudgetExhausted {
+                limit: per_coro_limit,
+            });
+        }
+        if next > shared_remaining {
+            return Ok(false);
         }
         *steps = next;
-        Ok(())
+        Ok(true)
+    }
+
+    fn stack_base(&self) -> usize {
+        self.frames.last().map_or(0, |f| f.stack_base)
+    }
+
+    fn frame_stack_len(&self) -> usize {
+        self.stack.len().saturating_sub(self.stack_base())
     }
 
     fn push(&mut self, val: ScriptVal, budget: ScriptBudget) -> Result<(), ScriptError> {
@@ -419,15 +492,18 @@ impl<HostOp> ScriptVm<HostOp> {
     }
 
     fn pop(&mut self) -> Result<ScriptVal, ScriptError> {
-        self.stack
-            .pop()
-            .ok_or(ScriptError::StackUnderflow { pc: self.pc })
+        if self.frame_stack_len() == 0 {
+            return Err(ScriptError::StackUnderflow { pc: self.pc });
+        }
+        Ok(self.stack.pop().expect("frame_stack_len > 0"))
     }
 
     fn run_loop(
         &mut self,
+        ctx: &ExecContext<'_>,
         host: &mut dyn ScriptHost<HostOp>,
         budget: ScriptBudget,
+        shared_remaining: u32,
         steps: &mut u32,
     ) -> Result<VmYield, ScriptError> {
         let program = Arc::clone(&self.program);
@@ -436,8 +512,21 @@ impl<HostOp> ScriptVm<HostOp> {
                 self.state = VmState::Completed;
                 return Ok(VmYield::Completed(ScriptVal::Unit));
             }
-            Self::charge(steps, 1, budget.max_steps_per_tick)?;
-            match &program.code[self.pc] {
+            let instr = &program.code[self.pc];
+            let base_cost = match instr {
+                Instr::HostCall { step_cost, .. } => *step_cost,
+                _ => 1,
+            };
+            if !Self::try_charge(
+                steps,
+                base_cost,
+                budget.max_steps_per_tick,
+                shared_remaining,
+            )? {
+                return Ok(VmYield::Deferred);
+            }
+
+            match instr {
                 Instr::Nop => {
                     self.pc += 1;
                 }
@@ -450,11 +539,10 @@ impl<HostOp> ScriptVm<HostOp> {
                     self.pc += 1;
                 }
                 Instr::Dup => {
-                    let top = self
-                        .stack
-                        .last()
-                        .cloned()
-                        .ok_or(ScriptError::StackUnderflow { pc: self.pc })?;
+                    if self.frame_stack_len() == 0 {
+                        return Err(ScriptError::StackUnderflow { pc: self.pc });
+                    }
+                    let top = self.stack.last().cloned().expect("frame_stack_len > 0");
                     self.push(top, budget)?;
                     self.pc += 1;
                 }
@@ -495,13 +583,15 @@ impl<HostOp> ScriptVm<HostOp> {
                     }
                 }
                 Instr::Call { target, arity } => {
-                    if self.frames.len() >= budget.max_call_depth {
+                    // `frames.len() - 1` is the number of active subroutine calls
+                    // beneath the root frame.
+                    if self.frames.len().saturating_sub(1) >= budget.max_call_depth {
                         return Err(ScriptError::CallDepthExceeded {
                             limit: budget.max_call_depth,
                         });
                     }
                     let arity_usize = usize::from(*arity);
-                    if self.stack.len() < arity_usize {
+                    if self.frame_stack_len() < arity_usize {
                         return Err(ScriptError::StackUnderflow { pc: self.pc });
                     }
                     let start = self.stack.len() - arity_usize;
@@ -509,8 +599,10 @@ impl<HostOp> ScriptVm<HostOp> {
                     for (idx, arg) in self.stack.drain(start..).enumerate() {
                         locals[idx] = arg;
                     }
+                    let callee_base = self.stack.len();
                     self.frames.push(Frame {
                         return_pc: self.pc + 1,
+                        stack_base: callee_base,
                         locals,
                     });
                     self.pc = *target as usize;
@@ -518,6 +610,8 @@ impl<HostOp> ScriptVm<HostOp> {
                 Instr::Return => {
                     let ret_val = self.pop()?;
                     let frame = self.frames.pop().expect("active frame");
+                    // Drop any unconsumed temporaries left by the returning frame.
+                    self.stack.truncate(frame.stack_base);
                     if self.frames.is_empty() {
                         self.state = VmState::Completed;
                         return Ok(VmYield::Completed(ret_val));
@@ -530,7 +624,7 @@ impl<HostOp> ScriptVm<HostOp> {
                     arg_count,
                 } => {
                     let argc = usize::from(*arg_count);
-                    if self.stack.len() < argc {
+                    if self.frame_stack_len() < argc {
                         return Err(ScriptError::StackUnderflow { pc: self.pc });
                     }
                     let start = self.stack.len() - argc;
@@ -546,18 +640,22 @@ impl<HostOp> ScriptVm<HostOp> {
                         expr_args.push(ev);
                     }
                     let expr_prog = &program.exprs[*expr_index as usize];
-                    let remaining = budget.max_steps_per_tick.saturating_sub(*steps);
+                    let effective_limit = budget.max_steps_per_tick.min(shared_remaining);
+                    let remaining = effective_limit.saturating_sub(*steps);
                     let expr_budget = EvalBudget {
                         max_steps: remaining,
                         max_stack: budget.max_stack,
                         max_string_bytes: budget.max_string_bytes,
                     };
                     let mut fallback = NoHost;
-                    let expr_host: &mut dyn HostEnv = host.expr_host_opt().unwrap_or(&mut fallback);
-                    let (res, expr_steps) =
-                        eval_with_host_counted(expr_prog, &expr_args, expr_host, expr_budget)
-                            .map_err(|error| ScriptError::ExprError { pc: self.pc, error })?;
-                    Self::charge(steps, expr_steps, budget.max_steps_per_tick)?;
+                    let expr_host: &mut dyn HostEnv =
+                        host.expr_host_opt(ctx).unwrap_or(&mut fallback);
+                    let (eval_res, expr_steps) =
+                        eval_with_host_counted(expr_prog, &expr_args, expr_host, expr_budget);
+                    // ALWAYS charge exact expression steps on BOTH success and failure!
+                    *steps = steps.saturating_add(expr_steps);
+                    let res =
+                        eval_res.map_err(|error| ScriptError::ExprError { pc: self.pc, error })?;
                     self.push(ScriptVal::from_expr_val(res), budget)?;
                     self.pc += 1;
                 }
@@ -565,12 +663,12 @@ impl<HostOp> ScriptVm<HostOp> {
                     if self.stack.len() >= budget.max_stack {
                         return Err(ScriptError::StackOverflow { pc: self.pc });
                     }
-                    let val = host
-                        .read_flag(key)
-                        .map_err(|message| ScriptError::HostError {
-                            pc: self.pc,
-                            message,
-                        })?;
+                    let val =
+                        host.read_flag(ctx, key)
+                            .map_err(|message| ScriptError::HostError {
+                                pc: self.pc,
+                                message,
+                            })?;
                     self.push(ScriptVal::Bool(val), budget)?;
                     self.pc += 1;
                 }
@@ -579,7 +677,7 @@ impl<HostOp> ScriptVm<HostOp> {
                         pc: self.pc,
                         expected: "bool",
                     })?;
-                    host.write_flag(key, val)
+                    host.write_flag(ctx, key, val)
                         .map_err(|message| ScriptError::HostError {
                             pc: self.pc,
                             message,
@@ -590,12 +688,12 @@ impl<HostOp> ScriptVm<HostOp> {
                     if self.stack.len() >= budget.max_stack {
                         return Err(ScriptError::StackOverflow { pc: self.pc });
                     }
-                    let val = host
-                        .read_var(key)
-                        .map_err(|message| ScriptError::HostError {
-                            pc: self.pc,
-                            message,
-                        })?;
+                    let val =
+                        host.read_var(ctx, key)
+                            .map_err(|message| ScriptError::HostError {
+                                pc: self.pc,
+                                message,
+                            })?;
                     self.push(ScriptVal::Int(val), budget)?;
                     self.pc += 1;
                 }
@@ -604,7 +702,7 @@ impl<HostOp> ScriptVm<HostOp> {
                         pc: self.pc,
                         expected: "int",
                     })?;
-                    host.write_var(key, val)
+                    host.write_var(ctx, key, val)
                         .map_err(|message| ScriptError::HostError {
                             pc: self.pc,
                             message,
@@ -615,9 +713,6 @@ impl<HostOp> ScriptVm<HostOp> {
                     self.pc += 1;
                     let reason = match kind {
                         YieldKind::WaitFrames(frames) => {
-                            // `frames == 0` yields for the rest of the current tick and
-                            // resumes immediately on the next tick; `frames == N` waits
-                            // N additional ticks (so `N - 1` remaining after this tick).
                             WaitReason::Frames(frames.saturating_sub(1))
                         }
                         YieldKind::WaitSignal(sig) => WaitReason::Signal(sig.clone()),
@@ -625,16 +720,9 @@ impl<HostOp> ScriptVm<HostOp> {
                     self.state = VmState::Waiting(reason.clone());
                     return Ok(VmYield::Suspended(reason));
                 }
-                Instr::HostCall {
-                    op,
-                    arity,
-                    step_cost,
-                } => {
-                    if *step_cost > 1 {
-                        Self::charge(steps, *step_cost - 1, budget.max_steps_per_tick)?;
-                    }
+                Instr::HostCall { op, arity, .. } => {
                     let argc = usize::from(*arity);
-                    if self.stack.len() < argc {
+                    if self.frame_stack_len() < argc {
                         return Err(ScriptError::StackUnderflow { pc: self.pc });
                     }
                     let start = self.stack.len() - argc;
@@ -643,12 +731,12 @@ impl<HostOp> ScriptVm<HostOp> {
                         return Err(ScriptError::StackOverflow { pc: self.pc });
                     }
                     let args: Vec<ScriptVal> = self.stack.drain(start..).collect();
-                    let step = host
-                        .exec(op, &args)
-                        .map_err(|message| ScriptError::HostError {
-                            pc: self.pc,
-                            message,
-                        })?;
+                    let step =
+                        host.exec(ctx, op, &args)
+                            .map_err(|message| ScriptError::HostError {
+                                pc: self.pc,
+                                message,
+                            })?;
                     self.pc += 1;
                     match step {
                         HostStep::Return(val) => {

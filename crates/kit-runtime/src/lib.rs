@@ -28,12 +28,12 @@ pub mod hooks;
 pub mod order;
 pub mod provider;
 
-pub use budget::{RuntimeBudget, RuntimeBudgetError};
+pub use budget::{DispatchScope, DispatchTracker, RuntimeBudget, RuntimeBudgetError};
 pub use commands::{CapabilitySet, CommandBuffer, CommandEnvelope, CommandError, CommandPolicy};
 pub use hooks::{
     HookConflict, HookError, HookId, HookMeta, HookPhase, HookRegistration, HookRegistry,
 };
-pub use order::PackOrderGraph;
+pub use order::{OrderGraphError, PackOrderGraph};
 pub use provider::{
     ProviderConflict, ProviderError, ProviderRegistration, ProviderRegistry, ProviderSlotId,
     ProviderSource,

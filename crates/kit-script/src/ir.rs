@@ -7,7 +7,11 @@ use std::fmt;
 /// Cooperative suspension directive executed by [`Instr::Yield`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YieldKind {
-    /// Pause for `frames` simulation ticks (`0` yields for the current tick boundary).
+    /// Pause execution across tick boundaries:
+    /// - `WaitFrames(0)` and `WaitFrames(1)` both end the current tick and
+    ///   resume on the very next tick (`WaitReason::Frames(0)`).
+    /// - `WaitFrames(n)` for `n >= 2` skips `n - 1` full ticks before resuming
+    ///   on the `n`-th subsequent tick.
     WaitFrames(u32),
     /// Pause until the host resumes this coroutine on `signal` with a [`ScriptVal`].
     WaitSignal(String),
@@ -86,9 +90,15 @@ pub struct ScriptLimits {
     pub max_locals: u16,
     /// Maximum embedded `kit-expr` programs.
     pub max_exprs: usize,
-    /// Maximum byte length of any single string constant or key in bytecode.
+    /// Maximum aggregate bytecode instructions across all embedded expressions.
+    pub max_total_expr_instructions: usize,
+    /// Maximum aggregate lookup-table points across all embedded expressions.
+    pub max_total_expr_table_points: usize,
+    /// Maximum byte length of any single string constant or key (including
+    /// literals inside embedded expressions).
     pub max_string_bytes: usize,
-    /// Maximum aggregate string bytes across the entire program.
+    /// Maximum aggregate string bytes across the program and all embedded
+    /// expressions.
     pub max_total_string_bytes: usize,
 }
 
@@ -98,6 +108,8 @@ impl Default for ScriptLimits {
             max_instructions: 4096,
             max_locals: 64,
             max_exprs: 256,
+            max_total_expr_instructions: 16_384,
+            max_total_expr_table_points: 2_048,
             max_string_bytes: 4096,
             max_total_string_bytes: 64 * 1024,
         }
@@ -244,6 +256,36 @@ impl<HostOp> ScriptProgram<HostOp> {
         }
 
         let mut total_str_bytes = 0usize;
+        let mut total_expr_instrs = 0usize;
+        let mut total_expr_table_pts = 0usize;
+        for expr in &self.exprs {
+            let max_lit = expr.max_string_bytes();
+            if max_lit > limits.max_string_bytes {
+                errors.push(ScriptValidateError::LimitExceeded {
+                    limit: "embedded expression string byte length",
+                    found: max_lit,
+                    max: limits.max_string_bytes,
+                });
+            }
+            total_str_bytes = total_str_bytes.saturating_add(expr.string_bytes());
+            total_expr_instrs = total_expr_instrs.saturating_add(expr.instruction_count());
+            total_expr_table_pts = total_expr_table_pts.saturating_add(expr.table_point_count());
+        }
+        if total_expr_instrs > limits.max_total_expr_instructions {
+            errors.push(ScriptValidateError::LimitExceeded {
+                limit: "total embedded expression instruction count",
+                found: total_expr_instrs,
+                max: limits.max_total_expr_instructions,
+            });
+        }
+        if total_expr_table_pts > limits.max_total_expr_table_points {
+            errors.push(ScriptValidateError::LimitExceeded {
+                limit: "total embedded expression table points",
+                found: total_expr_table_pts,
+                max: limits.max_total_expr_table_points,
+            });
+        }
+
         let mut check_str = |len: usize, errors: &mut Vec<ScriptValidateError>| {
             if len > limits.max_string_bytes {
                 errors.push(ScriptValidateError::LimitExceeded {

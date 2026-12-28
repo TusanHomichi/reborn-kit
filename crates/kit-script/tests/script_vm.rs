@@ -1,13 +1,14 @@
 //! Integration tests for `kit-script`: cooperative coroutine VM, embedded
-//! `kit-expr` evaluation, frame/signal/host waits, subroutines, budgets, static
-//! validation, and deterministic multi-coroutine scheduling.
+//! `kit-expr` exact step accounting (including failures), frame/signal/host
+//! waits, call-frame stack isolation, shared-budget deferral, authoritative
+//! `ExecContext`, static validation, and deterministic multi-coroutine scheduling.
 
 use kit_expr::{CompileLimits, HostRegistry, Signature, ValTy, compile};
 use kit_pack::manifest::PackId;
 use kit_script::{
-    HostStep, Instr, SchedulerBudget, SchedulerLimits, ScriptBudget, ScriptError, ScriptHost,
-    ScriptLimits, ScriptProgram, ScriptScheduler, ScriptVal, ScriptValidateError, ScriptVm,
-    VmState, VmYield, WaitReason, YieldKind,
+    CoroutineId, ExecContext, HostStep, Instr, SchedulerBudget, SchedulerLimits, ScriptBudget,
+    ScriptError, ScriptHost, ScriptLimits, ScriptProgram, ScriptScheduler, ScriptVal,
+    ScriptValidateError, ScriptVm, VmState, VmYield, WaitReason, YieldKind,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -23,10 +24,18 @@ struct DemoHost {
     log: Vec<String>,
     flags: BTreeMap<String, bool>,
     vars: BTreeMap<String, i64>,
+    seen_owners: Vec<(CoroutineId, String, usize)>,
 }
 
 impl ScriptHost<DemoOp> for DemoHost {
-    fn exec(&mut self, op: &DemoOp, args: &[ScriptVal]) -> Result<HostStep, String> {
+    fn exec(
+        &mut self,
+        ctx: &ExecContext<'_>,
+        op: &DemoOp,
+        args: &[ScriptVal],
+    ) -> Result<HostStep, String> {
+        self.seen_owners
+            .push((ctx.coroutine, ctx.owner.as_str().to_owned(), ctx.layer));
         match op {
             DemoOp::Log => {
                 let msg = args
@@ -40,28 +49,35 @@ impl ScriptHost<DemoOp> for DemoHost {
         }
     }
 
-    fn read_flag(&mut self, key: &str) -> Result<bool, String> {
+    fn read_flag(&mut self, _ctx: &ExecContext<'_>, key: &str) -> Result<bool, String> {
         Ok(*self.flags.get(key).unwrap_or(&false))
     }
 
-    fn write_flag(&mut self, key: &str, value: bool) -> Result<(), String> {
+    fn write_flag(&mut self, _ctx: &ExecContext<'_>, key: &str, value: bool) -> Result<(), String> {
         self.flags.insert(key.to_owned(), value);
         Ok(())
     }
 
-    fn read_var(&mut self, key: &str) -> Result<i64, String> {
+    fn read_var(&mut self, _ctx: &ExecContext<'_>, key: &str) -> Result<i64, String> {
         Ok(*self.vars.get(key).unwrap_or(&0))
     }
 
-    fn write_var(&mut self, key: &str, value: i64) -> Result<(), String> {
+    fn write_var(&mut self, _ctx: &ExecContext<'_>, key: &str, value: i64) -> Result<(), String> {
         self.vars.insert(key.to_owned(), value);
         Ok(())
     }
 }
 
+fn demo_ctx(owner: &PackId) -> ExecContext<'_> {
+    ExecContext {
+        coroutine: CoroutineId(0),
+        owner,
+        layer: 1,
+    }
+}
+
 #[test]
-fn coroutine_runs_embedded_expr_waits_frames_and_resumes_host_choice() {
-    // Embedded expression: (x * 10) + choice
+fn coroutine_runs_embedded_expr_waits_frames_0_1_2_and_resumes_host_choice() {
     let sig = Signature::new(ValTy::Int)
         .param("x", ValTy::Int)
         .param("choice", ValTy::Int);
@@ -83,7 +99,9 @@ fn coroutine_runs_embedded_expr_waits_frames_and_resumes_host_choice() {
                 arity: 1,
                 step_cost: 2,
             },
-            Instr::Pop, // discard Unit return of Log
+            Instr::Pop,
+            Instr::Yield(YieldKind::WaitFrames(0)),
+            Instr::Yield(YieldKind::WaitFrames(1)),
             Instr::Yield(YieldKind::WaitFrames(2)),
             Instr::Push(ScriptVal::Int(4)),
             Instr::HostCall {
@@ -101,33 +119,44 @@ fn coroutine_runs_embedded_expr_waits_frames_and_resumes_host_choice() {
         ],
     ));
 
+    let owner = PackId::new("demo").unwrap();
+    let ctx = demo_ctx(&owner);
     let mut host = DemoHost::default();
     let mut vm = ScriptVm::new(prog, &ScriptLimits::default()).unwrap();
     let budget = ScriptBudget::default();
 
-    // Tick 1: logs "hello" and suspends for WaitFrames(2) -> 1 frame remaining.
+    // WaitFrames(0) -> Frames(0), resumes next tick.
     assert_eq!(
-        vm.step_tick(&mut host, budget).unwrap(),
-        VmYield::Suspended(WaitReason::Frames(1))
+        vm.step_tick(&ctx, &mut host, budget).unwrap(),
+        VmYield::Suspended(WaitReason::Frames(0))
     );
     assert_eq!(host.log, vec!["hello"]);
 
-    // Tick 2: decrements remaining frames to 0.
+    // WaitFrames(1) -> Frames(0), resumes next tick.
     assert_eq!(
-        vm.step_tick(&mut host, budget).unwrap(),
+        vm.step_tick(&ctx, &mut host, budget).unwrap(),
         VmYield::Suspended(WaitReason::Frames(0))
     );
 
-    // Tick 3: resumes, hits AskChoice { token: 99 } -> yields WaitReason::Host(99).
+    // WaitFrames(2) -> Frames(1), skips 1 tick -> Frames(0), resumes next tick.
     assert_eq!(
-        vm.step_tick(&mut host, budget).unwrap(),
+        vm.step_tick(&ctx, &mut host, budget).unwrap(),
+        VmYield::Suspended(WaitReason::Frames(1))
+    );
+    assert_eq!(
+        vm.step_tick(&ctx, &mut host, budget).unwrap(),
+        VmYield::Suspended(WaitReason::Frames(0))
+    );
+
+    // AskChoice yields WaitReason::Host(99).
+    assert_eq!(
+        vm.step_tick(&ctx, &mut host, budget).unwrap(),
         VmYield::Suspended(WaitReason::Host(99))
     );
 
-    // Resume with player choice = 7 -> EvalExpr(4, 7) = 47 -> writes var & returns 47!
     vm.resume_host(99, ScriptVal::Int(7), budget).unwrap();
     assert_eq!(
-        vm.step_tick(&mut host, budget).unwrap(),
+        vm.step_tick(&ctx, &mut host, budget).unwrap(),
         VmYield::Completed(ScriptVal::Int(47))
     );
     assert_eq!(host.vars.get("demo:score"), Some(&47));
@@ -135,36 +164,21 @@ fn coroutine_runs_embedded_expr_waits_frames_and_resumes_host_choice() {
 }
 
 #[test]
-fn subroutines_recursion_limit_and_scheduler_signal_isolation() {
-    let inc_sig = Signature::new(ValTy::Int).param("v", ValTy::Int);
-    let inc_expr2 = compile(
-        "v + 1",
-        &inc_sig,
+fn failing_expressions_still_charge_shared_steps_and_shared_budget_defers_siblings() {
+    // Expensive expression that runs a loop then divides by zero near the end!
+    let sig = Signature::new(ValTy::Int).param("d", ValTy::Int);
+    let fail_expr = compile(
+        "sum(20, 1) / d",
+        &sig,
         &HostRegistry::new(),
         &CompileLimits::default(),
     )
     .unwrap();
-    // 0: Push(41)
-    // 1: Call { target: 5, arity: 1 }
-    // 2: WriteVar("a:ans")
-    // 3: Yield(WaitSignal("go"))
-    // 4: Return
-    // 5: LoadLocal(0)
-    // 6: EvalExpr { expr_index: 0, arg_count: 1 }
-    // 7: Return
-    let prog_good = Arc::new(ScriptProgram::<DemoOp>::new(
-        1,
-        vec![inc_expr2],
+    let prog_fail = Arc::new(ScriptProgram::<DemoOp>::new(
+        0,
+        vec![fail_expr],
         vec![
-            Instr::Push(ScriptVal::Int(41)),
-            Instr::Call {
-                target: 5,
-                arity: 1,
-            },
-            Instr::WriteVar("a:ans".to_owned()),
-            Instr::Yield(YieldKind::WaitSignal("go".to_owned())),
-            Instr::Return,
-            Instr::LoadLocal(0),
+            Instr::Push(ScriptVal::Int(0)),
             Instr::EvalExpr {
                 expr_index: 0,
                 arg_count: 1,
@@ -173,47 +187,239 @@ fn subroutines_recursion_limit_and_scheduler_signal_isolation() {
         ],
     ));
 
-    // Program B: infinite recursion -> faults cleanly without affecting Program A!
-    let prog_bad = Arc::new(ScriptProgram::<DemoOp>::new(
+    // Sibling coroutine that needs 4 steps and waits 1 tick before running.
+    let prog_sibling = Arc::new(ScriptProgram::<DemoOp>::new(
         0,
         vec![],
-        vec![Instr::Call {
-            target: 0,
-            arity: 0,
-        }],
+        vec![
+            Instr::Nop,
+            Instr::Nop,
+            Instr::Push(ScriptVal::Int(77)),
+            Instr::Return,
+        ],
     ));
 
     let mut sched = ScriptScheduler::new(SchedulerLimits::default());
-    let id_a = sched
-        .spawn(PackId::new("mod-a").unwrap(), prog_good)
+    let id_fail = sched
+        .spawn(1, PackId::new("bad").unwrap(), prog_fail)
         .unwrap();
-    let id_b = sched
-        .spawn(PackId::new("mod-b").unwrap(), prog_bad)
+    let id_sib = sched
+        .spawn(2, PackId::new("good").unwrap(), prog_sibling)
         .unwrap();
 
     let mut host = DemoHost::default();
-    let rep1 = sched.tick_all(&mut host, SchedulerBudget::default());
-    assert_eq!(host.vars.get("a:ans"), Some(&42));
-    assert_eq!(rep1.completed.len(), 0);
+    // Shared tick budget of 120: `prog_fail` burns >100 steps inside `sum(20, 1) / 0`
+    // before dividing by zero, leaving too few steps for `prog_sibling` to finish.
+    let rep1 = sched.tick_all(
+        &mut host,
+        SchedulerBudget {
+            max_total_steps_per_tick: 120,
+            coroutine: ScriptBudget {
+                max_steps_per_tick: 500,
+                ..ScriptBudget::default()
+            },
+        },
+    );
     assert_eq!(rep1.faulted.len(), 1);
-    assert_eq!(rep1.faulted[0].0, id_b);
-    assert!(matches!(
-        rep1.faulted[0].2,
-        ScriptError::CallDepthExceeded { .. }
-    ));
+    assert_eq!(rep1.faulted[0].0, id_fail);
+    assert!(matches!(rep1.faulted[0].2, ScriptError::ExprError { .. }));
+    assert!(
+        rep1.steps_used > 100,
+        "failed expression steps must be charged, got {}",
+        rep1.steps_used
+    );
+    // Sibling MUST be deferred (NOT faulted or removed!).
+    assert_eq!(rep1.deferred, vec![id_sib]);
     assert_eq!(sched.active_count(), 1);
 
-    // Deliver signal "go" -> wakes id_a deterministically.
-    let woken = sched
-        .deliver_signal("go", &ScriptVal::Int(100), ScriptBudget::default())
-        .unwrap();
-    assert_eq!(woken, vec![id_a]);
-
+    // Next tick: deferred sibling completes cleanly!
     let rep2 = sched.tick_all(&mut host, SchedulerBudget::default());
+    assert!(rep2.faulted.is_empty());
     assert_eq!(rep2.completed.len(), 1);
-    assert_eq!(rep2.completed[0].0, id_a);
-    assert_eq!(rep2.completed[0].2, ScriptVal::Int(100));
-    assert_eq!(sched.active_count(), 0);
+    assert_eq!(rep2.completed[0].0, id_sib);
+    assert_eq!(rep2.completed[0].2, ScriptVal::Int(77));
+}
+
+#[test]
+fn subroutines_isolate_caller_stack_clean_temporaries_and_enforce_call_depth_0_and_1() {
+    let owner = PackId::new("sub").unwrap();
+    let ctx = demo_ctx(&owner);
+    let mut host = DemoHost::default();
+
+    // 1. Zero-arg callee trying to `Return` caller's operand fails with StackUnderflow!
+    let bad_callee = Arc::new(ScriptProgram::<DemoOp>::new(
+        0,
+        vec![],
+        vec![
+            Instr::Push(ScriptVal::Int(999)), // caller's operand
+            Instr::Call {
+                target: 3,
+                arity: 0,
+            },
+            Instr::Return,
+            // Callee at pc 3 pushes nothing and tries to Return!
+            Instr::Return,
+        ],
+    ));
+    let mut vm1 = ScriptVm::new(bad_callee, &ScriptLimits::default()).unwrap();
+    let err = vm1
+        .step_tick(&ctx, &mut host, ScriptBudget::default())
+        .expect_err("callee must not consume caller operand");
+    assert!(matches!(err, ScriptError::StackUnderflow { pc: 3 }));
+
+    // 2. Callee pushing extra temporaries truncates cleanly back to caller's stack on Return!
+    let messy_callee = Arc::new(ScriptProgram::<DemoOp>::new(
+        0,
+        vec![],
+        vec![
+            Instr::Push(ScriptVal::Int(10)), // caller value beneath call
+            Instr::Call {
+                target: 4,
+                arity: 0,
+            },
+            Instr::Pop,    // discard callee's return value (20)
+            Instr::Return, // must return caller's 10, NOT leaked temporary 555!
+            // Callee at pc 4 pushes leaked temp 555, then return value 20:
+            Instr::Push(ScriptVal::Int(555)),
+            Instr::Push(ScriptVal::Int(20)),
+            Instr::Return,
+        ],
+    ));
+    let mut vm2 = ScriptVm::new(messy_callee.clone(), &ScriptLimits::default()).unwrap();
+    assert_eq!(
+        vm2.step_tick(&ctx, &mut host, ScriptBudget::default())
+            .unwrap(),
+        VmYield::Completed(ScriptVal::Int(10))
+    );
+
+    // 3. `max_call_depth = 0` rejects the first Call; `max_call_depth = 1` allows it!
+    let mut vm_d0 = ScriptVm::new(messy_callee.clone(), &ScriptLimits::default()).unwrap();
+    let err0 = vm_d0
+        .step_tick(
+            &ctx,
+            &mut host,
+            ScriptBudget {
+                max_call_depth: 0,
+                ..ScriptBudget::default()
+            },
+        )
+        .expect_err("max_call_depth 0 must forbid first call");
+    assert!(matches!(err0, ScriptError::CallDepthExceeded { limit: 0 }));
+
+    let mut vm_d1 = ScriptVm::new(messy_callee, &ScriptLimits::default()).unwrap();
+    assert_eq!(
+        vm_d1
+            .step_tick(
+                &ctx,
+                &mut host,
+                ScriptBudget {
+                    max_call_depth: 1,
+                    ..ScriptBudget::default()
+                },
+            )
+            .unwrap(),
+        VmYield::Completed(ScriptVal::Int(10))
+    );
+}
+
+#[test]
+fn deliver_signal_wakes_valid_waiters_and_reaps_stack_overflowing_waiter() {
+    // Normal waiter: empty stack when yielding.
+    let prog_ok = Arc::new(ScriptProgram::<DemoOp>::new(
+        0,
+        vec![],
+        vec![
+            Instr::Yield(YieldKind::WaitSignal("ping".to_owned())),
+            Instr::Return,
+        ],
+    ));
+    // Stack-full waiter: fills stack to 2 before yielding; under max_stack=2,
+    // signal delivery overflows and must reap ONLY this waiter!
+    let prog_full = Arc::new(ScriptProgram::<DemoOp>::new(
+        0,
+        vec![],
+        vec![
+            Instr::Push(ScriptVal::Int(1)),
+            Instr::Push(ScriptVal::Int(2)),
+            Instr::Yield(YieldKind::WaitSignal("ping".to_owned())),
+            Instr::Return,
+        ],
+    ));
+
+    let mut sched = ScriptScheduler::new(SchedulerLimits::default());
+    let id1 = sched
+        .spawn(1, PackId::new("a").unwrap(), prog_ok.clone())
+        .unwrap();
+    let id2 = sched
+        .spawn(2, PackId::new("b").unwrap(), prog_full)
+        .unwrap();
+    let id3 = sched.spawn(3, PackId::new("c").unwrap(), prog_ok).unwrap();
+
+    let mut host = DemoHost::default();
+    let tight = ScriptBudget {
+        max_stack: 2,
+        ..ScriptBudget::default()
+    };
+    let rep_init = sched.tick_all(
+        &mut host,
+        SchedulerBudget {
+            coroutine: tight,
+            ..SchedulerBudget::default()
+        },
+    );
+    assert!(rep_init.faulted.is_empty());
+    assert_eq!(sched.active_count(), 3);
+
+    let sig_rep = sched.deliver_signal("ping", &ScriptVal::Int(9), tight);
+    assert_eq!(sig_rep.woken, vec![id1, id3]);
+    assert_eq!(sig_rep.faulted.len(), 1);
+    assert_eq!(sig_rep.faulted[0].0, id2);
+    assert!(matches!(
+        sig_rep.faulted[0].2,
+        ScriptError::StackOverflow { .. }
+    ));
+    assert_eq!(
+        sched.active_count(),
+        2,
+        "faulted waiter must be reaped immediately"
+    );
+
+    let rep_end = sched.tick_all(
+        &mut host,
+        SchedulerBudget {
+            coroutine: tight,
+            ..SchedulerBudget::default()
+        },
+    );
+    assert_eq!(rep_end.completed.len(), 2);
+    assert!(rep_end.faulted.is_empty());
+}
+
+#[test]
+fn static_validator_enforces_embedded_expr_string_and_instruction_limits() {
+    let big_lit = format!("\"{}\"", "z".repeat(200));
+    let expr = compile(
+        &big_lit,
+        &Signature::new(ValTy::Str),
+        &HostRegistry::new(),
+        &CompileLimits::default(),
+    )
+    .unwrap();
+    let prog = ScriptProgram::<DemoOp>::new(0, vec![expr.clone(), expr], vec![Instr::Halt]);
+    let errs = prog
+        .validate(&ScriptLimits {
+            max_string_bytes: 256,
+            max_total_string_bytes: 300, // 2 * 200 = 400 > 300!
+            ..ScriptLimits::default()
+        })
+        .expect_err("embedded expression constants must count against max_total_string_bytes");
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        ScriptValidateError::LimitExceeded {
+            limit: "total string bytes",
+            ..
+        }
+    )));
 }
 
 #[test]

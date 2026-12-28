@@ -1,9 +1,12 @@
-//! Deterministic cooperative multi-coroutine scheduler with shared per-tick
-//! budgets and per-coroutine fault isolation.
+//! Deterministic cooperative multi-coroutine scheduler with authoritative pack
+//! identity, shared per-tick budgets with non-destructive deferral, and
+//! per-coroutine fault isolation.
 
 use crate::ir::{ScriptLimits, ScriptProgram};
 use crate::val::ScriptVal;
-use crate::vm::{ScriptBudget, ScriptError, ScriptHost, ScriptVm, VmState, VmYield, WaitReason};
+use crate::vm::{
+    ExecContext, ScriptBudget, ScriptError, ScriptHost, ScriptVm, VmState, VmYield, WaitReason,
+};
 use kit_pack::manifest::PackId;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -41,9 +44,10 @@ impl Default for SchedulerLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedulerBudget {
     /// Total step budget shared across EVERY coroutine ticked in one frame.
+    /// When exhausted, remaining runnable coroutines are deferred to the next
+    /// tick (never faulted or removed).
     pub max_total_steps_per_tick: u32,
-    /// Per-coroutine stack, call-depth, and string bounds (its `max_steps_per_tick`
-    /// is also capped by the remaining shared tick budget).
+    /// Per-coroutine step, stack, call-depth, and string bounds.
     pub coroutine: ScriptBudget,
 }
 
@@ -93,14 +97,29 @@ impl std::error::Error for SchedulerError {}
 pub struct TickReport {
     /// Coroutines that completed cleanly during this tick `(id, owner_pack, return_val)`.
     pub completed: Vec<(CoroutineId, PackId, ScriptVal)>,
+    /// Coroutines deferred to a future tick because the shared tick budget ran
+    /// out before their individual step limit was reached.
+    pub deferred: Vec<CoroutineId>,
     /// Coroutines that faulted and were removed during this tick `(id, owner_pack, error)`.
     pub faulted: Vec<(CoroutineId, PackId, ScriptError)>,
-    /// Total VM steps consumed across all coroutines during this tick.
+    /// Total VM + expression + host steps consumed across all coroutines during
+    /// this tick (including steps consumed by failing expressions).
     pub steps_used: u32,
+}
+
+/// Outcome of delivering a named signal across all matching waiters.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SignalReport {
+    /// Coroutines woken cleanly in ascending [`CoroutineId`] order.
+    pub woken: Vec<CoroutineId>,
+    /// Coroutines that faulted while resuming (for example `StackOverflow` or
+    /// `StringTooLong`) and were immediately reaped from the scheduler.
+    pub faulted: Vec<(CoroutineId, PackId, ScriptError)>,
 }
 
 #[derive(Debug)]
 struct Entry<HostOp> {
+    layer: usize,
     owner: PackId,
     vm: ScriptVm<HostOp>,
 }
@@ -131,13 +150,15 @@ impl<HostOp> ScriptScheduler<HostOp> {
         self.active.len()
     }
 
-    /// Validates and spawns a new coroutine owned by `owner`.
+    /// Validates and spawns a new coroutine owned by `owner` at load-order
+    /// `layer`.
     ///
     /// # Errors
     ///
     /// [`SchedulerError`] if at capacity or `program` fails validation.
     pub fn spawn(
         &mut self,
+        layer: usize,
         owner: PackId,
         program: Arc<ScriptProgram<HostOp>>,
     ) -> Result<CoroutineId, SchedulerError> {
@@ -152,7 +173,7 @@ impl<HostOp> ScriptScheduler<HostOp> {
         let vm = ScriptVm::new(program, &self.limits.program).map_err(SchedulerError::Script)?;
         let id = CoroutineId(self.next_id);
         self.next_id = next;
-        self.active.insert(id, Entry { owner, vm });
+        self.active.insert(id, Entry { layer, owner, vm });
         Ok(id)
     }
 
@@ -161,7 +182,9 @@ impl<HostOp> ScriptScheduler<HostOp> {
         self.active.remove(&id).is_some()
     }
 
-    /// Wakes a specific coroutine waiting on a host `token`.
+    /// Wakes a specific coroutine waiting on a host `token`. If resumption
+    /// faults the coroutine (such as `StackOverflow`), it is immediately reaped
+    /// so no dead faulted entry lingers in the scheduler.
     ///
     /// # Errors
     ///
@@ -173,46 +196,65 @@ impl<HostOp> ScriptScheduler<HostOp> {
         value: ScriptVal,
         budget: ScriptBudget,
     ) -> Result<(), SchedulerError> {
-        let entry = self
-            .active
-            .get_mut(&id)
-            .ok_or(SchedulerError::UnknownCoroutine(id))?;
-        entry
-            .vm
-            .resume_host(token, value, budget)
-            .map_err(SchedulerError::Script)
+        let res = {
+            let entry = self
+                .active
+                .get_mut(&id)
+                .ok_or(SchedulerError::UnknownCoroutine(id))?;
+            entry.vm.resume_host(token, value, budget)
+        };
+        if let Err(err) = res {
+            if self
+                .active
+                .get(&id)
+                .is_some_and(|e| matches!(e.vm.state(), VmState::Faulted))
+            {
+                self.active.remove(&id);
+            }
+            return Err(SchedulerError::Script(err));
+        }
+        Ok(())
     }
 
     /// Delivers `signal` with `value` to every active coroutine currently
-    /// waiting on `signal` (in ascending [`CoroutineId`] order), returning the
-    /// IDs woken.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first [`ScriptError`] if `value` violates `budget` (such as
-    /// `StringTooLong` or `StackOverflow`).
+    /// waiting on `signal` (in ascending [`CoroutineId`] order), reporting both
+    /// woken coroutines and any waiters that faulted and were reaped.
     pub fn deliver_signal(
         &mut self,
         signal: &str,
         value: &ScriptVal,
         budget: ScriptBudget,
-    ) -> Result<Vec<CoroutineId>, (CoroutineId, ScriptError)> {
-        let mut woken = Vec::new();
-        for (&id, entry) in &mut self.active {
-            if matches!(entry.vm.state(), VmState::Waiting(WaitReason::Signal(s)) if s == signal) {
-                entry
-                    .vm
-                    .resume_signal(signal, value.clone(), budget)
-                    .map_err(|err| (id, err))?;
-                woken.push(id);
+    ) -> SignalReport {
+        let mut report = SignalReport::default();
+        let ids: Vec<CoroutineId> = self.active.keys().copied().collect();
+        for id in ids {
+            let matches_waiter = self.active.get(&id).is_some_and(|entry| {
+                matches!(entry.vm.state(), VmState::Waiting(WaitReason::Signal(s)) if s == signal)
+            });
+            if !matches_waiter {
+                continue;
+            }
+            let res = {
+                let entry = self.active.get_mut(&id).expect("checked present");
+                entry.vm.resume_signal(signal, value.clone(), budget)
+            };
+            match res {
+                Ok(()) => report.woken.push(id),
+                Err(err) => {
+                    if let Some(entry) = self.active.remove(&id) {
+                        report.faulted.push((id, entry.owner, err));
+                    }
+                }
             }
         }
-        Ok(woken)
+        report
     }
 
     /// Steps every active coroutine once in ascending [`CoroutineId`] order
-    /// under a shared [`SchedulerBudget`], reaping completed and faulted
-    /// coroutines cleanly.
+    /// under a shared [`SchedulerBudget`], passing each coroutine's
+    /// authoritative [`ExecContext`] to `host`, deferring runnable coroutines
+    /// cleanly when the shared tick budget runs out, and reaping completed or
+    /// faulted coroutines.
     pub fn tick_all(
         &mut self,
         host: &mut dyn ScriptHost<HostOp>,
@@ -223,23 +265,31 @@ impl<HostOp> ScriptScheduler<HostOp> {
         let mut total_steps = 0u32;
 
         for id in ids {
-            let remaining_shared = budget.max_total_steps_per_tick.saturating_sub(total_steps);
-            let coro_budget = ScriptBudget {
-                max_steps_per_tick: budget.coroutine.max_steps_per_tick.min(remaining_shared),
-                ..budget.coroutine
-            };
+            let shared_remaining = budget.max_total_steps_per_tick.saturating_sub(total_steps);
             let mut coro_steps = 0u32;
             let outcome = {
                 let Some(entry) = self.active.get_mut(&id) else {
                     continue;
                 };
-                entry
-                    .vm
-                    .step_tick_counted(host, coro_budget, &mut coro_steps)
+                let ctx = ExecContext {
+                    coroutine: id,
+                    owner: &entry.owner,
+                    layer: entry.layer,
+                };
+                entry.vm.step_tick_bounded(
+                    &ctx,
+                    host,
+                    budget.coroutine,
+                    shared_remaining,
+                    &mut coro_steps,
+                )
             };
             total_steps = total_steps.saturating_add(coro_steps);
             match outcome {
                 Ok(VmYield::Suspended(_)) => {}
+                Ok(VmYield::Deferred) => {
+                    report.deferred.push(id);
+                }
                 Ok(VmYield::Completed(val)) => {
                     if let Some(entry) = self.active.remove(&id) {
                         report.completed.push((id, entry.owner, val));

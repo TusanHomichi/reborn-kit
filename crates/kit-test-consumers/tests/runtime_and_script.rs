@@ -1,7 +1,7 @@
 //! End-to-end public-API proof combining `kit-pack` (`PackOrderGraph::from_content`),
 //! `kit-runtime` (`HookRegistry`, `ProviderRegistry`, `CommandBuffer`), `kit-expr`,
-//! and `kit-script` (`ScriptScheduler` driving cooperative coroutines that emit
-//! capability-gated commands).
+//! and `kit-script` (`ScriptScheduler` passing authoritative `ExecContext` so
+//! mixed-owner coroutines cannot spoof capabilities or state namespaces).
 
 use kit_diag::SourceMap;
 use kit_expr::{CompileLimits, HostRegistry, Signature, ValTy, compile};
@@ -17,8 +17,8 @@ use kit_runtime::{
     PackOrderGraph, ProviderRegistry, ProviderSlotId, ProviderSource,
 };
 use kit_script::{
-    HostStep, Instr, SchedulerBudget, SchedulerLimits, ScriptBudget, ScriptHost, ScriptProgram,
-    ScriptScheduler, ScriptVal, YieldKind,
+    ExecContext, HostStep, Instr, SchedulerBudget, SchedulerLimits, ScriptBudget, ScriptError,
+    ScriptHost, ScriptProgram, ScriptScheduler, ScriptVal, YieldKind,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -80,15 +80,27 @@ enum GameOp {
     Banner,
 }
 
-struct CmdScriptHost {
-    layer: usize,
-    pack: PackId,
-    caps: CapabilitySet,
+/// Multi-pack authoritative script host looking up per-pack granted capabilities
+/// from the scheduler-supplied [`ExecContext`].
+struct MultiPackScriptHost {
+    grants: BTreeMap<PackId, CapabilitySet>,
     commands: CommandBuffer<GameCmd>,
 }
 
-impl ScriptHost<GameOp> for CmdScriptHost {
-    fn exec(&mut self, op: &GameOp, args: &[ScriptVal]) -> Result<HostStep, String> {
+impl MultiPackScriptHost {
+    fn caps_for(&self, pack: &PackId) -> CapabilitySet {
+        self.grants.get(pack).cloned().unwrap_or_default()
+    }
+}
+
+impl ScriptHost<GameOp> for MultiPackScriptHost {
+    fn exec(
+        &mut self,
+        ctx: &ExecContext<'_>,
+        op: &GameOp,
+        args: &[ScriptVal],
+    ) -> Result<HostStep, String> {
+        let caps = self.caps_for(ctx.owner);
         match op {
             GameOp::Banner => {
                 let text = args
@@ -97,9 +109,9 @@ impl ScriptHost<GameOp> for CmdScriptHost {
                     .ok_or("Banner expects string")?;
                 self.commands
                     .push(
-                        self.layer,
-                        &self.pack,
-                        &self.caps,
+                        ctx.layer,
+                        ctx.owner,
+                        &caps,
                         GameCmd::EmitBanner(text.to_owned()),
                     )
                     .map_err(|e| e.to_string())?;
@@ -108,12 +120,13 @@ impl ScriptHost<GameOp> for CmdScriptHost {
         }
     }
 
-    fn write_flag(&mut self, key: &str, value: bool) -> Result<(), String> {
+    fn write_flag(&mut self, ctx: &ExecContext<'_>, key: &str, value: bool) -> Result<(), String> {
+        let caps = self.caps_for(ctx.owner);
         self.commands
             .push(
-                self.layer,
-                &self.pack,
-                &self.caps,
+                ctx.layer,
+                ctx.owner,
+                &caps,
                 GameCmd::SetFlag {
                     key: key.to_owned(),
                     val: value,
@@ -124,7 +137,7 @@ impl ScriptHost<GameOp> for CmdScriptHost {
 }
 
 #[test]
-fn pack_order_drives_hooks_providers_and_capability_gated_script_coroutines() {
+fn pack_order_drives_hooks_providers_and_mixed_owner_capability_isolation() {
     let mut sources = SourceMap::new();
     let base_src = MemorySource::new("base")
         .with(
@@ -204,7 +217,9 @@ fn pack_order_drives_hooks_providers_and_capability_gated_script_coroutines() {
     let providers = pb.build(&order).unwrap();
     assert_eq!(providers.get(&slot).unwrap().provider, "custom");
 
-    // Run a cooperative script owned by mod-a emitting capability-gated commands.
+    // Two coroutines share ONE scheduler:
+    // - `mod-a` holds `mod_state.write` and writes `mod-a:ready` -> SUCCEEDS.
+    // - `mod-b` lacks `mod_state.write` and tries to write `mod-a:ready` -> FAULTS cleanly!
     let expr = compile(
         "x > 5",
         &Signature::new(ValTy::Bool).param("x", ValTy::Int),
@@ -212,7 +227,7 @@ fn pack_order_drives_hooks_providers_and_capability_gated_script_coroutines() {
         &CompileLimits::default(),
     )
     .unwrap();
-    let prog = Arc::new(ScriptProgram::new(
+    let prog_a = Arc::new(ScriptProgram::new(
         0,
         vec![expr],
         vec![
@@ -231,29 +246,56 @@ fn pack_order_drives_hooks_providers_and_capability_gated_script_coroutines() {
             Instr::Return,
         ],
     ));
+    let prog_b_spoof = Arc::new(ScriptProgram::new(
+        0,
+        vec![],
+        vec![
+            Instr::Push(ScriptVal::Bool(true)),
+            Instr::WriteFlag("mod-a:ready".to_owned()),
+            Instr::Halt,
+        ],
+    ));
 
     let mut sched = ScriptScheduler::new(SchedulerLimits::default());
-    let cid = sched.spawn(PackId::new("mod-a").unwrap(), prog).unwrap();
+    let cid_a = sched
+        .spawn(1, PackId::new("mod-a").unwrap(), prog_a)
+        .unwrap();
+    let cid_b = sched
+        .spawn(2, PackId::new("mod-b").unwrap(), prog_b_spoof)
+        .unwrap();
 
-    let granted = CapabilitySet::granted(&host_caps, &mod_a.manifest.capabilities);
-    let mut host = CmdScriptHost {
-        layer: 1,
-        pack: PackId::new("mod-a").unwrap(),
-        caps: granted,
+    let mut grants = BTreeMap::new();
+    grants.insert(
+        mod_a.manifest.id.clone(),
+        CapabilitySet::granted(&host_caps, &mod_a.manifest.capabilities),
+    );
+    grants.insert(
+        mod_b.manifest.id.clone(),
+        CapabilitySet::granted(&host_caps, &mod_b.manifest.capabilities),
+    );
+    let mut host = MultiPackScriptHost {
+        grants,
         commands: CommandBuffer::new(16),
     };
+
     let r1 = sched.tick_all(&mut host, SchedulerBudget::default());
-    assert!(r1.faulted.is_empty());
     assert!(r1.completed.is_empty());
+    assert_eq!(r1.faulted.len(), 1);
+    assert_eq!(r1.faulted[0].0, cid_b);
+    assert!(matches!(
+        r1.faulted[0].2,
+        ScriptError::HostError { ref message, .. } if message.contains("mod_state.write")
+    ));
     assert_eq!(host.commands.len(), 1);
 
-    sched
-        .deliver_signal("confirm", &ScriptVal::str("Go!"), ScriptBudget::default())
-        .unwrap();
+    let sig_rep = sched.deliver_signal("confirm", &ScriptVal::str("Go!"), ScriptBudget::default());
+    assert_eq!(sig_rep.woken, vec![cid_a]);
+    assert!(sig_rep.faulted.is_empty());
+
     let r2 = sched.tick_all(&mut host, SchedulerBudget::default());
     assert!(r2.faulted.is_empty());
     assert_eq!(r2.completed.len(), 1);
-    assert_eq!(r2.completed[0].0, cid);
+    assert_eq!(r2.completed[0].0, cid_a);
 
     let cmds = host.commands.drain();
     assert_eq!(

@@ -180,26 +180,25 @@ pub fn eval_with_host(
     host: &mut dyn HostEnv,
     budget: EvalBudget,
 ) -> Result<Val, EvalError> {
-    eval_with_host_counted(program, inputs, host, budget).map(|(val, _)| val)
+    eval_with_host_counted(program, inputs, host, budget).0
 }
 
-/// Evaluates a compiled [`Program`] with `host` and returns `(value, steps_used)`
-/// so embedding runtimes (such as `kit-script`) can charge exact expression
-/// execution cost against a shared per-tick budget.
-///
-/// # Errors
-///
-/// As [`eval_with_host`].
+/// Evaluates a compiled [`Program`] with `host` and returns `(result, steps_used)`
+/// on **both** success and failure so embedding runtimes (such as `kit-script`)
+/// can always charge exact expression execution cost against a shared per-tick
+/// budget.
 pub fn eval_with_host_counted(
     program: &Program,
     inputs: &[Val],
     host: &mut dyn HostEnv,
     budget: EvalBudget,
-) -> Result<(Val, u32), EvalError> {
-    validate_inputs(&program.signature.params, inputs, budget)?;
+) -> (Result<Val, EvalError>, u32) {
+    if let Err(err) = validate_inputs(&program.signature.params, inputs, budget) {
+        return (Err(err), 0);
+    }
     let mut steps = 0u32;
-    let val = eval_with_host_validated(program, inputs, host, budget, &mut steps)?;
-    Ok((val, steps))
+    let res = eval_with_host_validated(program, inputs, host, budget, &mut steps);
+    (res, steps)
 }
 
 fn charge_steps(steps: &mut u32, cost: u32, limit: u32) -> Result<(), EvalError> {
