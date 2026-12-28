@@ -14,10 +14,11 @@ pub(crate) fn truncate_snippet(raw: &str) -> String {
     if raw.len() <= MAX_DIAG_SNIPPET_BYTES {
         return raw.to_owned();
     }
+    let prefix_budget = MAX_DIAG_SNIPPET_BYTES.saturating_sub(3);
     let mut cut = 0usize;
     for (idx, ch) in raw.char_indices() {
         let end = idx + ch.len_utf8();
-        if end <= MAX_DIAG_SNIPPET_BYTES {
+        if end <= prefix_budget {
             cut = end;
         } else {
             break;
@@ -151,7 +152,9 @@ pub struct ThemeLimits {
     pub max_metric_px: u16,
     /// Maximum JSON input size in bytes for [`ThemeSpec::from_json_bounded`].
     pub max_json_bytes: usize,
-    /// Maximum validation diagnostics collected before stopping early.
+    /// Maximum validation diagnostics collected before stopping early
+    /// (values below `1` are clamped to `1` so failures always report at least
+    /// one diagnostic).
     pub max_diagnostics: usize,
 }
 

@@ -466,19 +466,43 @@ fn has_complete_staged_entry_fn(tokens: &[WgslToken<'_>], stage_attr: &str, fn_n
             && let Some(mut sig_cur) =
                 skip_balanced(tokens, cur + 2, WgslToken::LParen, WgslToken::RParen)
         {
-            // Advance past optional return type (`-> ...`) until `{` or `;`.
-            while sig_cur < tokens.len() {
-                match tokens[sig_cur] {
-                    WgslToken::LBrace => {
-                        if skip_balanced(tokens, sig_cur, WgslToken::LBrace, WgslToken::RBrace)
-                            .is_some()
-                        {
-                            return true;
+            // Either `{` immediately follows the parameter list, or a `-> <ret_type>`
+            // return clause precedes `{`. Reject other module-level declaration
+            // keywords so `@fragment fn fs_main() fn helper() {}` cannot borrow
+            // `helper`'s body.
+            if tokens.get(sig_cur) == Some(&WgslToken::LBrace) {
+                if skip_balanced(tokens, sig_cur, WgslToken::LBrace, WgslToken::RBrace).is_some() {
+                    return true;
+                }
+                return false;
+            }
+            if tokens.get(sig_cur) == Some(&WgslToken::Punct('-'))
+                && tokens.get(sig_cur + 1) == Some(&WgslToken::RAngle)
+            {
+                sig_cur += 2;
+                let mut ret_tokens = 0usize;
+                while sig_cur < tokens.len() {
+                    match tokens[sig_cur] {
+                        WgslToken::LBrace if ret_tokens > 0 => {
+                            if skip_balanced(tokens, sig_cur, WgslToken::LBrace, WgslToken::RBrace)
+                                .is_some()
+                            {
+                                return true;
+                            }
+                            return false;
                         }
-                        return false;
+                        WgslToken::LBrace
+                        | WgslToken::RBrace
+                        | WgslToken::Punct(';')
+                        | WgslToken::Ident(
+                            "fn" | "var" | "struct" | "const" | "override" | "alias" | "enable"
+                            | "diagnostic" | "requires",
+                        ) => break,
+                        _ => {
+                            ret_tokens += 1;
+                            sig_cur += 1;
+                        }
                     }
-                    WgslToken::Punct(';') => break,
-                    _ => sig_cur += 1,
                 }
             }
         }

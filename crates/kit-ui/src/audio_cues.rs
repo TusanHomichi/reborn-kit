@@ -40,7 +40,9 @@ pub struct AudioCueLimits {
     pub max_abs_pitch_cents: i16,
     /// Maximum JSON input size in bytes for [`AudioCueTable::from_json_bounded`].
     pub max_json_bytes: usize,
-    /// Maximum validation diagnostics collected before stopping early.
+    /// Maximum validation diagnostics collected before stopping early
+    /// (values below `1` are clamped to `1` so failures always report at least
+    /// one diagnostic).
     pub max_diagnostics: usize,
 }
 

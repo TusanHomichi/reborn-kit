@@ -24,7 +24,9 @@ pub struct UiLayoutLimits {
     pub max_rendered_bytes: usize,
     /// Maximum JSON input size in bytes for [`UiScreenSpec::from_json_bounded`].
     pub max_json_bytes: usize,
-    /// Maximum validation diagnostics collected before stopping early.
+    /// Maximum validation diagnostics collected before stopping early
+    /// (values below `1` are clamped to `1` so failures always report at least
+    /// one diagnostic).
     pub max_diagnostics: usize,
 }
 

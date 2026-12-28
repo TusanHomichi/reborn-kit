@@ -7,7 +7,7 @@ use kit_pack::catalog::PackCatalog;
 use kit_pack::content::ContentSpec;
 use kit_pack::loader::LoadOptions;
 use kit_pack::manifest::{GameExt, PackId, PackKind};
-use kit_pack::report::Report;
+use kit_pack::report::{KitPackError, Report};
 use kit_pack::resolver::{ModEntry, ModInfo, PlanStatus};
 use kit_pack::saves::{PresentationPolicy, SaveScope, save_plan};
 use kit_pack::scaffold::vscode_schema_settings;
@@ -178,23 +178,27 @@ impl ModValidateReport {
     }
 }
 
-/// Renders each individual [`kit_pack::KitPackError`] in `report` with its
+/// Renders one [`KitPackError`] with its `source/path:line:col` location when
+/// present in `sources`.
+fn render_single_error(error: &KitPackError, sources: &SourceMap) -> String {
+    if let Some(at) = &error.at
+        && let Some(file) = sources.file(at.file)
+    {
+        let (line, col) = kit_diag::line_col(&file.text, at.span.start);
+        format!("{error} ({}/{}:{line}:{col})", file.source_label, file.path)
+    } else {
+        error.to_string()
+    }
+}
+
+/// Renders each individual [`KitPackError`] in `report` with its
 /// `source/path:line:col` location when present in `sources`, preserving one
 /// entry per error for both JSON arrays and human lists.
 fn render_report_errors(report: &Report, sources: &SourceMap) -> Vec<String> {
     report
         .errors
         .iter()
-        .map(|error| {
-            if let Some(at) = &error.at
-                && let Some(file) = sources.file(at.file)
-            {
-                let (line, col) = kit_diag::line_col(&file.text, at.span.start);
-                format!("{error} ({}/{}:{line}:{col})", file.source_label, file.path)
-            } else {
-                error.to_string()
-            }
-        })
+        .map(|error| render_single_error(error, sources))
         .collect()
 }
 
@@ -241,7 +245,7 @@ pub fn inspect_catalog<Ext: GameExt>(
         .map(|inv| InvalidPackSummary {
             label: inv.source.clone(),
             id: inv.id.as_ref().map(|id| id.as_str().to_owned()),
-            error: inv.error.to_string(),
+            error: render_single_error(&inv.error, catalog.sources()),
         })
         .collect();
     let ignored = catalog
@@ -315,7 +319,13 @@ pub fn validate_catalog<Ext: GameExt>(
     let mut errors: Vec<String> = catalog
         .invalid()
         .iter()
-        .map(|inv| format!("{}: {}", inv.source, inv.error))
+        .map(|inv| {
+            format!(
+                "{}: {}",
+                inv.source,
+                render_single_error(&inv.error, catalog.sources())
+            )
+        })
         .collect();
 
     if plan.status != PlanStatus::Ready {
@@ -396,6 +406,13 @@ pub fn scaffold_mod_dir(target_dir: &Path, opts: &ScaffoldOptions) -> std::io::R
                 "overlay `{}` cannot require itself as `base_id`",
                 opts.id.as_str()
             ),
+        ));
+    }
+    if opts.base_version_req.is_some() && (opts.kind != PackKind::Overlay || opts.base_id.is_none())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "base_version_req requires kind == overlay and a base_id",
         ));
     }
     let validated_req = if opts.kind == PackKind::Overlay && opts.base_id.is_some() {

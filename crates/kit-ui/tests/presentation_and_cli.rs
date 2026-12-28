@@ -489,18 +489,25 @@ fn wgsl_shader_validation_rejects_escapes_and_falls_back_fail_closed() {
         }
     )));
 
-    // Truncated / unbalanced shaders cannot activate (P2 #3).
-    assert!(
-        !reg.apply_override(
-            "post.crt",
-            id("truncated"),
-            "@fragment fn fs_main(".to_owned(),
-            &ShaderLimits::default(),
-        )
-        .unwrap()
-    );
-    assert_eq!(reg.resolve("post.crt").unwrap().wgsl, builtin);
-    assert!(reg.resolve("post.crt").unwrap().used_fallback);
+    // Truncated / bodyless / unbalanced shaders cannot activate (P2 #3 & R2 #1).
+    for malformed in [
+        "@fragment fn fs_main(",
+        "@fragment fn fs_main() fn helper() {}",
+        "@fragment fn fs_main() -> fn helper() {}",
+    ] {
+        assert!(
+            !reg.apply_override(
+                "post.crt",
+                id("malformed"),
+                malformed.to_owned(),
+                &ShaderLimits::default(),
+            )
+            .unwrap(),
+            "must reject malformed shader: {malformed}"
+        );
+        assert_eq!(reg.resolve("post.crt").unwrap().wgsl, builtin);
+        assert!(reg.resolve("post.crt").unwrap().used_fallback);
+    }
 
     // Backend compile failure on a statically accepted override reverts fail-closed (P2 #3).
     assert!(
@@ -581,6 +588,26 @@ fn audio_cue_routing_and_unified_cli_inspect_validate_and_scaffold() {
         .is_err()
     );
     assert!(!bad_req_dir.exists());
+
+    // Orphaned base_version_req without base_id must also fail before creating dir (R2 #3).
+    let orphan_req_dir = mods.join("orphan-req");
+    assert!(
+        scaffold_mod_dir(
+            &orphan_req_dir,
+            &ScaffoldOptions {
+                id: id("orphan-req"),
+                name: "Orphan Req".to_owned(),
+                game_namespace: None,
+                base_id: None,
+                base_version_req: Some("not-a-semver".to_owned()),
+                kind: PackKind::Overlay,
+                schemas_rel_path: None,
+                schema_mappings: vec![],
+            },
+        )
+        .is_err()
+    );
+    assert!(!orphan_req_dir.exists());
 
     // Scaffold a starter overlay mod into `mods/my-mod` targeting the 0.2.0 base (default `*`).
     let mod_dir = mods.join("my-mod");
@@ -785,8 +812,8 @@ fn audio_cue_routing_and_unified_cli_inspect_validate_and_scaffold() {
     fs::write(base.join("meta_a.json"), "{\n  \"val\": 99\n}\n").unwrap();
     fs::write(base.join("meta_b.json"), "{\n  \"val\": 99\n}\n").unwrap();
     let mut bad_cat = PackCatalog::<DemoExt>::scan_with_roots(
-        &[ScanPath::Pack(base)],
-        &[ScanPath::Folder(mods)],
+        &[ScanPath::Pack(base.clone())],
+        &[ScanPath::Folder(mods.clone())],
         &[],
     );
     let bad_inspect = inspect_catalog(
@@ -820,4 +847,47 @@ fn audio_cue_routing_and_unified_cli_inspect_validate_and_scaffold() {
         "second error should carry file:line:col location: {:?}",
         bad_inspect.mount_errors
     );
+
+    // Discovery errors for invalid manifests also carry file:line:col locations (R2 #2).
+    let bad_mod_dir = mods.join("bad-schema-mod");
+    fs::create_dir_all(&bad_mod_dir).unwrap();
+    fs::write(
+        bad_mod_dir.join("mod.json"),
+        "{\n  \"schema_version\": 99,\n  \"id\": \"bad-schema-mod\",\n  \"name\": \"Bad\",\n  \"version\": \"1.0.0\",\n  \"kind\": \"overlay\"\n}\n",
+    )
+    .unwrap();
+    let mut disc_cat = PackCatalog::<DemoExt>::scan_with_roots(
+        &[ScanPath::Pack(base)],
+        &[ScanPath::Folder(mods)],
+        &[],
+    );
+    let disc_inspect = inspect_catalog(
+        &mut disc_cat,
+        &spec,
+        &policy,
+        &[],
+        None,
+        &saved,
+        &LoadOptions::default(),
+    );
+    assert!(
+        disc_inspect
+            .invalid
+            .iter()
+            .any(|inv| inv.error.contains("mod.json:2:")),
+        "invalid manifest discovery error should carry mod.json line/col: {:?}",
+        disc_inspect.invalid
+    );
+
+    // Truncated diagnostic snippet stays within 128 bytes total including `...` (R2 #4).
+    let long_raw = format!("#{}", "z".repeat(200));
+    let Err(ThemeError::InvalidColor { raw }) = Rgba8::parse_hex(&long_raw) else {
+        panic!("expected InvalidColor");
+    };
+    assert!(
+        raw.len() <= 128,
+        "snippet exceeded 128 bytes: {}",
+        raw.len()
+    );
+    assert!(raw.ends_with("..."));
 }
