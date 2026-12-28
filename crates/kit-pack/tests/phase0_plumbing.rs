@@ -714,6 +714,7 @@ fn open_dirs_handles_total_conversion_order_multiple_tcs_and_selectable_roots() 
     assert_eq!(select_base.root, Some(PackId::new("base").unwrap()));
     let in_order = both_roots.plan_in_order(&[]);
     assert_eq!(in_order.status, PlanStatus::Blocked);
+    assert_eq!(in_order.root, Some(PackId::new("sandbox").unwrap()));
 }
 
 #[test]
