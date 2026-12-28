@@ -12,18 +12,25 @@ use std::fmt;
 /// Current envelope schema version for [`ModStateFile`].
 pub const MOD_STATE_SCHEMA_VERSION: u32 = 1;
 
-/// Resource limits enforced when parsing or validating a [`ModStateFile`].
+/// Maximum module JSON nesting depth that stays readable under `kit-diag`'s
+/// 128-container parser limit once wrapped in `root -> modules -> <id> -> state`.
+pub const MAX_SAFE_MODULE_JSON_DEPTH: usize = 124;
+
+/// Resource limits enforced when parsing, validating, or saving a paired slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StateLimits {
-    /// Maximum encoded JSON byte length.
+    /// Maximum encoded sidecar JSON byte length.
     pub max_file_bytes: usize,
+    /// Optional maximum primary save file byte length (`None` = unbounded).
+    pub max_primary_bytes: Option<usize>,
     /// Maximum number of boolean flags.
     pub max_flags: usize,
     /// Maximum number of integer variables.
     pub max_vars: usize,
     /// Maximum number of per-module state entries.
     pub max_modules: usize,
-    /// Maximum nesting depth of any module's JSON value.
+    /// Maximum nesting depth of any module's JSON value (clamped to
+    /// [`MAX_SAFE_MODULE_JSON_DEPTH`] so serialized saves always re-parse).
     pub max_json_depth: usize,
 }
 
@@ -31,10 +38,24 @@ impl Default for StateLimits {
     fn default() -> Self {
         Self {
             max_file_bytes: 1024 * 1024,
+            max_primary_bytes: Some(16 * 1024 * 1024),
             max_flags: 16_384,
             max_vars: 16_384,
             max_modules: 256,
             max_json_depth: 32,
+        }
+    }
+}
+
+impl StateLimits {
+    /// Effective JSON depth limit, capped at [`MAX_SAFE_MODULE_JSON_DEPTH`] so
+    /// written saves never exceed `kit-diag`'s parser limit.
+    #[must_use]
+    pub const fn effective_json_depth(&self) -> usize {
+        if self.max_json_depth > MAX_SAFE_MODULE_JSON_DEPTH {
+            MAX_SAFE_MODULE_JSON_DEPTH
+        } else {
+            self.max_json_depth
         }
     }
 }
@@ -45,6 +66,10 @@ impl Default for StateLimits {
 pub enum StateError {
     /// Filesystem I/O failure.
     Io(std::io::Error),
+    /// Invalid slot path configuration (traversal, aliasing, reserved name).
+    InvalidSlotPaths(String),
+    /// Invalid migrator configuration (zero target/step version or duplicate step).
+    InvalidMigrator(String),
     /// Strict JSON syntax or schema decode failure.
     Decode(String),
     /// Envelope `schema_version` does not match [`MOD_STATE_SCHEMA_VERSION`].
@@ -97,7 +122,7 @@ pub enum StateError {
         /// Failure detail.
         reason: String,
     },
-    /// Corrupt or tampered write-ahead transaction journal.
+    /// Corrupt, impossible, or tampered write-ahead transaction journal.
     CorruptJournal(String),
 }
 
@@ -105,6 +130,8 @@ impl fmt::Display for StateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(err) => write!(f, "mod state I/O failed: {err}"),
+            Self::InvalidSlotPaths(msg) => write!(f, "invalid save slot paths: {msg}"),
+            Self::InvalidMigrator(msg) => write!(f, "invalid module migrator: {msg}"),
             Self::Decode(msg) => write!(f, "mod state decode failed: {msg}"),
             Self::UnsupportedVersion { found, expected } => write!(
                 f,
@@ -201,6 +228,8 @@ impl ModStateFile {
     }
 
     /// Constructs and validates a canonical [`ModStateFile`] from flag and var maps.
+    /// Validation runs before canonicalization so invalid keys with `false` or
+    /// `0` values are refused rather than silently dropped.
     ///
     /// # Errors
     ///
@@ -215,8 +244,8 @@ impl ModStateFile {
             vars,
             modules: BTreeMap::new(),
         };
-        file.canonicalize();
         file.validate(&StateLimits::default())?;
+        file.canonicalize();
         Ok(file)
     }
 
@@ -281,7 +310,8 @@ impl ModStateFile {
     ///
     /// # Errors
     ///
-    /// If `schema_version == 0` or `state` exceeds `limits.max_json_depth`.
+    /// If `schema_version == 0` or `state` exceeds the effective JSON depth
+    /// or module count limit.
     pub fn set_module(
         &mut self,
         pack: PackId,
@@ -295,7 +325,7 @@ impl ModStateFile {
                 expected: 1,
             });
         }
-        check_json_depth(&state, 0, limits.max_json_depth)?;
+        check_json_depth(&state, 0, limits.effective_json_depth())?;
         if !self.modules.contains_key(&pack) && self.modules.len() >= limits.max_modules {
             return Err(StateError::LimitExceeded {
                 limit: "module count",
@@ -318,13 +348,28 @@ impl ModStateFile {
         self.modules.remove(pack)
     }
 
-    /// Validates `schema_version`, every `<pack_id>:<name>` key, and all
-    /// `limits` bounds.
+    /// Validates `schema_version`, every `<pack_id>:<name>` key, structural
+    /// counts/depths, and encoded byte size against `limits`.
     ///
     /// # Errors
     ///
     /// The first schema, key, or quota violation found.
     pub fn validate(&self, limits: &StateLimits) -> Result<(), StateError> {
+        self.validate_structure(limits)?;
+        let encoded_len =
+            serde_json::to_vec_pretty(self).map_err(|err| StateError::Decode(err.to_string()))?;
+        let total_len = encoded_len.len() + 1;
+        if total_len > limits.max_file_bytes {
+            return Err(StateError::LimitExceeded {
+                limit: "encoded byte size",
+                found: total_len,
+                max: limits.max_file_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_structure(&self, limits: &StateLimits) -> Result<(), StateError> {
         if self.schema_version != MOD_STATE_SCHEMA_VERSION {
             return Err(StateError::UnsupportedVersion {
                 found: self.schema_version,
@@ -358,6 +403,7 @@ impl ModStateFile {
                 reason,
             })?;
         }
+        let max_depth = limits.effective_json_depth();
         for module in self.modules.values() {
             if module.schema_version == 0 {
                 return Err(StateError::UnsupportedVersion {
@@ -365,19 +411,18 @@ impl ModStateFile {
                     expected: 1,
                 });
             }
-            check_json_depth(&module.state, 0, limits.max_json_depth)?;
+            check_json_depth(&module.state, 0, max_depth)?;
         }
         Ok(())
     }
 
-    /// Serializes this file to pretty JSON and verifies the encoded byte size
-    /// fits within `limits.max_file_bytes`.
+    /// Serializes this file to pretty JSON and verifies all `limits` bounds.
     ///
     /// # Errors
     ///
     /// Validation, serialization, or size limit failure.
     pub fn to_json_bytes(&self, limits: &StateLimits) -> Result<Vec<u8>, StateError> {
-        self.validate(limits)?;
+        self.validate_structure(limits)?;
         let mut bytes =
             serde_json::to_vec_pretty(self).map_err(|err| StateError::Decode(err.to_string()))?;
         bytes.push(b'\n');
@@ -445,7 +490,7 @@ pub fn parse_mod_state_str_with_limits(
     let node = parse(FileId::SYNTHETIC, raw).map_err(|err| StateError::Decode(err.to_string()))?;
     let mut parsed: ModStateFile =
         decode(&node).map_err(|err| StateError::Decode(err.to_string()))?;
-    parsed.validate(limits)?;
+    parsed.validate_structure(limits)?;
     parsed.canonicalize();
     Ok(parsed)
 }
@@ -454,8 +499,9 @@ type MigrationFn = Box<dyn Fn(Value) -> Result<Value, String> + Send + Sync>;
 
 /// Ordered single-step migration chain for one mod's structured [`ModuleState`].
 ///
-/// Fails closed if the saved `schema_version` is newer than `target_version`
-/// or if any intermediate step `v -> v + 1` is missing.
+/// Fails closed if `target_version == 0`, if duplicate/out-of-range steps are
+/// registered, if a saved `schema_version` is newer than `target_version`, or
+/// if any intermediate step `v -> v + 1` is missing.
 pub struct ModuleMigrator {
     pack: PackId,
     target_version: u32,
@@ -464,33 +510,58 @@ pub struct ModuleMigrator {
 
 impl ModuleMigrator {
     /// Creates a migrator targeting `target_version` (`>= 1`) for `pack`.
-    #[must_use]
-    pub fn new(pack: PackId, target_version: u32) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::InvalidMigrator`] if `target_version == 0`.
+    pub fn new(pack: PackId, target_version: u32) -> Result<Self, StateError> {
+        if target_version == 0 {
+            return Err(StateError::InvalidMigrator(
+                "target_version must be >= 1".to_owned(),
+            ));
+        }
+        Ok(Self {
             pack,
             target_version,
             steps: BTreeMap::new(),
-        }
+        })
     }
 
     /// Registers a migration step from `from_version` to `from_version + 1`.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::InvalidMigrator`] if `from_version == 0`,
+    /// `from_version >= target_version`, or a step for `from_version` was
+    /// already registered.
     pub fn step(
         mut self,
         from_version: u32,
         migrate: impl Fn(Value) -> Result<Value, String> + Send + Sync + 'static,
-    ) -> Self {
+    ) -> Result<Self, StateError> {
+        if from_version == 0 || from_version >= self.target_version {
+            return Err(StateError::InvalidMigrator(format!(
+                "migration step from_version {from_version} must be in 1..{}",
+                self.target_version
+            )));
+        }
+        if self.steps.contains_key(&from_version) {
+            return Err(StateError::InvalidMigrator(format!(
+                "duplicate migration step for version {from_version}"
+            )));
+        }
         self.steps.insert(from_version, Box::new(migrate));
-        self
+        Ok(self)
     }
 
-    /// Migrates `entry` up to `target_version`, checking `limits.max_json_depth`
-    /// on the resulting value.
+    /// Migrates `entry` up to `target_version`, validating input and output
+    /// depth against `limits.effective_json_depth()` (including no-op passes).
     ///
     /// # Errors
     ///
-    /// [`StateError::NewerModuleVersion`], [`StateError::MissingModuleMigration`],
-    /// [`StateError::MigrationFailed`], or [`StateError::LimitExceeded`].
+    /// [`StateError::UnsupportedVersion`], [`StateError::NewerModuleVersion`],
+    /// [`StateError::MissingModuleMigration`], [`StateError::MigrationFailed`],
+    /// or [`StateError::LimitExceeded`].
     pub fn migrate(
         &self,
         entry: &ModuleState,
@@ -509,6 +580,9 @@ impl ModuleMigrator {
                 supported: self.target_version,
             });
         }
+        let max_depth = limits.effective_json_depth();
+        check_json_depth(&entry.state, 0, max_depth)?;
+
         let mut version = entry.schema_version;
         let mut value = entry.state.clone();
         while version < self.target_version {
@@ -524,7 +598,7 @@ impl ModuleMigrator {
                 from: version,
                 reason,
             })?;
-            check_json_depth(&value, 0, limits.max_json_depth)?;
+            check_json_depth(&value, 0, max_depth)?;
             version += 1;
         }
         Ok(ModuleState {

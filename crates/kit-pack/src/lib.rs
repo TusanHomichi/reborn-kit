@@ -64,8 +64,8 @@ pub use discovery::{
 };
 pub use loader::{
     AssetConflict, AssetFile, Content, FileRole, LoadOptions, PackFile, PackFiles, PackFingerprint,
-    SemanticClaim, SemanticConflict, SemanticDuplicate, SemanticResolution, StackFingerprint,
-    check, load, load_checked,
+    SemanticClaim, SemanticConflict, SemanticDuplicate, SemanticResolution, SemanticWinner,
+    StackFingerprint, check, load, load_checked,
 };
 pub use manifest::{
     GameExt, ManifestBuildError, PackId, PackIdError, PackKind, PackManifest, Relations,

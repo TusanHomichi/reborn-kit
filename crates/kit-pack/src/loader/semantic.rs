@@ -55,6 +55,20 @@ impl SemanticClaim {
     }
 }
 
+/// Winning supplier for one semantic resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticWinner {
+    /// Index into the caller's `claims` slice (when constructed via
+    /// [`Content::classify_semantic_resources`]).
+    pub claim_index: usize,
+    /// Winning load-order layer (`0` is the root).
+    pub layer: usize,
+    /// Winning pack identifier.
+    pub pack: PackId,
+    /// Source file path or label inside `pack`.
+    pub source: String,
+}
+
 /// Two overlays claiming the same semantic resource, classified like field
 /// writes and asset replacements.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,20 +105,22 @@ pub struct SemanticDuplicate {
 /// [`Content`]'s load order and conflict policy.
 #[derive(Debug, Clone, Default)]
 pub struct SemanticResolution {
-    /// Winning claim index (into the caller's input slice) for each resource.
-    /// Ordering always follows true layer order, even when callers supply
-    /// claims out of order (such as deferred symbolic compilation).
-    pub winners: BTreeMap<String, usize>,
+    /// Winning supplier for each resource. Ordering always follows true layer
+    /// order, even when callers supply claims out of order (such as deferred
+    /// symbolic compilation).
+    pub winners: BTreeMap<String, SemanticWinner>,
     /// All cross-overlay classifications, sorted deterministically.
     pub conflicts: Vec<SemanticConflict>,
     /// Intra-pack duplicates, sorted deterministically.
     pub duplicates: Vec<SemanticDuplicate>,
-    /// Policy-refused conflicts and intra-pack duplicates as typed pack errors.
+    /// Invalid layers, intra-pack duplicates, and policy-refused conflicts as
+    /// typed pack errors.
     pub errors: Vec<KitPackError>,
 }
 
 impl SemanticResolution {
-    /// Whether no intra-pack duplicates or policy-refused conflicts occurred.
+    /// Whether no invalid layers, intra-pack duplicates, or policy-refused
+    /// conflicts occurred.
     #[must_use]
     pub fn is_ok(&self) -> bool {
         self.errors.is_empty()
@@ -117,24 +133,33 @@ impl Content {
     ///
     /// Claims are grouped by `resource` and sorted stably by `(layer, index)`,
     /// so deferred compilation cannot disturb true load-order precedence.
-    /// Claims with an out-of-range `layer` are ignored defensively (returning
-    /// no winner for an invalid layer).
+    /// Claims naming an out-of-range `layer` emit
+    /// [`KitPackErrorKind::InvalidSemanticLayer`] regardless of provenance
+    /// mode.
     #[must_use]
     pub fn classify_semantic_resources(&self, claims: &[SemanticClaim]) -> SemanticResolution {
         let mut by_resource: BTreeMap<&str, Vec<(usize, &SemanticClaim)>> = BTreeMap::new();
+        let mut errors = Vec::new();
+        let layer_count = self.layers.len();
+
         for (idx, claim) in claims.iter().enumerate() {
-            if claim.layer < self.layers.len() {
-                by_resource
-                    .entry(claim.resource.as_str())
-                    .or_default()
-                    .push((idx, claim));
+            if claim.layer >= layer_count {
+                errors.push(KitPackError::from(KitPackErrorKind::InvalidSemanticLayer {
+                    resource: claim.resource.clone(),
+                    layer: claim.layer,
+                    layer_count,
+                }));
+                continue;
             }
+            by_resource
+                .entry(claim.resource.as_str())
+                .or_default()
+                .push((idx, claim));
         }
 
         let mut winners = BTreeMap::new();
         let mut conflicts = Vec::new();
         let mut duplicates = Vec::new();
-        let mut errors = Vec::new();
 
         for (resource, mut entries) in by_resource {
             entries.sort_by_key(|&(idx, claim)| (claim.layer, idx));
@@ -163,8 +188,16 @@ impl Content {
                 per_layer.push((idx, claim));
             }
 
-            if let Some(&(winner_idx, _)) = per_layer.last() {
-                winners.insert(resource.to_owned(), winner_idx);
+            if let Some(&(winner_idx, winner_claim)) = per_layer.last() {
+                winners.insert(
+                    resource.to_owned(),
+                    SemanticWinner {
+                        claim_index: winner_idx,
+                        layer: winner_claim.layer,
+                        pack: self.layers[winner_claim.layer].id.clone(),
+                        source: winner_claim.source.clone(),
+                    },
+                );
             }
 
             if self.options.provenance != Provenance::On {
@@ -219,30 +252,38 @@ impl Content {
     /// `audio/bgm/title.wav` supplied by two unordered overlays).
     ///
     /// Within each layer, the first matching candidate in `candidates` is
-    /// hashed; cross-overlay comparisons then follow
-    /// [`Self::classify_semantic_resources`].
+    /// selected; overlay bytes are read and hashed only when cross-overlay
+    /// provenance classification needs to compare two overlays.
     ///
     /// # Errors
     ///
-    /// A pack source read failure while hashing a candidate asset.
+    /// A pack source read failure while hashing an overlay candidate asset.
     pub fn classify_logical_asset(
         &self,
         logical_id: &str,
         candidates: &[&RelPath],
     ) -> Result<SemanticResolution, SourceError> {
-        let mut by_layer: BTreeMap<usize, super::AssetFile<'_>> = BTreeMap::new();
-        for asset in self.resolve_candidate_layers(candidates) {
-            by_layer.entry(asset.layer).or_insert(asset);
-        }
-        let mut claims = Vec::with_capacity(by_layer.len());
-        for (layer, asset) in by_layer {
-            let bytes = asset.read()?;
-            claims.push(SemanticClaim::from_bytes(
-                logical_id,
-                layer,
-                asset.file.as_str(),
-                &bytes,
-            ));
+        let layers_latest_first = self.resolve_candidate_layers(candidates);
+        let overlay_count = layers_latest_first.iter().filter(|a| a.layer > 0).count();
+        let need_hashes = self.options.provenance == Provenance::On && overlay_count >= 2;
+
+        let mut claims = Vec::with_capacity(layers_latest_first.len());
+        for asset in layers_latest_first.into_iter().rev() {
+            let content_hash = if need_hashes && asset.layer > 0 {
+                let bytes = asset.read()?;
+                let digest = Sha256::digest(&bytes);
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&digest);
+                hash
+            } else {
+                [0u8; 32]
+            };
+            claims.push(SemanticClaim {
+                resource: logical_id.to_owned(),
+                layer: asset.layer,
+                source: asset.file.as_str().to_owned(),
+                content_hash,
+            });
         }
         Ok(self.classify_semantic_resources(&claims))
     }

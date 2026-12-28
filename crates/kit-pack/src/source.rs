@@ -150,6 +150,11 @@ impl std::error::Error for SourceError {}
 pub trait PackSource: Send + Sync {
     /// Stable human label (directory path, archive name).
     fn label(&self) -> &str;
+    /// Lossless filesystem path when this source is backed by an on-disk
+    /// directory or file.
+    fn path(&self) -> Option<&Path> {
+        None
+    }
     /// Every file in the pack, sorted.
     fn list(&self) -> Result<Vec<RelPath>, SourceError>;
     /// The bytes of one file.
@@ -227,6 +232,10 @@ impl DirectorySource {
 impl PackSource for DirectorySource {
     fn label(&self) -> &str {
         &self.label
+    }
+
+    fn path(&self) -> Option<&Path> {
+        Some(&self.root)
     }
 
     fn list(&self) -> Result<Vec<RelPath>, SourceError> {

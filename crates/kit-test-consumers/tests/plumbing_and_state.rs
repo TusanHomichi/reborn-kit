@@ -6,7 +6,7 @@
 use kit_pack::catalog::PackCatalog;
 use kit_pack::content::ContentSpec;
 use kit_pack::discovery::ScanPath;
-use kit_pack::loader::{LoadOptions, SemanticClaim, load};
+use kit_pack::loader::{LoadOptions, SemanticClaim};
 use kit_pack::manifest::{GameExt, PackId};
 use kit_pack::num::FloatPolicy;
 use kit_pack::provenance::ConflictKind;
@@ -15,8 +15,8 @@ use kit_pack::source::RelPath;
 use kit_pack::ty::{DocSpec, Extras, Layout, PackSpec, StructTy, Ty};
 use kit_settings::MigrationScan;
 use kit_state::{
-    ModStateFile, ModuleMigrator, PairedSlotPaths, StateKey, StateLimits, commit_paired,
-    read_paired_readonly,
+    CommitOutcome, ModStateFile, ModuleMigrator, PairedSlotPaths, StateKey, StateLimits,
+    commit_paired, read_paired_readonly,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -85,8 +85,9 @@ fn shared_catalog_logical_assets_semantics_fingerprint_and_state_work_together()
     .unwrap();
     fs::write(story_mod.join("scripts/intro.script"), b"event 1").unwrap();
 
-    let mut catalog = PackCatalog::<ConsumerExt>::scan(
-        &[ScanPath::Pack(root_dir), ScanPath::Folder(mods_dir)],
+    let mut catalog = PackCatalog::<ConsumerExt>::scan_with_roots(
+        &[ScanPath::Pack(root_dir)],
+        &[ScanPath::Folder(mods_dir)],
         &[],
     );
     let scan = MigrationScan::from_catalog(&catalog);
@@ -109,11 +110,10 @@ fn shared_catalog_logical_assets_semantics_fingerprint_and_state_work_together()
     );
     assert_eq!(plan.status, PlanStatus::Ready);
 
-    let mut sources = kit_diag::SourceMap::new();
-    let content = {
-        let packs = catalog.packs_for_plan(&plan).unwrap();
-        load(&spec(), &packs, &LoadOptions::default(), &mut sources).unwrap()
-    };
+    // Mount directly through `load_plan` using the catalog's own SourceMap!
+    let content = catalog
+        .load_plan(&spec(), &plan, &LoadOptions::default())
+        .unwrap();
 
     // Layer-first candidate resolution picks audio-mod's .wav over base's .ogg.
     let ogg = RelPath::parse("audio/theme.ogg").unwrap();
@@ -131,6 +131,7 @@ fn shared_catalog_logical_assets_semantics_fingerprint_and_state_work_together()
     assert!(sem.is_ok());
     assert_eq!(sem.conflicts.len(), 1);
     assert_eq!(sem.conflicts[0].kind, ConflictKind::IntentionalOverride);
+    assert_eq!(sem.winners["event:intro"].pack.as_str(), "story-mod");
 
     // Deterministic stack fingerprint.
     let fp = content.stack_fingerprint().unwrap();
@@ -139,7 +140,7 @@ fn shared_catalog_logical_assets_semantics_fingerprint_and_state_work_together()
 
     // Persist paired primary save + versioned mod state sidecar with migration.
     let save_dir = tmp.path().join("saves");
-    let slot = PairedSlotPaths::for_slot(&save_dir, "slot_1", "sav");
+    let slot = PairedSlotPaths::for_slot(&save_dir, "slot_1", "sav").unwrap();
     let limits = StateLimits::default();
     let story_id = PackId::new("story-mod").unwrap();
     let mut mod_state = ModStateFile::empty();
@@ -148,23 +149,28 @@ fn shared_catalog_logical_assets_semantics_fingerprint_and_state_work_together()
         .set_module(story_id.clone(), 1, json!({"karma": 5}), &limits)
         .unwrap();
 
-    commit_paired(&slot, b"PRIMARY-SAVE-BYTES", Some(&mod_state), &limits).unwrap();
+    assert_eq!(
+        commit_paired(&slot, b"PRIMARY-SAVE-BYTES", Some(&mod_state), &limits).unwrap(),
+        CommitOutcome::Committed
+    );
     let view = read_paired_readonly(&slot, &limits).unwrap().unwrap();
     assert_eq!(view.primary_bytes, b"PRIMARY-SAVE-BYTES");
     let saved_mod = view.sidecar.unwrap();
 
-    let migrator = ModuleMigrator::new(story_id.clone(), 2).step(1, |mut v| {
-        v["reputation"] = v["karma"].clone();
-        Ok(v)
-    });
+    let migrator = ModuleMigrator::new(story_id.clone(), 2)
+        .unwrap()
+        .step(1, |mut v| {
+            v["reputation"] = v["karma"].clone();
+            Ok(v)
+        })
+        .unwrap();
     let migrated = migrator
         .migrate(saved_mod.module(&story_id).unwrap(), &limits)
         .unwrap();
     assert_eq!(migrated.schema_version, 2);
     assert_eq!(migrated.state["reputation"], json!(5));
 
-    // Also verify the catalog's own sources map holds parsed manifests.
+    // Verify catalog's unified SourceMap holds both manifest and document files.
     let first_manifest = catalog.found()[0].pack.manifest_file;
     assert!(catalog.sources().file(first_manifest).is_some());
-    let _ = catalog.sources_mut();
 }

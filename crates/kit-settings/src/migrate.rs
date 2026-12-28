@@ -58,24 +58,6 @@ impl<'a> From<&'a MigrationContext> for MigrationInput<'a> {
 }
 
 impl MigrationContext {
-    /// Builds a [`MigrationContext`] from all discovered packs in `catalog`.
-    /// Each pack starts enabled by default unless it is a
-    /// [`PackKind::TotalConversion`].
-    #[must_use]
-    pub fn from_catalog<Ext: GameExt>(catalog: &PackCatalog<Ext>) -> Self {
-        let packs = catalog
-            .found()
-            .iter()
-            .map(|found| KnownPack {
-                id: found.pack.manifest.id.clone(),
-                kind: found.pack.manifest.kind,
-                path: found.dir.clone(),
-                enabled_by_default: found.pack.manifest.kind != PackKind::TotalConversion,
-            })
-            .collect();
-        Self { packs }
-    }
-
     /// Use the available packs for this session, but keep the original file
     /// untouched if a migration step runs. Pack-dependent defaults are also
     /// session-only. The player sees `reason` in the
@@ -117,11 +99,25 @@ pub struct MigrationScan {
 
 impl MigrationScan {
     /// Builds a scan from a [`PackCatalog`], preserving any unreadable-source
-    /// gap reported by [`PackCatalog::incomplete`].
+    /// gap reported by [`PackCatalog::incomplete`] so incomplete discovery can
+    /// never accidentally produce a writable migration context.
     #[must_use]
     pub fn from_catalog<Ext: GameExt>(catalog: &PackCatalog<Ext>) -> Self {
+        let packs = catalog
+            .found()
+            .iter()
+            .map(|found| KnownPack {
+                id: found.pack.manifest.id.clone(),
+                kind: found.pack.manifest.kind,
+                path: found
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(&found.label)),
+                enabled_by_default: found.pack.manifest.kind != PackKind::TotalConversion,
+            })
+            .collect();
         Self {
-            context: MigrationContext::from_catalog(catalog),
+            context: MigrationContext { packs },
             gap: catalog.incomplete(),
         }
     }

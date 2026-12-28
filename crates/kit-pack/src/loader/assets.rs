@@ -123,8 +123,34 @@ impl Content {
             .collect()
     }
 
-    /// Every active asset located below directory `prefix` (respecting `/`
-    /// segment boundaries), sorted by logical asset path.
+    /// Resolves every `(layer, candidate)` pair that exists across
+    /// `candidates`, ordered by highest layer first and then candidate
+    /// preference order within each layer. Useful when callers fall back across
+    /// alternate formats within the same layer before descending to earlier
+    /// layers.
+    #[must_use]
+    pub fn resolve_all_candidates(&self, candidates: &[&RelPath]) -> Vec<AssetFile<'_>> {
+        let mut by_layer: BTreeMap<usize, Vec<&RelPath>> = BTreeMap::new();
+        for &path in candidates {
+            if let Some(layers) = self.asset_layers.get(path) {
+                for &layer in layers {
+                    by_layer.entry(layer).or_default().push(path);
+                }
+            }
+        }
+        by_layer
+            .into_iter()
+            .rev()
+            .flat_map(|(layer, paths)| {
+                paths
+                    .into_iter()
+                    .map(move |path| self.asset_in_layer(layer, path))
+            })
+            .collect()
+    }
+
+    /// Every active asset located anywhere below directory `prefix` (recursive,
+    /// respecting `/` segment boundaries), sorted by logical asset path.
     #[must_use]
     pub fn assets_under(&self, prefix: &RelPath) -> Vec<(RelPath, AssetFile<'_>)> {
         let dir = prefix.as_str();
@@ -134,6 +160,18 @@ impl Content {
                 path.strip_dir(dir)
                     .map(|_| (path.clone(), self.asset_in_layer(found.layer, path)))
             })
+            .collect()
+    }
+
+    /// Every active asset directly inside directory `dir` (non-recursive),
+    /// sorted by logical asset path.
+    #[must_use]
+    pub fn assets_in_dir(&self, dir: &RelPath) -> Vec<(RelPath, AssetFile<'_>)> {
+        let target = dir.as_str();
+        self.assets
+            .iter()
+            .filter(|(path, _)| path.parent() == target)
+            .map(|(path, found)| (path.clone(), self.asset_in_layer(found.layer, path)))
             .collect()
     }
 

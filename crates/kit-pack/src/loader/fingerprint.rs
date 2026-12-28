@@ -2,7 +2,8 @@
 //!
 //! Saves, hot-reload caches, and oracle/replay receipts need a stable digest
 //! identifying the exact mounted pack stack (ordered pack ids, versions, kinds,
-//! and file contents) without re-implementing hashing in every game.
+//! full manifest bytes including relations/capabilities/game extensions, and
+//! accepted file contents) without re-implementing hashing in every game.
 
 use super::{Content, FileRole};
 use crate::manifest::{PackId, PackKind};
@@ -20,7 +21,7 @@ pub struct PackFingerprint {
     pub version: Version,
     /// Pack kind (`base`, `sandbox`, `total_conversion`, `overlay`).
     pub kind: PackKind,
-    /// SHA-256 digest of this pack's manifest identity and contributed files.
+    /// SHA-256 digest of this pack's manifest (`mod.json`) and contributed files.
     pub sha256: String,
 }
 
@@ -31,6 +32,13 @@ pub struct StackFingerprint {
     pub packs: Vec<PackFingerprint>,
     /// Combined SHA-256 hex digest over all packs in load order.
     pub sha256: String,
+}
+
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -59,29 +67,40 @@ fn feed_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
 }
 
 impl Content {
-    /// Computes a deterministic SHA-256 fingerprint of the mounted pack stack,
-    /// covering every pack's id, version, kind, and every contributed file in
-    /// load order.
+    /// Computes a deterministic SHA-256 fingerprint of the mounted pack stack.
+    ///
+    /// Covers every layer's load-order position, id, version, kind, raw
+    /// `mod.json` digest (capturing relations, capabilities, and game
+    /// extensions), and every contributed file:
+    ///
+    /// - For mounted document and patch files whose bytes were accepted at
+    ///   mount, lazy composition, or a successful [`Content::reload`], uses
+    ///   the retained accepted digest — so an invalid edit on disk that
+    ///   `reload` rejected never alters the fingerprint.
+    /// - For unread lazy base documents, assets, and extra files not yet
+    ///   cached in `accepted_digests`, reads and hashes the current source
+    ///   bytes.
     ///
     /// # Errors
     ///
-    /// Any pack source read failure while hashing contributed files.
+    /// Any pack source read failure while hashing uncached files.
     pub fn stack_fingerprint(&self) -> Result<StackFingerprint, SourceError> {
         let mut stack_hasher = Sha256::new();
-        stack_hasher.update(b"reborn-kit:stack-fingerprint:v1\0");
+        stack_hasher.update(b"reborn-kit:stack-fingerprint:v2\0");
         let mut packs = Vec::with_capacity(self.layers.len());
 
         for (layer_idx, (layer, pack_files)) in
             self.layers.iter().zip(self.packs.iter()).enumerate()
         {
             let mut pack_hasher = Sha256::new();
-            pack_hasher.update(b"reborn-kit:pack-fingerprint:v1\0");
+            pack_hasher.update(b"reborn-kit:pack-fingerprint:v2\0");
             pack_hasher.update((layer_idx as u64).to_le_bytes());
             feed_len_prefixed(&mut pack_hasher, layer.id.as_str().as_bytes());
             let version_str = layer.version.to_string();
             feed_len_prefixed(&mut pack_hasher, version_str.as_bytes());
             feed_len_prefixed(&mut pack_hasher, pack_files.kind.as_str().as_bytes());
             pack_hasher.update([u8::from(pack_files.ext_affects_saves)]);
+            pack_hasher.update(layer.manifest_sha256);
 
             let mut sorted_files: Vec<_> = pack_files.files.iter().collect();
             sorted_files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -90,8 +109,14 @@ impl Content {
                 feed_len_prefixed(&mut pack_hasher, role_tag(file.role));
                 feed_len_prefixed(&mut pack_hasher, file.path.as_str().as_bytes());
                 feed_len_prefixed(&mut pack_hasher, file.target.as_str().as_bytes());
-                let bytes = layer.source.read(&file.path)?;
-                let file_digest = Sha256::digest(&bytes);
+                let file_digest = if let Some(&cached) =
+                    self.accepted_digests.get(&(layer_idx, file.path.clone()))
+                {
+                    cached
+                } else {
+                    let bytes = layer.source.read(&file.path)?;
+                    sha256_bytes(&bytes)
+                };
                 pack_hasher.update(file_digest);
             }
 

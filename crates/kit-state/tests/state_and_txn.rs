@@ -1,256 +1,433 @@
-//! Tests for `kit-state`: key validation, wire compatibility, quotas,
-//! per-module migrations, JSON Schema, and crash-safe paired save transactions.
+//! Tests for `kit-state`: key validation, schema equivalence, quotas,
+//! per-module migrations, crash-safe paired save transactions, symlink/special
+//! file rejection, digest-verified recovery, and concurrent writer safety.
 
 use kit_pack::PackId;
 use kit_state::{
-    MOD_STATE_SCHEMA_VERSION, ModStateFile, ModuleMigrator, ModuleState, PairedSlotPaths,
-    StateError, StateKey, StateKeyError, StateLimits, commit_paired, erase_paired,
-    parse_mod_state_str, parse_mod_state_str_with_limits, read_paired_readonly, recover_paired,
-    validate_state_key,
+    CommitOutcome, MAX_SAFE_MODULE_JSON_DEPTH, MOD_STATE_SCHEMA_VERSION, ModStateFile,
+    ModuleMigrator, ModuleState, PairedSlotPaths, StateError, StateKey, StateKeyError, StateLimits,
+    commit_paired, erase_paired, mod_state_schema, parse_mod_state_str,
+    parse_mod_state_str_with_limits, read_paired_readonly, recover_paired, validate_state_key,
 };
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
+use std::sync::Arc;
+use std::thread;
 
-#[test]
-fn state_key_grammar_matches_pack_id_and_local_name_rules() {
-    assert_eq!(
-        validate_state_key("my-mod:quest_1.done"),
-        Ok(("my-mod", "quest_1.done"))
-    );
-    assert_eq!(validate_state_key("a0:B_2-3"), Ok(("a0", "B_2-3")));
-    assert_eq!(
-        validate_state_key("no_separator"),
-        Err(StateKeyError::MissingSeparator)
-    );
-    assert_eq!(
-        validate_state_key("mod:a:b"),
-        Err(StateKeyError::MultipleSeparators)
-    );
-    assert!(matches!(
-        validate_state_key("con:flag"),
-        Err(StateKeyError::InvalidPackId(_))
-    ));
-    assert!(matches!(
-        validate_state_key("Upper:flag"),
-        Err(StateKeyError::InvalidPackId(_))
-    ));
-    assert_eq!(
-        validate_state_key("mod:-bad"),
-        Err(StateKeyError::NameCharacter)
-    );
-    assert_eq!(validate_state_key("mod:"), Err(StateKeyError::NameLength));
+fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for &b in &digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
 }
 
 #[test]
-fn mod_state_wire_format_stays_compatible_with_flags_and_vars_sidecars() {
-    let raw = r#"{
-  "schema_version": 1,
-  "flags": {
-    "story-mod:met_guide": true,
-    "story-mod:cleared_false": false
-  },
-  "vars": {
-    "story-mod:score": 42,
-    "story-mod:zeroed": 0
-  }
-}"#;
-    let parsed = parse_mod_state_str(raw).unwrap();
-    assert_eq!(parsed.schema_version, MOD_STATE_SCHEMA_VERSION);
-    assert!(parsed.flag(&StateKey::parse("story-mod:met_guide").unwrap()));
-    assert!(!parsed.flag(&StateKey::parse("story-mod:cleared_false").unwrap()));
-    assert_eq!(parsed.var(&StateKey::parse("story-mod:score").unwrap()), 42);
-    assert_eq!(parsed.var(&StateKey::parse("story-mod:zeroed").unwrap()), 0);
-    assert!(parsed.modules.is_empty());
+fn state_key_grammar_and_schema_reject_reserved_names_equivalently() {
+    let schema = mod_state_schema();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
 
-    // Serializing omits empty `modules` so existing flag/var consumers see the
-    // exact same minimal JSON keys.
-    let bytes = parsed.to_json_bytes(&StateLimits::default()).unwrap();
-    let encoded = String::from_utf8(bytes).unwrap();
-    assert!(!encoded.contains("\"modules\""));
+    for valid in ["my-mod:quest_1.done", "a0:B_2-3", "console:flag"] {
+        assert!(validate_state_key(valid).is_ok(), "runtime accepts {valid}");
+        assert!(
+            validator.is_valid(&json!({ "schema_version": 1, "flags": { valid: true } })),
+            "schema accepts {valid}"
+        );
+    }
 
-    // Duplicate JSON members are rejected strictly by kit-diag.
-    let dup = r#"{"schema_version":1,"flags":{"a:x":true,"a:x":true}}"#;
-    assert!(matches!(
-        parse_mod_state_str(dup),
-        Err(StateError::Decode(_))
-    ));
+    for invalid in [
+        "no_separator",
+        "mod:a:b",
+        "con:flag",
+        "aux.foo:x",
+        "lpt1:bar",
+        "Upper:flag",
+        "mod:-bad",
+        "mod:",
+    ] {
+        assert!(
+            validate_state_key(invalid).is_err(),
+            "runtime rejects {invalid}"
+        );
+        assert!(
+            !validator.is_valid(&json!({ "schema_version": 1, "flags": { invalid: true } })),
+            "schema rejects {invalid}"
+        );
+    }
 
-    // Unknown top-level fields are rejected.
-    let extra = r#"{"schema_version":1,"unknown":1}"#;
-    assert!(matches!(
-        parse_mod_state_str(extra),
-        Err(StateError::Decode(_))
-    ));
+    // Module keys also reject reserved Windows device names in schema & runtime.
+    for bad_mod in ["con", "lpt1", "aux.txt", "BadId"] {
+        assert!(PackId::new(bad_mod).is_err());
+        assert!(!validator.is_valid(&json!({
+            "schema_version": 1,
+            "modules": { bad_mod: { "schema_version": 1, "state": {} } }
+        })));
+    }
 }
 
 #[test]
-fn module_state_quotas_and_ordered_migrations_fail_closed() {
-    let pack = PackId::new("weather-mod").unwrap();
-    let limits = StateLimits {
-        max_json_depth: 3,
+fn validation_runs_before_canonicalize_and_enforces_size_and_depth_ceilings() {
+    // Invalid key with `false` value must fail rather than being dropped!
+    let mut bad_flags = BTreeMap::new();
+    bad_flags.insert("con:bad".to_owned(), false);
+    assert!(matches!(
+        ModStateFile::from_flags_and_vars(bad_flags, BTreeMap::new()),
+        Err(StateError::InvalidKey {
+            reason: StateKeyError::InvalidPackId(_),
+            ..
+        })
+    ));
+
+    // `validate` enforces `max_file_bytes`.
+    let mut state = ModStateFile::empty();
+    state.set_flag(&StateKey::parse("mod:long_flag_name").unwrap(), true);
+    let tiny = StateLimits {
+        max_file_bytes: 16,
         ..StateLimits::default()
     };
-
-    let mut state = ModStateFile::empty();
-    // Depth 4 exceeds max_json_depth = 3.
-    let too_deep = json!({"a": {"b": {"c": {"d": 1}}}});
     assert!(matches!(
-        state.set_module(pack.clone(), 1, too_deep, &limits),
+        state.validate(&tiny),
+        Err(StateError::LimitExceeded {
+            limit: "encoded byte size",
+            ..
+        })
+    ));
+
+    // Depth ceiling protects against creating saves unreadable by kit-diag's
+    // 128-container parser limit even when a caller sets max_json_depth = 500.
+    let huge_depth = StateLimits {
+        max_json_depth: 500,
+        ..StateLimits::default()
+    };
+    let mut deep = json!(1);
+    for _ in 0..=MAX_SAFE_MODULE_JSON_DEPTH {
+        deep = json!([deep]);
+    }
+    let pack = PackId::new("deep-mod").unwrap();
+    assert!(matches!(
+        state.set_module(pack, 1, deep, &huge_depth),
         Err(StateError::LimitExceeded {
             limit: "module JSON depth",
             ..
         })
     ));
 
-    state
-        .set_module(pack.clone(), 1, json!({"season": "winter"}), &limits)
+    // Wire format stays compact and rejects duplicates/unknowns.
+    let raw = r#"{"schema_version":1,"flags":{"story-mod:met":true},"vars":{"story-mod:n":42}}"#;
+    let parsed = parse_mod_state_str(raw).unwrap();
+    assert_eq!(parsed.schema_version, MOD_STATE_SCHEMA_VERSION);
+    let encoded =
+        String::from_utf8(parsed.to_json_bytes(&StateLimits::default()).unwrap()).unwrap();
+    assert!(!encoded.contains("\"modules\""));
+    assert!(matches!(
+        parse_mod_state_str(r#"{"schema_version":1,"flags":{"a:x":true,"a:x":true}}"#),
+        Err(StateError::Decode(_))
+    ));
+}
+
+#[test]
+fn migrator_rejects_bad_configs_and_validates_noop_depth() {
+    let pack = PackId::new("weather-mod").unwrap();
+    let limits = StateLimits {
+        max_json_depth: 2,
+        ..StateLimits::default()
+    };
+
+    assert!(matches!(
+        ModuleMigrator::new(pack.clone(), 0),
+        Err(StateError::InvalidMigrator(_))
+    ));
+    let m = ModuleMigrator::new(pack.clone(), 2).unwrap();
+    assert!(matches!(m.step(0, Ok), Err(StateError::InvalidMigrator(_))));
+    let m = ModuleMigrator::new(pack.clone(), 2).unwrap();
+    assert!(matches!(m.step(2, Ok), Err(StateError::InvalidMigrator(_))));
+    let m = ModuleMigrator::new(pack.clone(), 3)
+        .unwrap()
+        .step(1, Ok)
         .unwrap();
-    let serialized = String::from_utf8(state.to_json_bytes(&limits).unwrap()).unwrap();
-    let roundtrip = parse_mod_state_str_with_limits(&serialized, &limits).unwrap();
-    assert_eq!(roundtrip, state);
+    assert!(matches!(m.step(1, Ok), Err(StateError::InvalidMigrator(_))));
 
-    let migrator = ModuleMigrator::new(pack.clone(), 3)
-        .step(1, |mut v| {
-            v["intensity"] = json!(2);
-            Ok(v)
-        })
-        .step(2, |mut v| {
-            v["v3_ready"] = json!(true);
-            Ok(v)
-        });
-
-    let migrated = migrator
-        .migrate(roundtrip.module(&pack).unwrap(), &limits)
-        .unwrap();
-    assert_eq!(migrated.schema_version, 3);
-    assert_eq!(
-        migrated.state,
-        json!({"season": "winter", "intensity": 2, "v3_ready": true})
-    );
-
-    // Newer saved version fails closed.
-    let newer = ModuleState {
-        schema_version: 4,
-        state: json!({}),
+    // Even when schema_version == target_version (no-op), excessive depth fails!
+    let m = ModuleMigrator::new(pack.clone(), 1).unwrap();
+    let deep_entry = ModuleState {
+        schema_version: 1,
+        state: json!({"a": {"b": {"c": 1}}}),
     };
     assert!(matches!(
-        migrator.migrate(&newer, &limits),
+        m.migrate(&deep_entry, &limits),
+        Err(StateError::LimitExceeded {
+            limit: "module JSON depth",
+            ..
+        })
+    ));
+
+    // Normal ordered migration + newer-version fail-closed.
+    let m = ModuleMigrator::new(pack.clone(), 3)
+        .unwrap()
+        .step(1, |mut v| {
+            v["b"] = json!(2);
+            Ok(v)
+        })
+        .unwrap()
+        .step(2, |mut v| {
+            v["c"] = json!(3);
+            Ok(v)
+        })
+        .unwrap();
+    let entry = ModuleState {
+        schema_version: 1,
+        state: json!({"a": 1}),
+    };
+    let migrated = m.migrate(&entry, &limits).unwrap();
+    assert_eq!(migrated.schema_version, 3);
+    assert_eq!(migrated.state, json!({"a": 1, "b": 2, "c": 3}));
+    assert!(matches!(
+        m.migrate(
+            &ModuleState {
+                schema_version: 4,
+                state: json!({})
+            },
+            &limits
+        ),
         Err(StateError::NewerModuleVersion {
             found: 4,
             supported: 3,
             ..
         })
     ));
+}
 
-    // Missing intermediate migration step fails closed.
-    let broken_chain = ModuleMigrator::new(pack.clone(), 3).step(1, Ok);
+#[test]
+fn slot_paths_reject_aliasing_and_traversal() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Primary colliding with sidecar (`slot_1.mod_state.json`).
     assert!(matches!(
-        broken_chain.migrate(roundtrip.module(&pack).unwrap(), &limits),
-        Err(StateError::MissingModuleMigration { from: 2, to: 3, .. })
+        PairedSlotPaths::for_slot(tmp.path(), "slot_1", "mod_state.json"),
+        Err(StateError::InvalidSlotPaths(_))
+    ));
+    // Traversal in stem or extension.
+    assert!(matches!(
+        PairedSlotPaths::for_slot(tmp.path(), "../escape", "sram"),
+        Err(StateError::InvalidSlotPaths(_))
+    ));
+    // Aliasing staging prefixes.
+    assert!(matches!(
+        PairedSlotPaths::custom(
+            tmp.path(),
+            "a.sav",
+            "a.mod.json",
+            ".a.txn",
+            ".a.lock",
+            ".same.tmp",
+            ".same.tmp",
+        ),
+        Err(StateError::InvalidSlotPaths(_))
     ));
 }
 
 #[test]
-fn paired_save_txn_roundtrips_recovers_crash_and_rolls_back_on_error() {
+fn paired_txn_digest_checks_missing_stages_rejects_impossible_journals_and_rolls_back() {
     let tmp = tempfile::tempdir().unwrap();
-    let paths = PairedSlotPaths::for_slot(tmp.path(), "slot_1", "sram");
+    let paths = PairedSlotPaths::for_slot(tmp.path(), "slot_1", "sram").unwrap();
     let limits = StateLimits::default();
 
     let mut state = ModStateFile::empty();
     state.set_flag(&StateKey::parse("story:opened").unwrap(), true);
     state.add_var_saturating(&StateKey::parse("story:coins").unwrap(), 150);
 
-    commit_paired(&paths, b"SRAM-V1", Some(&state), &limits).unwrap();
+    assert_eq!(
+        commit_paired(&paths, b"SRAM-V1", Some(&state), &limits).unwrap(),
+        CommitOutcome::Committed
+    );
     assert!(!paths.journal_path().exists());
 
-    let view = read_paired_readonly(&paths, &limits).unwrap().unwrap();
-    assert_eq!(view.primary_bytes, b"SRAM-V1");
-    assert_eq!(view.sidecar.as_ref(), Some(&state));
+    // Invalid empty sidecar (wrong schema_version) MUST be refused and leave
+    // existing sidecar intact rather than deleting it!
+    let bad_empty = ModStateFile {
+        schema_version: 99,
+        flags: BTreeMap::new(),
+        vars: BTreeMap::new(),
+        modules: BTreeMap::new(),
+    };
+    assert!(matches!(
+        commit_paired(&paths, b"SRAM-BAD", Some(&bad_empty), &limits),
+        Err(StateError::UnsupportedVersion {
+            found: 99,
+            expected: 1
+        })
+    ));
+    assert_eq!(fs::read(paths.primary_path()).unwrap(), b"SRAM-V1");
+    assert!(paths.sidecar_path().exists());
 
-    // Simulate a mid-commit crash after the journal was published but before
-    // renames finished: read_paired_readonly sees the logical committed view
-    // without mutating disk, and recover_paired finishes the commit.
-    let staged_primary = tmp.path().join(".slot_1.sram.tmp.999.1");
-    let staged_sidecar = tmp.path().join(".slot_1.mod_state.tmp.999.2");
+    // Simulate a corrupt mid-commit crash where primary stage is MISSING while
+    // live primary still holds OLD V1 bytes, and new V2 sidecar stage exists:
+    // recovery MUST refuse instead of installing V2 sidecar onto V1 primary!
     let mut state_v2 = state.clone();
     state_v2.set_var(&StateKey::parse("story:coins").unwrap(), 999);
-    fs::write(&staged_primary, b"SRAM-V2").unwrap();
-    fs::write(&staged_sidecar, state_v2.to_json_bytes(&limits).unwrap()).unwrap();
+    let sidecar_v2_bytes = state_v2.to_json_bytes(&limits).unwrap();
+    let staged_sidecar = tmp.path().join(".slot_1.mod_state.tmp.999.2");
+    fs::write(&staged_sidecar, &sidecar_v2_bytes).unwrap();
+    let v2_primary_bytes = b"SRAM-V2";
     fs::write(
         paths.journal_path(),
-        "v1\nprimary=put:.slot_1.sram.tmp.999.1\nsidecar=put:.slot_1.mod_state.tmp.999.2\n",
-    )
-    .unwrap();
-
-    let readonly_view = read_paired_readonly(&paths, &limits).unwrap().unwrap();
-    assert_eq!(readonly_view.primary_bytes, b"SRAM-V2");
-    assert_eq!(readonly_view.sidecar.as_ref(), Some(&state_v2));
-    // Read-only probe left journal & staged files intact.
-    assert!(paths.journal_path().exists());
-    assert!(staged_primary.exists());
-
-    assert!(recover_paired(&paths).unwrap());
-    assert!(!paths.journal_path().exists());
-    assert_eq!(fs::read(paths.primary_path()).unwrap(), b"SRAM-V2");
-    let recovered = read_paired_readonly(&paths, &limits).unwrap().unwrap();
-    assert_eq!(recovered.sidecar.as_ref(), Some(&state_v2));
-
-    // Commit with empty sidecar removes the sidecar file cleanly.
-    commit_paired(&paths, b"SRAM-V3", Some(&ModStateFile::empty()), &limits).unwrap();
-    assert!(!paths.sidecar_path().exists());
-    assert_eq!(fs::read(paths.primary_path()).unwrap(), b"SRAM-V3");
-
-    // Simulate runtime sidecar error (block sidecar path with a directory):
-    // commit_paired must roll back primary_path to SRAM-V3 and return Err.
-    fs::create_dir(paths.sidecar_path()).unwrap();
-    let err = commit_paired(&paths, b"SRAM-V4-BAD", Some(&state_v2), &limits);
-    assert!(err.is_err());
-    assert_eq!(fs::read(paths.primary_path()).unwrap(), b"SRAM-V3");
-    assert!(!paths.journal_path().exists());
-    fs::remove_dir(paths.sidecar_path()).unwrap();
-
-    // Erase removes both files cleanly.
-    commit_paired(&paths, b"SRAM-V4", Some(&state_v2), &limits).unwrap();
-    erase_paired(&paths).unwrap();
-    assert!(!paths.primary_path().exists());
-    assert!(!paths.sidecar_path().exists());
-    assert!(read_paired_readonly(&paths, &limits).unwrap().is_none());
-
-    // Tampered journal attempting path traversal is refused before any FS write.
-    fs::write(
-        paths.journal_path(),
-        "v1\nprimary=put:../escape.tmp.1.1\nsidecar=keep\n",
+        format!(
+            "v2\nprimary=put:.slot_1.sram.tmp.999.1:{}:{}\nsidecar=put:.slot_1.mod_state.tmp.999.2:{}:{}\n",
+            v2_primary_bytes.len(),
+            sha256_hex(v2_primary_bytes),
+            sidecar_v2_bytes.len(),
+            sha256_hex(&sidecar_v2_bytes),
+        ),
     )
     .unwrap();
     assert!(matches!(
-        recover_paired(&paths),
+        recover_paired(&paths, &limits),
         Err(StateError::CorruptJournal(_))
     ));
+    // Live files were NOT mixed!
+    assert_eq!(fs::read(paths.primary_path()).unwrap(), b"SRAM-V1");
+    let _ = fs::remove_file(paths.journal_path());
+
+    // Now supply the matching staged primary file too -> readonly sees V2 and
+    // recover_paired cleanly completes V2!
+    let staged_primary = tmp.path().join(".slot_1.sram.tmp.999.1");
+    fs::write(&staged_primary, v2_primary_bytes).unwrap();
+    fs::write(
+        paths.journal_path(),
+        format!(
+            "v2\nprimary=put:.slot_1.sram.tmp.999.1:{}:{}\nsidecar=put:.slot_1.mod_state.tmp.999.2:{}:{}\n",
+            v2_primary_bytes.len(),
+            sha256_hex(v2_primary_bytes),
+            sidecar_v2_bytes.len(),
+            sha256_hex(&sidecar_v2_bytes),
+        ),
+    )
+    .unwrap();
+    let ro = read_paired_readonly(&paths, &limits).unwrap().unwrap();
+    assert_eq!(ro.primary_bytes, b"SRAM-V2");
+    assert_eq!(ro.sidecar.as_ref(), Some(&state_v2));
+    assert!(paths.journal_path().exists());
+    assert!(recover_paired(&paths, &limits).unwrap());
+    assert!(!paths.journal_path().exists());
+    assert_eq!(fs::read(paths.primary_path()).unwrap(), b"SRAM-V2");
+
+    // Impossible journal combination `primary=remove` + `sidecar=put` is
+    // refused by BOTH read_paired_readonly AND recover_paired!
+    fs::write(
+        paths.journal_path(),
+        format!(
+            "v2\nprimary=remove\nsidecar=put:.slot_1.mod_state.tmp.999.2:{}:{}\n",
+            sidecar_v2_bytes.len(),
+            sha256_hex(&sidecar_v2_bytes),
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        read_paired_readonly(&paths, &limits),
+        Err(StateError::CorruptJournal(_))
+    ));
+    assert!(matches!(
+        recover_paired(&paths, &limits),
+        Err(StateError::CorruptJournal(_))
+    ));
+    fs::remove_file(paths.journal_path()).unwrap();
+
+    // Commit with empty valid sidecar removes sidecar cleanly.
+    commit_paired(&paths, b"SRAM-V3", Some(&ModStateFile::empty()), &limits).unwrap();
+    assert!(!paths.sidecar_path().exists());
+
+    // Blocking sidecar_path with a directory fails BEFORE mutating primary
+    // (caught by pre-check) AND erase_paired also refuses without deleting primary!
+    fs::create_dir(paths.sidecar_path()).unwrap();
+    assert!(commit_paired(&paths, b"SRAM-V4", Some(&state_v2), &limits).is_err());
+    assert_eq!(fs::read(paths.primary_path()).unwrap(), b"SRAM-V3");
+    assert!(erase_paired(&paths, &limits).is_err());
+    assert_eq!(fs::read(paths.primary_path()).unwrap(), b"SRAM-V3");
+    fs::remove_dir(paths.sidecar_path()).unwrap();
+
+    // Bounded reads reject oversized sidecars before parsing.
+    let small_limits = StateLimits {
+        max_file_bytes: 32,
+        ..StateLimits::default()
+    };
+    commit_paired(&paths, b"SRAM-V4", Some(&state_v2), &limits).unwrap();
+    assert!(matches!(
+        read_paired_readonly(&paths, &small_limits),
+        Err(StateError::LimitExceeded {
+            limit: "encoded byte size",
+            ..
+        })
+    ));
+
+    // Clean erase removes both live files.
+    erase_paired(&paths, &limits).unwrap();
+    assert!(read_paired_readonly(&paths, &limits).unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn paired_txn_rejects_symlinks_on_journal_and_live_paths() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = PairedSlotPaths::for_slot(tmp.path(), "slot_1", "sram").unwrap();
+    let limits = StateLimits::default();
+
+    let decoy = tmp.path().join("decoy.txt");
+    fs::write(&decoy, "v2\nprimary=remove\nsidecar=remove\n").unwrap();
+    symlink(&decoy, paths.journal_path()).unwrap();
+    assert!(recover_paired(&paths, &limits).is_err());
+    assert!(read_paired_readonly(&paths, &limits).is_err());
+    fs::remove_file(paths.journal_path()).unwrap();
+
+    symlink(&decoy, paths.primary_path()).unwrap();
+    assert!(commit_paired(&paths, b"SAFE", None, &limits).is_err());
+    assert!(read_paired_readonly(&paths, &limits).is_err());
 }
 
 #[test]
-fn mod_state_schema_validates_valid_and_rejects_invalid_payloads() {
-    let schema = kit_state::mod_state_schema();
-    let validator = jsonschema::draft202012::new(&schema).unwrap();
+fn concurrent_commits_never_mix_primary_and_sidecar_generations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Arc::new(PairedSlotPaths::for_slot(tmp.path(), "slot_1", "sram").unwrap());
+    let limits = StateLimits::default();
 
-    assert!(validator.is_valid(&json!({
-        "schema_version": 1,
-        "flags": { "my-mod:intro_seen": true },
-        "vars": { "my-mod:kills": -5 },
-        "modules": {
-            "my-mod": { "schema_version": 2, "state": { "stage": "act2" } }
-        }
-    })));
+    let mut handles = Vec::new();
+    for worker in 0..4usize {
+        let paths = Arc::clone(&paths);
+        handles.push(thread::spawn(move || {
+            let key = StateKey::parse("bench:gen").unwrap();
+            for iter in 0..25i64 {
+                let generation = (worker as i64) * 1000 + iter + 1;
+                let primary = format!("GEN:{generation}").into_bytes();
+                let mut state = ModStateFile::empty();
+                state.set_var(&key, generation);
+                commit_paired(&paths, &primary, Some(&state), &limits).unwrap();
+                if let Some(view) = read_paired_readonly(&paths, &limits).unwrap() {
+                    let p_str = String::from_utf8(view.primary_bytes).unwrap();
+                    let p_gen: i64 = p_str.strip_prefix("GEN:").unwrap().parse().unwrap();
+                    let s_gen = view.sidecar.unwrap().var(&key);
+                    assert_eq!(p_gen, s_gen, "mixed primary/sidecar generations!");
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+}
 
-    assert!(!validator.is_valid(&json!({
-        "schema_version": 2
-    })));
-    assert!(!validator.is_valid(&json!({
-        "schema_version": 1,
-        "flags": { "no_namespace": true }
-    })));
-    assert!(!validator.is_valid(&json!({
-        "schema_version": 1,
-        "extra": true
-    })));
+#[test]
+fn parse_with_limits_rejects_oversized_input() {
+    let limits = StateLimits {
+        max_file_bytes: 10,
+        ..StateLimits::default()
+    };
+    assert!(matches!(
+        parse_mod_state_str_with_limits(r#"{"schema_version":1}"#, &limits),
+        Err(StateError::LimitExceeded { .. })
+    ));
 }

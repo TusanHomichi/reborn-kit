@@ -28,7 +28,9 @@ pub use assets::{AssetConflict, AssetFile};
 pub use fingerprint::{PackFingerprint, StackFingerprint};
 pub use reload::Reloaded;
 pub use rules::{Finding, Rule, RuleCx};
-pub use semantic::{SemanticClaim, SemanticConflict, SemanticDuplicate, SemanticResolution};
+pub use semantic::{
+    SemanticClaim, SemanticConflict, SemanticDuplicate, SemanticResolution, SemanticWinner,
+};
 
 use crate::apply::History;
 use crate::compose::{DocWire, Provenance};
@@ -135,6 +137,7 @@ pub struct AssetSource {
 pub(crate) struct Layer {
     pub(crate) id: PackId,
     pub(crate) version: semver::Version,
+    pub(crate) manifest_sha256: [u8; 32],
     pub(crate) source: Arc<dyn PackSource>,
     pub(crate) caps: BTreeSet<String>,
 }
@@ -164,6 +167,8 @@ pub struct Content {
     pub(crate) asset_conflicts: Vec<AssetConflict>,
     /// `reach[later][earlier]` over overlay positions (see the ledger).
     pub(crate) reach: Vec<Vec<bool>>,
+    /// Retained SHA-256 digests for accepted mounted/reloaded file contents.
+    pub(crate) accepted_digests: BTreeMap<(usize, RelPath), [u8; 32]>,
 }
 
 impl std::fmt::Debug for Content {
@@ -465,10 +470,28 @@ impl Content {
             // provenance and conflicts together on first access, and a
             // reload before that point must still report Pending.
             for base in state.base.values_mut() {
+                if let Some(file_id) = base.file
+                    && let Some(src) = sources.file(file_id)
+                {
+                    self.accepted_digests.insert(
+                        (0, base.path.clone()),
+                        fingerprint::sha256_bytes(src.text.as_bytes()),
+                    );
+                }
                 base.compact();
             }
             self.docs.insert(name.to_owned(), state);
             return Ok(());
+        }
+        for base in state.base.values() {
+            if let Some(file_id) = base.file
+                && let Some(src) = sources.file(file_id)
+            {
+                self.accepted_digests.insert(
+                    (0, base.path.clone()),
+                    fingerprint::sha256_bytes(src.text.as_bytes()),
+                );
+            }
         }
         let compact = self.spec.is_compact(&state.spec);
         state.budget_changes = changes;

@@ -1,0 +1,163 @@
+//! Per-slot locking and safe, bounded, no-follow file I/O helpers.
+
+use super::PairedSlotPaths;
+use crate::state::StateError;
+use kit_io::{check_regular_or_missing, open_regular_nofollow};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+
+/// Process-local lock registry keyed by canonical slot lock path.
+static PROCESS_LOCKS: LazyLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn process_slot_mutex(lock_path: &Path) -> Arc<Mutex<()>> {
+    let key = lock_path
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .map_or_else(
+            || lock_path.to_path_buf(),
+            |p| p.join(lock_path.file_name().unwrap_or_default()),
+        );
+    let mut table = PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(table.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+fn open_lock_file_exclusive(paths: &PairedSlotPaths) -> Result<File, StateError> {
+    let lock_path = paths.lock_path();
+    let _ = check_regular_or_missing(&lock_path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(StateError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "slot lock path is not a regular file",
+        )));
+    }
+    file.lock()?;
+    Ok(file)
+}
+
+/// Checks that `dir` is a real directory (not a symlink or file). When
+/// `create` is true, creates missing directories first. Returns `Ok(false)`
+/// only when `create` is false and `dir` does not exist.
+pub(super) fn ensure_real_directory(dir: &Path, create: bool) -> Result<bool, StateError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(StateError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "save directory path is a symlink",
+        ))),
+        Ok(meta) if !meta.is_dir() => Err(StateError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "save directory path is not a directory",
+        ))),
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if create {
+                fs::create_dir_all(dir)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        Err(err) => Err(StateError::Io(err)),
+    }
+}
+
+pub(super) fn with_exclusive_lock<T>(
+    paths: &PairedSlotPaths,
+    create_dir: bool,
+    f: impl FnOnce() -> Result<T, StateError>,
+) -> Result<T, StateError> {
+    if create_dir {
+        ensure_real_directory(paths.dir(), true)?;
+    } else if !ensure_real_directory(paths.dir(), false)? {
+        return f();
+    }
+    let mutex = process_slot_mutex(&paths.lock_path());
+    let _proc = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let _file = open_lock_file_exclusive(paths)?;
+    f()
+}
+
+pub(super) fn with_shared_lock_readonly<T>(
+    paths: &PairedSlotPaths,
+    f: impl FnOnce() -> Result<T, StateError>,
+) -> Result<T, StateError> {
+    if !ensure_real_directory(paths.dir(), false)? {
+        return f();
+    }
+    let mutex = process_slot_mutex(&paths.lock_path());
+    let _proc = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    // Acquire OS shared lock if the lock file already exists (never create a
+    // file on disk during a read-only probe).
+    let _file = match open_regular_nofollow(&paths.lock_path()) {
+        Ok(file) => {
+            file.lock_shared()?;
+            Some(file)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(StateError::Io(err)),
+    };
+    f()
+}
+
+pub(super) fn read_regular_bounded(
+    path: &Path,
+    max_bytes: Option<usize>,
+    limit_name: &'static str,
+) -> Result<Vec<u8>, StateError> {
+    let file = open_regular_nofollow(path)?;
+    match max_bytes {
+        Some(limit) => {
+            let mut buf = Vec::new();
+            let take_len = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+            file.take(take_len).read_to_end(&mut buf)?;
+            if buf.len() > limit {
+                return Err(StateError::LimitExceeded {
+                    limit: limit_name,
+                    found: buf.len(),
+                    max: limit,
+                });
+            }
+            Ok(buf)
+        }
+        None => {
+            let mut buf = Vec::new();
+            let mut reader = file;
+            reader.read_to_end(&mut buf)?;
+            Ok(buf)
+        }
+    }
+}
+
+pub(super) fn read_optional_regular_bounded(
+    path: &Path,
+    max_bytes: Option<usize>,
+    limit_name: &'static str,
+) -> Result<Option<Vec<u8>>, StateError> {
+    match read_regular_bounded(path, max_bytes, limit_name) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(StateError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn remove_if_exists_regular(path: &Path) -> Result<(), StateError> {
+    if !check_regular_or_missing(path)? {
+        return Ok(());
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StateError::Io(err)),
+    }
+}

@@ -171,6 +171,16 @@ pub enum KitPackErrorKind {
     SemanticConflict(Box<SemanticConflict>),
     /// One pack claims the same semantic resource in more than one place.
     SemanticDuplicate(Box<SemanticDuplicate>),
+    /// A semantic claim referenced a load-order layer index outside this
+    /// mounted stack.
+    InvalidSemanticLayer {
+        /// Semantic resource identifier.
+        resource: String,
+        /// Out-of-range layer index supplied by the caller.
+        layer: usize,
+        /// Number of mounted layers in the stack.
+        layer_count: usize,
+    },
     /// A post-merge rule failed (dangling reference or exceeded budget).
     Constraint(Violation),
     /// A pack holds content derived from the original release and may not
@@ -418,6 +428,14 @@ impl fmt::Display for KitPackErrorKind {
                 f,
                 "duplicate `{}` in `{}` (`{}` and `{}`)",
                 d.resource, d.pack, d.earlier_source, d.later_source
+            ),
+            Self::InvalidSemanticLayer {
+                resource,
+                layer,
+                layer_count,
+            } => write!(
+                f,
+                "semantic resource `{resource}` references layer {layer}, but stack has {layer_count} layers"
             ),
             Self::Constraint(v) => write!(f, "{v}"),
             Self::DerivedContent { path } => write!(

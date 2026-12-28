@@ -2,6 +2,7 @@
 //! and shape-check the lazy ones' patches.
 
 use super::doc::{BaseFile, DocState, PatchFile};
+use super::fingerprint::sha256_bytes;
 use super::{AssetSource, Content, FileRole, Layer, LoadOptions, PackFile, PackFiles};
 use crate::apply::History;
 use crate::compose::Provenance;
@@ -49,6 +50,7 @@ pub(super) fn mount<Ext: GameExt>(
         conflicts: Vec::new(),
         asset_conflicts: Vec::new(),
         reach,
+        accepted_digests: BTreeMap::new(),
     };
     for (layer, pack) in packs.iter().enumerate() {
         let id = &pack.manifest.id;
@@ -67,9 +69,20 @@ pub(super) fn mount<Ext: GameExt>(
                 errors.push(KitPackError::from(kind).in_pack(id));
             }
         }
+        let manifest_sha256 = sources
+            .file(pack.manifest_file)
+            .map(|f| sha256_bytes(f.text.as_bytes()))
+            .or_else(|| {
+                RelPath::parse(MANIFEST_FILE)
+                    .ok()
+                    .and_then(|p| pack.source.read(&p).ok())
+                    .map(|b| sha256_bytes(&b))
+            })
+            .unwrap_or([0u8; 32]);
         content.layers.push(Layer {
             id: id.clone(),
             version: pack.manifest.version.clone(),
+            manifest_sha256,
             source: Arc::clone(&pack.source),
             caps: pack.manifest.capabilities.clone(),
         });
@@ -258,6 +271,11 @@ impl Mount<'_> {
             };
             let (file, node) =
                 read_json(self.sources, pack.source.as_ref(), path).map_err(KitPackError::file)?;
+            if let Some(src) = self.sources.file(file) {
+                content
+                    .accepted_digests
+                    .insert((layer, path.clone()), sha256_bytes(src.text.as_bytes()));
+            }
             let load = content.spec.docs[owner.spec].load;
             let state = content
                 .docs
