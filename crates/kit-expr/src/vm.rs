@@ -180,9 +180,26 @@ pub fn eval_with_host(
     host: &mut dyn HostEnv,
     budget: EvalBudget,
 ) -> Result<Val, EvalError> {
+    eval_with_host_counted(program, inputs, host, budget).map(|(val, _)| val)
+}
+
+/// Evaluates a compiled [`Program`] with `host` and returns `(value, steps_used)`
+/// so embedding runtimes (such as `kit-script`) can charge exact expression
+/// execution cost against a shared per-tick budget.
+///
+/// # Errors
+///
+/// As [`eval_with_host`].
+pub fn eval_with_host_counted(
+    program: &Program,
+    inputs: &[Val],
+    host: &mut dyn HostEnv,
+    budget: EvalBudget,
+) -> Result<(Val, u32), EvalError> {
     validate_inputs(&program.signature.params, inputs, budget)?;
     let mut steps = 0u32;
-    eval_with_host_validated(program, inputs, host, budget, &mut steps)
+    let val = eval_with_host_validated(program, inputs, host, budget, &mut steps)?;
+    Ok((val, steps))
 }
 
 fn charge_steps(steps: &mut u32, cost: u32, limit: u32) -> Result<(), EvalError> {

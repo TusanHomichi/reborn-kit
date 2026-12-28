@@ -5,6 +5,8 @@ members = [
   "crates/kit-io",
   "crates/kit-oracle",
   "crates/kit-pack",
+  "crates/kit-runtime",
+  "crates/kit-script",
   "crates/kit-settings",
   "crates/kit-state",
   "crates/kit-test-consumers",
@@ -32,6 +34,8 @@ kit-expr = { path = "crates/kit-expr" }
 kit-io = { path = "crates/kit-io" }
 kit-oracle = { path = "crates/kit-oracle" }
 kit-pack = { path = "crates/kit-pack" }
+kit-runtime = { path = "crates/kit-runtime" }
+kit-script = { path = "crates/kit-script" }
 kit-settings = { path = "crates/kit-settings" }
 kit-state = { path = "crates/kit-state" }
 kit-tiled = { path = "crates/kit-tiled" }
