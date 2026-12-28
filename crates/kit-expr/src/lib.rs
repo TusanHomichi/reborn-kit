@@ -37,7 +37,7 @@ pub mod vm;
 pub use catalog::{CompiledOverrides, FormulaCatalog, SlotOverrideError, SlotSpec};
 pub use compiler::{CompileLimits, Program, compile};
 pub use error::{CompileError, CompileErrorKind, EvalError};
-pub use rules::{CompiledRule, CompiledRuleTable, RuleCompileError, RuleEntry};
+pub use rules::{CompiledRule, CompiledRuleTable, RuleCompileError, RuleEntry, RuleTableLimits};
 pub use schema::{formula_overrides_schema, rule_entry_schema, rule_table_schema};
 pub use ty::{HostFnSig, HostRegistry, Signature, Val, ValTy};
 pub use vm::{EvalBudget, HostEnv, NoHost, eval, eval_with_host};

@@ -507,6 +507,7 @@ dependencies = [
 name = "kit-test-consumers"
 version = "0.4.0"
 dependencies = [
+ "jsonschema",
  "kit-diag",
  "kit-expr",
  "kit-io",

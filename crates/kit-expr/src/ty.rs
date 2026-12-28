@@ -1,6 +1,7 @@
 //! Value types, function signatures, and typed host registries.
 
 use crate::compiler::BUILTIN_NAMES;
+use crate::lexer::is_valid_ident;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -144,8 +145,9 @@ impl HostRegistry {
     ///
     /// # Panics
     ///
-    /// Panics if a function with the same `name` is already registered, if
-    /// `name` shadows a built-in function, or if `step_cost == 0`.
+    /// Panics if `name` is not a valid non-keyword identifier, if a function
+    /// with the same `name` is already registered, if `name` shadows a
+    /// built-in function, or if `step_cost == 0`.
     pub fn register(
         &mut self,
         name: impl Into<String>,
@@ -154,6 +156,10 @@ impl HostRegistry {
         step_cost: u32,
     ) -> usize {
         let name = name.into();
+        assert!(
+            is_valid_ident(&name),
+            "host function `{name}` is not a valid non-keyword identifier"
+        );
         assert!(
             !BUILTIN_NAMES.contains(&name.as_str()),
             "host function `{name}` shadows a built-in function"
@@ -217,9 +223,18 @@ impl Signature {
 
     /// Appends a named input parameter (order matches the slice passed to
     /// [`crate::eval`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name` is not a valid non-keyword identifier or is already
+    /// declared on this signature.
     #[must_use]
     pub fn param(mut self, name: impl Into<String>, ty: ValTy) -> Self {
         let name = name.into();
+        assert!(
+            is_valid_ident(&name),
+            "parameter `{name}` is not a valid non-keyword identifier"
+        );
         assert!(
             !self.params.iter().any(|(n, _)| n == &name),
             "duplicate parameter `{name}`"

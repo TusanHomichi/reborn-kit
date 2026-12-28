@@ -209,6 +209,12 @@ fn pack_rules_doc_compiles_overrides_and_blames_broken_mod() {
     let mut mounted = load(&content_spec, &[&base, &mod_good], &opts, &mut sources)
         .expect("valid formula override mounts cleanly");
     let overrides = extract_formulas(mounted.doc("rules", &mut sources).expect("rules doc"));
+    let overrides_validator =
+        jsonschema::validator_for(&formula_overrides_schema(&catalog)).expect("valid schema");
+    assert!(
+        overrides_validator.is_valid(&serde_json::to_value(&overrides).expect("serialize map")),
+        "mounted override map must satisfy formula_overrides_schema"
+    );
     let compiled = catalog
         .compile_overrides(&overrides, &CompileLimits::default())
         .expect("compile overrides");
@@ -256,14 +262,15 @@ fn rule_table_and_catalog_schemas_work_together() {
     assert_eq!(overrides_schema["additionalProperties"], json!(false));
     assert!(overrides_schema["properties"]["battle.damage"].is_object());
 
-    let table_schema = rule_table_schema();
-    assert_eq!(table_schema["type"], json!("array"));
-
-    let entries: Vec<RuleEntry> = serde_json::from_value(json!([
+    let table_validator =
+        jsonschema::validator_for(&rule_table_schema()).expect("valid table schema");
+    let table_json = json!([
         { "id": "fallback", "priority": 0, "value": "\"run\"" },
         { "id": "hail_mary", "priority": 100, "when": "yards_to_go >= 15", "value": "\"deep_pass\"" }
-    ]))
-    .expect("parse rule entries");
+    ]);
+    assert!(table_validator.is_valid(&table_json));
+
+    let entries: Vec<RuleEntry> = serde_json::from_value(table_json).expect("parse rule entries");
     let sig = Signature::new(ValTy::Str).param("yards_to_go", ValTy::Int);
     let table = CompiledRuleTable::compile(
         &entries,

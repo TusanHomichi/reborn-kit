@@ -59,6 +59,8 @@ pub enum BinaryOp {
 pub struct Expr {
     /// Byte span in source.
     pub span: Span,
+    /// Height of this AST subtree (leaf = 1).
+    pub(crate) height: usize,
     /// Node payload.
     pub kind: ExprKind,
 }

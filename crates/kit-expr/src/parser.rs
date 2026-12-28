@@ -3,7 +3,7 @@
 use crate::ast::{BinaryOp, Expr, ExprKind, UnaryOp};
 use crate::compiler::CompileLimits;
 use crate::error::{CompileError, CompileErrorKind};
-use crate::lexer::{TokKind, Token, lex};
+use crate::lexer::{I64_MIN_MAG, TokKind, Token, lex};
 use kit_diag::Span;
 
 pub(crate) fn parse_expr(src: &str, limits: &CompileLimits) -> Result<Expr, CompileError> {
@@ -71,7 +71,29 @@ impl Parser<'_> {
                 },
             ));
         }
-        Ok(Expr { span, kind })
+        let height = match &kind {
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Var(_) => 1,
+            ExprKind::Unary { expr, .. } => 1 + expr.height,
+            ExprKind::Binary { lhs, rhs, .. } => 1 + lhs.height.max(rhs.height),
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => 1 + cond.height.max(then_branch.height).max(else_branch.height),
+            ExprKind::Let { value, body, .. } => 1 + value.height.max(body.height),
+            ExprKind::Call { args, .. } => 1 + args.iter().map(|a| a.height).max().unwrap_or(0),
+        };
+        if height > self.limits.max_ast_depth {
+            return Err(CompileError::new(
+                span,
+                CompileErrorKind::LimitExceeded {
+                    limit: "AST nesting depth",
+                    found: height,
+                    max: self.limits.max_ast_depth,
+                },
+            ));
+        }
+        Ok(Expr { span, height, kind })
     }
 
     fn enter_depth(&mut self, span: Span) -> Result<(), CompileError> {
@@ -365,6 +387,16 @@ impl Parser<'_> {
         };
         if let Some(op) = op {
             let tok = self.advance();
+            if op == UnaryOp::Neg
+                && let TokKind::Int(I64_MIN_MAG) = self.peek().kind
+            {
+                let lit = self.advance();
+                let span = Span {
+                    start: tok.span.start,
+                    end: lit.span.end,
+                };
+                return self.bump_node(span, ExprKind::Int(i64::MIN));
+            }
             self.enter_depth(tok.span)?;
             let operand = self.parse_unary();
             self.leave_depth();
@@ -387,10 +419,30 @@ impl Parser<'_> {
     fn parse_primary(&mut self) -> Result<Expr, CompileError> {
         let tok = self.advance();
         match tok.kind {
-            TokKind::Int(v) => self.bump_node(tok.span, ExprKind::Int(v)),
+            TokKind::Int(mag) => {
+                let v = i64::try_from(mag).map_err(|_| {
+                    CompileError::new(
+                        tok.span,
+                        CompileErrorKind::Lex("integer literal overflows i64".to_owned()),
+                    )
+                })?;
+                self.bump_node(tok.span, ExprKind::Int(v))
+            }
             TokKind::True => self.bump_node(tok.span, ExprKind::Bool(true)),
             TokKind::False => self.bump_node(tok.span, ExprKind::Bool(false)),
-            TokKind::Str(s) => self.bump_node(tok.span, ExprKind::Str(s)),
+            TokKind::Str(s) => {
+                if s.len() > self.limits.max_string_bytes {
+                    return Err(CompileError::new(
+                        tok.span,
+                        CompileErrorKind::LimitExceeded {
+                            limit: "string literal byte length",
+                            found: s.len(),
+                            max: self.limits.max_string_bytes,
+                        },
+                    ));
+                }
+                self.bump_node(tok.span, ExprKind::Str(s))
+            }
             TokKind::LParen => {
                 self.enter_depth(tok.span)?;
                 let inner = self.parse_sequence();
@@ -402,6 +454,7 @@ impl Parser<'_> {
                         start: tok.span.start,
                         end: close.span.end,
                     },
+                    height: inner.height,
                     kind: inner.kind,
                 })
             }
@@ -416,6 +469,7 @@ impl Parser<'_> {
                         start: tok.span.start,
                         end: close.span.end,
                     },
+                    height: inner.height,
                     kind: inner.kind,
                 })
             }

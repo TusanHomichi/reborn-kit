@@ -10,17 +10,19 @@ use kit_diag::suggest::closest;
 /// Compile-time safety bounds for parsing and lowering expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompileLimits {
-    /// Maximum expression source length in bytes.
+    /// Maximum source length in bytes.
     pub max_source_bytes: usize,
+    /// Maximum decoded string literal byte length.
+    pub max_string_bytes: usize,
     /// Maximum AST node count.
     pub max_ast_nodes: usize,
-    /// Maximum AST nesting depth.
+    /// Maximum AST nesting depth (both parser recursion and AST height).
     pub max_ast_depth: usize,
     /// Maximum static iteration count for `sum(N, body)`.
     pub max_loop_iters: u32,
     /// Maximum number of `(key, value)` entries in a `lookup`/`lerp_table` call.
     pub max_table_points: usize,
-    /// Maximum compiled bytecode instructions.
+    /// Maximum compiled bytecode instructions (also caps total compiler work).
     pub max_instructions: usize,
 }
 
@@ -28,6 +30,7 @@ impl Default for CompileLimits {
     fn default() -> Self {
         Self {
             max_source_bytes: 16 * 1024,
+            max_string_bytes: 4096,
             max_ast_nodes: 512,
             max_ast_depth: 32,
             max_loop_iters: 64,
@@ -143,6 +146,12 @@ pub(crate) enum Instr {
     },
     /// Checked addition of top two stack ints (used by `sum` accumulator).
     AccumAdd,
+    /// If `slots[rem_slot] == 0`, jump to `done_target`; otherwise decrement
+    /// `slots[rem_slot]` by 1 and fall through into the loop body.
+    LoopDecOrJump {
+        rem_slot: usize,
+        done_target: usize,
+    },
 }
 
 /// Compiled, statically typed bytecode program ready for fast deterministic
@@ -169,6 +178,18 @@ impl Program {
     pub fn instruction_count(&self) -> usize {
         self.code.len()
     }
+
+    /// Total byte size of string constants stored in this program.
+    #[must_use]
+    pub fn string_bytes(&self) -> usize {
+        self.strings.iter().map(String::len).sum()
+    }
+
+    /// Total number of `(key, value)` table points stored in this program.
+    #[must_use]
+    pub fn table_point_count(&self) -> usize {
+        self.tables.iter().map(Vec::len).sum()
+    }
 }
 
 /// Parses, type-checks, and compiles `src` against `signature` and `hosts`.
@@ -194,6 +215,7 @@ pub fn compile(
         strings: Vec::new(),
         tables: Vec::new(),
         code: Vec::new(),
+        emitted_total: 0,
     };
     let actual_ty = compiler.compile_expr(&ast)?;
     if actual_ty != signature.ret {
@@ -228,20 +250,23 @@ struct Compiler<'a> {
     strings: Vec<String>,
     tables: Vec<Vec<(i64, i64)>>,
     code: Vec<Instr>,
+    emitted_total: usize,
 }
 
 impl Compiler<'_> {
     fn emit(&mut self, span: Span, instr: Instr) -> Result<usize, CompileError> {
-        if self.code.len() >= self.limits.max_instructions {
+        let next_total = self.emitted_total.saturating_add(1);
+        if next_total > self.limits.max_instructions {
             return Err(CompileError::new(
                 span,
                 CompileErrorKind::LimitExceeded {
                     limit: "compiled instruction count",
-                    found: self.code.len() + 1,
+                    found: next_total,
                     max: self.limits.max_instructions,
                 },
             ));
         }
+        self.emitted_total = next_total;
         let idx = self.code.len();
         self.code.push(instr);
         Ok(idx)
@@ -639,47 +664,48 @@ impl Compiler<'_> {
             }
         };
 
-        self.emit(span, Instr::PushInt(0))?;
-        if count == 0 {
-            // Still type-check the body once into a scratch check so errors in
-            // `sum(0, bad)` are caught at compile time without keeping dead code
-            // or constant-pool entries.
-            let saved_code = self.code.len();
-            let saved_strings = self.strings.len();
-            let saved_tables = self.tables.len();
-            let saved_max_slots = self.max_slots;
-            let body_ty = self.compile_expr(&args[1])?;
-            self.code.truncate(saved_code);
-            self.strings.truncate(saved_strings);
-            self.tables.truncate(saved_tables);
-            self.max_slots = saved_max_slots;
-            if body_ty != ValTy::Int {
-                return Err(CompileError::new(
-                    args[1].span,
-                    CompileErrorKind::TypeMismatch {
-                        context: "`sum` body",
-                        expected: ValTy::Int,
-                        found: body_ty,
-                    },
-                ));
-            }
-            return Ok(ValTy::Int);
-        }
+        // Lower `sum(count, body)` to a counted bytecode loop so `body` is
+        // compiled exactly once in O(|body|) time and space regardless of
+        // nesting or `count`, while runtime `EvalBudget` bounds every iteration.
+        let saved_slot = self.next_slot;
+        let acc_slot = self.alloc_slot();
+        let rem_slot = self.alloc_slot();
 
-        for _ in 0..count {
-            let body_ty = self.compile_expr(&args[1])?;
-            if body_ty != ValTy::Int {
-                return Err(CompileError::new(
-                    args[1].span,
-                    CompileErrorKind::TypeMismatch {
-                        context: "`sum` body",
-                        expected: ValTy::Int,
-                        found: body_ty,
-                    },
-                ));
-            }
-            self.emit(span, Instr::AccumAdd)?;
+        self.emit(span, Instr::PushInt(0))?;
+        self.emit(span, Instr::StoreSlot(acc_slot))?;
+        self.emit(span, Instr::PushInt(i64::from(count)))?;
+        self.emit(span, Instr::StoreSlot(rem_slot))?;
+
+        let loop_head = self.emit(
+            span,
+            Instr::LoopDecOrJump {
+                rem_slot,
+                done_target: 0,
+            },
+        )?;
+        let body_ty = self.compile_expr(&args[1])?;
+        if body_ty != ValTy::Int {
+            return Err(CompileError::new(
+                args[1].span,
+                CompileErrorKind::TypeMismatch {
+                    context: "`sum` body",
+                    expected: ValTy::Int,
+                    found: body_ty,
+                },
+            ));
         }
+        self.emit(span, Instr::LoadSlot(acc_slot))?;
+        self.emit(span, Instr::AccumAdd)?;
+        self.emit(span, Instr::StoreSlot(acc_slot))?;
+        self.emit(span, Instr::Jump(loop_head))?;
+
+        let done_target = self.code.len();
+        self.code[loop_head] = Instr::LoopDecOrJump {
+            rem_slot,
+            done_target,
+        };
+        self.emit(span, Instr::LoadSlot(acc_slot))?;
+        self.next_slot = saved_slot;
         Ok(ValTy::Int)
     }
 

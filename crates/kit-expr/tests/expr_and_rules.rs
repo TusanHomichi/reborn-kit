@@ -1,10 +1,11 @@
-//! Integration and property tests for `kit-expr` proving bit-exact hardware
-//! formulas across all three game shapes, rule tables, formula catalogs,
-//! budgets, diagnostics, and determinism.
+//! Integration and property tests for `kit-expr` proving bit-exact integer
+//! arithmetic, multi-draw host RNG, lookup/interpolation curves, rule tables,
+//! formula catalogs, budgets, schemas, diagnostics, and determinism.
 
 use kit_expr::{
     CompileErrorKind, CompileLimits, CompiledRuleTable, EvalBudget, EvalError, FormulaCatalog,
-    HostEnv, HostRegistry, NoHost, RuleEntry, Signature, Val, ValTy, compile, eval, eval_with_host,
+    HostEnv, HostRegistry, NoHost, RuleEntry, RuleTableLimits, Signature, Val, ValTy, compile,
+    eval, eval_with_host,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -24,12 +25,11 @@ impl HostEnv for SliceRng<'_> {
     }
 }
 
-/// Verifies PSIV's exact 16-bit wrapping damage formula (16 RNG draws masked
-/// to 0..7, wrapping 16-bit multiplies, logical `lsr.w` shifts, signed `i16`
-/// result, and `1..=999` clamp) produces bit-identical output to the retail
-/// reference cases!
+/// Verifies 16-bit wrapping damage math with 16 deterministic host RNG draws,
+/// wrapping 16-bit multiplies, logical `shr_u16` shifts, signed `i16`
+/// conversion, and clamping.
 #[test]
-fn psiv_bit_exact_16bit_damage_formula_matches_worked_examples() {
+fn wrapping_16bit_formula_with_multi_draw_rng_is_bit_exact() {
     let mut hosts = HostRegistry::new();
     hosts.register("rng_draw", vec![ValTy::Int], ValTy::Int, 2);
 
@@ -100,10 +100,10 @@ fn psiv_bit_exact_16bit_damage_formula_matches_worked_examples() {
     assert_eq!(dmg_max, Val::Int(25));
 }
 
-/// Verifies Pendulum's SNES 256-scale physical attack formula AND Audible's
-/// fixed-point rating-to-speed / lookup curve via `FormulaCatalog`.
+/// Verifies a fixed-point scaled combat formula and piecewise rating-to-speed
+/// interpolation curve via `FormulaCatalog`.
 #[test]
-fn formula_catalog_runs_pendulum_and_audible_formulas_with_clean_diagnostics() {
+fn formula_catalog_runs_scaled_combat_and_curve_formulas_with_clean_diagnostics() {
     let mut catalog = FormulaCatalog::new();
     catalog.register(
         "battle.physical_damage",
@@ -133,7 +133,7 @@ fn formula_catalog_runs_pendulum_and_audible_formulas_with_clean_diagnostics() {
         .unwrap();
     assert_eq!(compiled.len(), 2);
 
-    // Pendulum physical attack: power 40, defense 128 -> ((120 * 128) >> 8) = 60.
+    // Scaled combat formula: power 40, defense 128 -> ((120 * 128) >> 8) = 60.
     let p_dmg = eval(
         compiled.get("battle.physical_damage").unwrap(),
         &[Val::Int(40), Val::Int(128)],
@@ -142,7 +142,7 @@ fn formula_catalog_runs_pendulum_and_audible_formulas_with_clean_diagnostics() {
     .unwrap();
     assert_eq!(p_dmg, Val::Int(60));
 
-    // Audible piecewise speed interpolation.
+    // Piecewise rating interpolation curve.
     let spd_mid = eval(
         compiled.get("field.rating_to_speed_milli").unwrap(),
         &[Val::Int(75)],
@@ -260,7 +260,8 @@ fn compile_and_runtime_errors_fail_closed_with_suggestions_and_budgets() {
             &[Val::Int(1)],
             EvalBudget {
                 max_steps: 10,
-                max_stack: 32
+                max_stack: 32,
+                ..EvalBudget::default()
             }
         ),
         Err(EvalError::BudgetExhausted { limit: 10 })
@@ -300,10 +301,314 @@ proptest! {
     }
 
     #[test]
-    fn arbitrary_source_strings_never_panic_parser_or_compiler(src in ".{0,128}") {
+    fn arbitrary_source_strings_never_panic_parser_or_compiler_and_keep_valid_utf8_spans(src in ".{0,128}") {
         let sig = Signature::new(ValTy::Int).param("x", ValTy::Int);
-        let _ = compile(&src, &sig, &HostRegistry::new(), &CompileLimits::default());
+        if let Err(err) = compile(&src, &sig, &HostRegistry::new(), &CompileLimits::default()) {
+            assert!(
+                src.is_char_boundary(err.span.start) && src.is_char_boundary(err.span.end),
+                "non-UTF-8 span {:?} in {:?}",
+                err.span,
+                src
+            );
+            assert!(err.span.start <= err.span.end);
+        }
     }
+}
+
+#[test]
+fn nested_positive_and_zero_count_sums_compile_in_linear_time() {
+    // Previously `E6 = sum(64, sum(0, E5))` triggered 64^6 compilations.
+    let mut expr = "1".to_owned();
+    for _ in 0..6 {
+        expr = format!("sum(64, sum(0, {expr}))");
+    }
+    let sig = Signature::new(ValTy::Int);
+    let prog = compile(&expr, &sig, &HostRegistry::new(), &CompileLimits::default())
+        .expect("linear counted-loop lowering compiles nested sums instantly");
+    assert!(
+        prog.instruction_count() < 200,
+        "expected compact loop bytecode, got {} instructions",
+        prog.instruction_count()
+    );
+    let val = eval(&prog, &[], EvalBudget::default()).expect("eval");
+    assert_eq!(val, Val::Int(0));
+}
+
+#[test]
+fn lerp_table_handles_full_i64_range_without_overflow_ascending_and_descending() {
+    let sig = Signature::new(ValTy::Int).param("x", ValTy::Int);
+
+    // Ascending full-range identity curve (including i64::MIN literal).
+    let asc = compile(
+        "lerp_table(x, -9223372036854775808, -9223372036854775808, 9223372036854775807, 9223372036854775807)",
+        &sig,
+        &HostRegistry::new(),
+        &CompileLimits::default(),
+    )
+    .expect("compile full-range ascending lerp_table");
+    assert_eq!(
+        eval(&asc, &[Val::Int(3)], EvalBudget::default()).unwrap(),
+        Val::Int(3)
+    );
+    assert_eq!(
+        eval(&asc, &[Val::Int(0)], EvalBudget::default()).unwrap(),
+        Val::Int(0)
+    );
+    assert_eq!(
+        eval(&asc, &[Val::Int(i64::MIN)], EvalBudget::default()).unwrap(),
+        Val::Int(i64::MIN)
+    );
+    assert_eq!(
+        eval(&asc, &[Val::Int(i64::MAX)], EvalBudget::default()).unwrap(),
+        Val::Int(i64::MAX)
+    );
+
+    // Descending full-range curve truncates toward v0 without overflow.
+    let desc = compile(
+        "lerp_table(x, -9223372036854775807, 9223372036854775807, 9223372036854775807, -9223372036854775807)",
+        &sig,
+        &HostRegistry::new(),
+        &CompileLimits::default(),
+    )
+    .expect("compile full-range descending lerp_table");
+    assert_eq!(
+        eval(&desc, &[Val::Int(3)], EvalBudget::default()).unwrap(),
+        Val::Int(-3)
+    );
+    assert_eq!(
+        eval(&desc, &[Val::Int(-10)], EvalBudget::default()).unwrap(),
+        Val::Int(10)
+    );
+}
+
+#[test]
+fn i64_min_literals_work_in_decimal_and_hex_while_positive_overflow_fails() {
+    let sig = Signature::new(ValTy::Int);
+    let dec = compile(
+        "-9223372036854775808",
+        &sig,
+        &HostRegistry::new(),
+        &CompileLimits::default(),
+    )
+    .expect("decimal i64::MIN");
+    assert_eq!(
+        eval(&dec, &[], EvalBudget::default()).unwrap(),
+        Val::Int(i64::MIN)
+    );
+
+    let hex = compile(
+        "-0x8000000000000000",
+        &sig,
+        &HostRegistry::new(),
+        &CompileLimits::default(),
+    )
+    .expect("hex i64::MIN");
+    assert_eq!(
+        eval(&hex, &[], EvalBudget::default()).unwrap(),
+        Val::Int(i64::MIN)
+    );
+
+    let pos_err = compile(
+        "9223372036854775808",
+        &sig,
+        &HostRegistry::new(),
+        &CompileLimits::default(),
+    )
+    .expect_err("positive 2^63 must fail");
+    assert!(matches!(pos_err.kind, CompileErrorKind::Lex(_)));
+}
+
+#[test]
+fn rule_table_enforces_aggregate_limits_and_collects_both_field_errors() {
+    let sig = Signature::new(ValTy::Int).param("x", ValTy::Int);
+
+    let many: Vec<RuleEntry> = (0..5)
+        .map(|i| RuleEntry {
+            id: Some(format!("r{i}")),
+            priority: i,
+            when: None,
+            value: "1".to_owned(),
+        })
+        .collect();
+    let errs = CompiledRuleTable::compile_with_limits(
+        &many,
+        &sig,
+        &HostRegistry::new(),
+        &RuleTableLimits {
+            max_rules: 3,
+            ..RuleTableLimits::default()
+        },
+    )
+    .expect_err("exceeds max_rules");
+    assert_eq!(errs[0].field, "table");
+    assert!(matches!(
+        errs[0].error.kind,
+        CompileErrorKind::LimitExceeded { .. }
+    ));
+
+    let errs = CompiledRuleTable::compile_with_limits(
+        &many,
+        &sig,
+        &HostRegistry::new(),
+        &RuleTableLimits {
+            max_total_instructions: 2,
+            ..RuleTableLimits::default()
+        },
+    )
+    .expect_err("exceeds max_total_instructions");
+    assert_eq!(errs[0].field, "table");
+
+    let broken = vec![RuleEntry {
+        id: Some("both_bad".to_owned()),
+        priority: 1,
+        when: Some("unknown_a == 1".to_owned()),
+        value: "unknown_b + 1".to_owned(),
+    }];
+    let errs = CompiledRuleTable::compile(
+        &broken,
+        &sig,
+        &HostRegistry::new(),
+        &CompileLimits::default(),
+    )
+    .expect_err("both fields fail");
+    assert_eq!(errs.len(), 2);
+    assert_eq!(errs[0].field, "when");
+    assert_eq!(errs[1].field, "value");
+}
+
+#[test]
+fn binary_operator_chain_respects_max_ast_depth() {
+    let sig = Signature::new(ValTy::Int);
+    let limits = CompileLimits {
+        max_ast_depth: 2,
+        ..CompileLimits::default()
+    };
+    compile("1 + 2", &sig, &HostRegistry::new(), &limits).expect("height 2 fits");
+    let err = compile("1 + 2 + 3", &sig, &HostRegistry::new(), &limits)
+        .expect_err("height 3 exceeds max_ast_depth 2");
+    assert!(matches!(err.kind, CompileErrorKind::LimitExceeded { .. }));
+}
+
+#[test]
+fn step_budget_overflow_and_zero_arg_host_stack_precheck_and_string_limits() {
+    struct CountingHost {
+        calls: usize,
+        ret: Val,
+    }
+    impl HostEnv for CountingHost {
+        fn call(&mut self, _index: usize, _args: &[Val]) -> Result<Val, String> {
+            self.calls += 1;
+            Ok(self.ret.clone())
+        }
+    }
+
+    let mut hosts = HostRegistry::new();
+    hosts.register("expensive", vec![], ValTy::Int, u32::MAX);
+    let sig = Signature::new(ValTy::Int);
+    let prog = compile("expensive() + 1", &sig, &hosts, &CompileLimits::default()).unwrap();
+    let mut host = CountingHost {
+        calls: 0,
+        ret: Val::Int(1),
+    };
+    let err = eval_with_host(
+        &prog,
+        &[],
+        &mut host,
+        EvalBudget {
+            max_steps: u32::MAX,
+            ..EvalBudget::default()
+        },
+    )
+    .expect_err("u32::MAX cost + extra instruction must exhaust budget");
+    assert!(matches!(
+        err,
+        EvalError::BudgetExhausted { limit: u32::MAX }
+    ));
+
+    let mut hosts2 = HostRegistry::new();
+    hosts2.register("draw", vec![], ValTy::Int, 1);
+    let prog2 = compile("1 + draw()", &sig, &hosts2, &CompileLimits::default()).unwrap();
+    let mut host2 = CountingHost {
+        calls: 0,
+        ret: Val::Int(7),
+    };
+    let err = eval_with_host(
+        &prog2,
+        &[],
+        &mut host2,
+        EvalBudget {
+            max_stack: 1,
+            ..EvalBudget::default()
+        },
+    )
+    .expect_err("stack limit 1 must reject 1 + draw()");
+    assert!(matches!(err, EvalError::StackOverflow));
+    assert_eq!(
+        host2.calls, 0,
+        "host must not be invoked when stack would overflow"
+    );
+
+    let str_sig = Signature::new(ValTy::Bool).param("s", ValTy::Str);
+    let eq_prog = compile(
+        "s == s",
+        &str_sig,
+        &HostRegistry::new(),
+        &CompileLimits::default(),
+    )
+    .unwrap();
+    let big = "a".repeat(200);
+    let err = eval(
+        &eq_prog,
+        &[Val::Str(big.clone())],
+        EvalBudget {
+            max_string_bytes: 100,
+            ..EvalBudget::default()
+        },
+    )
+    .expect_err("oversized input string");
+    assert!(matches!(
+        err,
+        EvalError::StringTooLong {
+            len: 200,
+            limit: 100
+        }
+    ));
+
+    let err = eval(
+        &eq_prog,
+        &[Val::Str(big)],
+        EvalBudget {
+            max_steps: 5,
+            max_string_bytes: 1024,
+            ..EvalBudget::default()
+        },
+    )
+    .expect_err("string comparison byte cost should exhaust tight budget");
+    assert!(matches!(err, EvalError::BudgetExhausted { limit: 5 }));
+}
+
+#[test]
+fn unsupported_unicode_escape_reports_valid_utf8_span() {
+    let src = "\"\\é\"";
+    let sig = Signature::new(ValTy::Str);
+    let err = compile(src, &sig, &HostRegistry::new(), &CompileLimits::default())
+        .expect_err("unsupported unicode escape");
+    assert!(src.is_char_boundary(err.span.start));
+    assert!(src.is_char_boundary(err.span.end));
+    assert_eq!(&src[err.span.start..err.span.end], "\\é");
+}
+
+#[test]
+#[should_panic(expected = "not a valid non-keyword identifier")]
+fn keyword_parameter_name_is_rejected() {
+    let _ = Signature::new(ValTy::Int).param("if", ValTy::Int);
+}
+
+#[test]
+#[should_panic(expected = "not a valid non-keyword identifier")]
+fn dotted_host_name_is_rejected() {
+    let mut hosts = HostRegistry::new();
+    hosts.register("actor.level", vec![], ValTy::Int, 1);
 }
 
 #[test]
@@ -334,6 +639,7 @@ fn rule_table_shares_single_step_budget_across_all_rules() {
             EvalBudget {
                 max_steps: 10,
                 max_stack: 32,
+                ..EvalBudget::default()
             },
         )
         .expect_err("shared step budget must trigger");
@@ -355,28 +661,51 @@ fn else_if_chain_respects_ast_depth_limit() {
 }
 
 #[test]
-fn schemas_validate_valid_and_reject_invalid_payloads() {
+fn schemas_agree_with_serde_deserialization_including_null_rejection() {
     let entry_validator =
         jsonschema::validator_for(&kit_expr::rule_entry_schema()).expect("valid rule_entry_schema");
-    assert!(entry_validator.is_valid(&serde_json::json!({
-        "id": "r1",
-        "priority": 10,
-        "when": "x > 0",
-        "value": "x"
-    })));
-    assert!(!entry_validator.is_valid(&serde_json::json!({
-        "when": "x > 0"
-    })));
-    assert!(!entry_validator.is_valid(&serde_json::json!({
-        "value": "x",
-        "extra": 1
-    })));
+
+    let cases = [
+        (
+            serde_json::json!({ "id": "r1", "priority": 10, "when": "x > 0", "value": "x" }),
+            true,
+        ),
+        (serde_json::json!({ "value": "x" }), true),
+        (
+            serde_json::json!({ "priority": i32::MIN, "value": "x" }),
+            true,
+        ),
+        (
+            serde_json::json!({ "priority": i32::MAX, "value": "x" }),
+            true,
+        ),
+        (serde_json::json!({ "when": "x > 0" }), false),
+        (serde_json::json!({ "when": null, "value": "x" }), false),
+        (serde_json::json!({ "id": null, "value": "x" }), false),
+        (serde_json::json!({ "value": "x", "extra": 1 }), false),
+        (
+            serde_json::json!({ "priority": i64::from(i32::MAX) + 1, "value": "x" }),
+            false,
+        ),
+    ];
+    for (payload, expected_ok) in cases {
+        assert_eq!(
+            entry_validator.is_valid(&payload),
+            expected_ok,
+            "schema mismatch for {payload}"
+        );
+        let serde_ok = serde_json::from_value::<RuleEntry>(payload.clone()).is_ok();
+        assert_eq!(serde_ok, expected_ok, "serde mismatch for {payload}");
+    }
 
     let table_validator =
         jsonschema::validator_for(&kit_expr::rule_table_schema()).expect("valid rule_table_schema");
     assert!(table_validator.is_valid(&serde_json::json!([
         { "value": "1" },
         { "id": "a", "priority": -5, "when": "true", "value": "2" }
+    ])));
+    assert!(!table_validator.is_valid(&serde_json::json!([
+        { "when": null, "value": "1" }
     ])));
     assert!(!table_validator.is_valid(&serde_json::json!({ "value": "1" })));
 

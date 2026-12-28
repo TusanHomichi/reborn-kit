@@ -3,9 +3,35 @@
 use crate::error::{CompileError, CompileErrorKind};
 use kit_diag::Span;
 
+/// Magnitude of `i64::MIN` (`2^63`), valid only when immediately preceded by
+/// unary `-` in the parser.
+pub(crate) const I64_MIN_MAG: u64 = (i64::MAX as u64) + 1;
+
+/// Reserved expression keywords that cannot be used as parameter or host names.
+pub(crate) const KEYWORDS: &[&str] = &["true", "false", "if", "else", "let"];
+
+/// Returns `true` iff `name` is a valid non-keyword expression identifier
+/// matching `[a-zA-Z_][a-zA-Z0-9_]*`.
+pub(crate) fn is_valid_ident(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return false;
+    }
+    !KEYWORDS.contains(&name)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TokKind {
-    Int(i64),
+    Int(u64),
     Str(String),
     Ident(String),
     True,
@@ -328,7 +354,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
     Ok(out)
 }
 
-fn lex_int(src: &str, start: usize) -> Result<(i64, usize), CompileError> {
+fn lex_int(src: &str, start: usize) -> Result<(u64, usize), CompileError> {
     let bytes = src.as_bytes();
     if bytes[start] == b'0' && matches!(bytes.get(start + 1), Some(b'x' | b'X')) {
         let mut i = start + 2;
@@ -342,12 +368,18 @@ fn lex_int(src: &str, start: usize) -> Result<(i64, usize), CompileError> {
                 CompileErrorKind::Lex("empty hex integer literal".to_owned()),
             ));
         }
-        let val = i64::from_str_radix(&digits, 16).map_err(|_| {
-            CompileError::new(
-                Span { start, end: i },
-                CompileErrorKind::Lex(format!("hex integer `{}` overflows i64", &src[start..i])),
-            )
-        })?;
+        let val = u64::from_str_radix(&digits, 16)
+            .ok()
+            .filter(|&v| v <= I64_MIN_MAG)
+            .ok_or_else(|| {
+                CompileError::new(
+                    Span { start, end: i },
+                    CompileErrorKind::Lex(format!(
+                        "hex integer `{}` overflows i64",
+                        &src[start..i]
+                    )),
+                )
+            })?;
         return Ok((val, i));
     }
 
@@ -368,12 +400,16 @@ fn lex_int(src: &str, start: usize) -> Result<(i64, usize), CompileError> {
         ));
     }
     let digits: String = src[start..i].chars().filter(|&c| c != '_').collect();
-    let val = digits.parse::<i64>().map_err(|_| {
-        CompileError::new(
-            Span { start, end: i },
-            CompileErrorKind::Lex(format!("integer `{}` overflows i64", &src[start..i])),
-        )
-    })?;
+    let val = digits
+        .parse::<u64>()
+        .ok()
+        .filter(|&v| v <= I64_MIN_MAG)
+        .ok_or_else(|| {
+            CompileError::new(
+                Span { start, end: i },
+                CompileErrorKind::Lex(format!("integer `{}` overflows i64", &src[start..i])),
+            )
+        })?;
     Ok((val, i))
 }
 
@@ -386,33 +422,31 @@ fn lex_string(src: &str, start: usize) -> Result<(String, usize), CompileError> 
         match b {
             b'"' => return Ok((out, i + 1)),
             b'\\' => {
+                let esc_start = i;
                 i += 1;
-                let Some(&esc) = bytes.get(i) else {
+                let Some(ch) = src[i..].chars().next() else {
                     return Err(CompileError::new(
                         Span { start, end: i },
                         CompileErrorKind::Lex("unterminated string escape".to_owned()),
                     ));
                 };
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                match ch {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
                     _ => {
                         return Err(CompileError::new(
                             Span {
-                                start: i - 1,
-                                end: i + 1,
+                                start: esc_start,
+                                end: i + ch.len_utf8(),
                             },
-                            CompileErrorKind::Lex(format!(
-                                "unsupported string escape `\\{}`",
-                                char::from(esc)
-                            )),
+                            CompileErrorKind::Lex(format!("unsupported string escape `\\{ch}`")),
                         ));
                     }
                 }
-                i += 1;
+                i += ch.len_utf8();
             }
             b'\n' | b'\r' => {
                 return Err(CompileError::new(

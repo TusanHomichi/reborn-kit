@@ -171,6 +171,13 @@ pub enum EvalError {
     },
     /// Evaluation stack depth exceeded configured limit.
     StackOverflow,
+    /// An input or host-returned string exceeded `EvalBudget::max_string_bytes`.
+    StringTooLong {
+        /// Observed byte length.
+        len: usize,
+        /// Configured maximum byte length.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for EvalError {
@@ -197,6 +204,9 @@ impl fmt::Display for EvalError {
                 write!(f, "host function `{name}` failed: {message}")
             }
             Self::StackOverflow => f.write_str("evaluation stack overflow"),
+            Self::StringTooLong { len, limit } => {
+                write!(f, "string length {len} exceeds limit of {limit} bytes")
+            }
         }
     }
 }
