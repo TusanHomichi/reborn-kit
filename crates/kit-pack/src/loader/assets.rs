@@ -8,6 +8,7 @@ use crate::manifest::PackId;
 use crate::provenance::{ConflictKind, Severity};
 use crate::report::{KitPackError, KitPackErrorKind};
 use crate::source::{PackSource, RelPath, SourceError};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Two overlays supplying the same asset, classified like two writes of
@@ -66,13 +67,84 @@ impl Content {
     #[must_use]
     pub fn asset(&self, path: &RelPath) -> Option<AssetFile<'_>> {
         let found = self.assets.get(path)?;
-        let layer = &self.layers[found.layer];
-        Some(AssetFile {
-            layer: found.layer,
-            pack: &layer.id,
-            file: self.asset_file(found.layer, path),
-            source: layer.source.as_ref(),
-        })
+        Some(self.asset_in_layer(found.layer, path))
+    }
+
+    /// Every layer that supplies asset `path`, ordered latest-first (overlays
+    /// before the root).
+    #[must_use]
+    pub fn asset_layers(&self, path: &RelPath) -> Vec<AssetFile<'_>> {
+        let Some(layers) = self.asset_layers.get(path) else {
+            return Vec::new();
+        };
+        layers
+            .iter()
+            .rev()
+            .map(|&layer| self.asset_in_layer(layer, path))
+            .collect()
+    }
+
+    /// Resolves the winning asset across alternative `candidates` (for example
+    /// `["audio/bgm/title.ogg", "audio/bgm/title.wav"]`) with **layer-first**
+    /// precedence: the highest load-order layer that supplies *any* candidate
+    /// wins, and within that layer the first matching candidate in `candidates`
+    /// order is selected.
+    #[must_use]
+    pub fn resolve_candidates(&self, candidates: &[&RelPath]) -> Option<AssetFile<'_>> {
+        let mut best: Option<(usize, &RelPath)> = None;
+        for &path in candidates {
+            if let Some(found) = self.assets.get(path)
+                && best.is_none_or(|(best_layer, _)| found.layer > best_layer)
+            {
+                best = Some((found.layer, path));
+            }
+        }
+        best.map(|(layer, path)| self.asset_in_layer(layer, path))
+    }
+
+    /// Resolves every layer that supplies any of `candidates`, ordered
+    /// latest-first, selecting the first matching candidate in `candidates`
+    /// order within each layer. Useful when callers fall back to earlier layers
+    /// if a higher layer's asset fails to decode.
+    #[must_use]
+    pub fn resolve_candidate_layers(&self, candidates: &[&RelPath]) -> Vec<AssetFile<'_>> {
+        let mut by_layer: BTreeMap<usize, &RelPath> = BTreeMap::new();
+        for &path in candidates {
+            if let Some(layers) = self.asset_layers.get(path) {
+                for &layer in layers {
+                    by_layer.entry(layer).or_insert(path);
+                }
+            }
+        }
+        by_layer
+            .into_iter()
+            .rev()
+            .map(|(layer, path)| self.asset_in_layer(layer, path))
+            .collect()
+    }
+
+    /// Every active asset located below directory `prefix` (respecting `/`
+    /// segment boundaries), sorted by logical asset path.
+    #[must_use]
+    pub fn assets_under(&self, prefix: &RelPath) -> Vec<(RelPath, AssetFile<'_>)> {
+        let dir = prefix.as_str();
+        self.assets
+            .iter()
+            .filter_map(|(path, found)| {
+                path.strip_dir(dir)
+                    .map(|_| (path.clone(), self.asset_in_layer(found.layer, path)))
+            })
+            .collect()
+    }
+
+    fn asset_in_layer(&self, layer: usize, path: &RelPath) -> AssetFile<'_> {
+        let info = &self.layers[layer];
+        AssetFile {
+            layer,
+            pack: &info.id,
+            file: self.asset_file(layer, path),
+            source: info.source.as_ref(),
+        }
     }
 
     /// Asset conflicts between overlays, sorted. Recorded when provenance

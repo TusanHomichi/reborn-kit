@@ -12,11 +12,12 @@ the map and the reasons.
 | `kit-io` | Private directories and complete files published without replacement | rustix on Unix |
 | `kit-oracle` | Host interfaces, input replay, RGB24 checks and frame receipts | serde, schemars, sha2 |
 | `kit-pack` | The patch engine, pack manifests, sources and discovery, the content spec, the loader, shorthand codecs, the resolver, save isolation, the shareability guard | `kit-diag`, semver |
-| `kit-settings` | One versioned `settings.json`, typed migrations, fail-closed persistence | `kit-diag`, `kit-pack` (ids and mod entries) |
+| `kit-settings` | One versioned `settings.json`, typed migrations, `MigrationScan`, fail-closed persistence | `kit-diag`, `kit-io`, `kit-pack` (ids, catalog and mod entries) |
+| `kit-state` | Namespaced `<pack_id>:<name>` mod save state sidecars, versioned per-module state with ordered migrations, crash-safe paired save transactions | `kit-diag`, `kit-io`, `kit-pack`, serde, serde_json |
 | `kit-tiled` | Tiled 1.10 constants, custom property lookups, and bounded tile-layer data decoding | serde, serde_json |
 | `kit-viewport` | Uniform fit scaling, pixel-aspect sizing and camera-axis clamping | none |
 | `kit-watch` | Hot-reload path and path-list filtering with root-relative prefix stripping | none |
-| `kit-test-consumers` | Three differently shaped games written against public API only (never shipped) | `kit-diag`, `kit-pack`, `kit-settings` and, in tests, `kit-io`, `kit-oracle`, `kit-tiled`, `kit-viewport`, `kit-watch` |
+| `kit-test-consumers` | Three differently shaped games written against public API only (never shipped) | `kit-diag`, `kit-pack`, `kit-settings` and, in tests, `kit-io`, `kit-oracle`, `kit-state`, `kit-tiled`, `kit-viewport`, `kit-watch` |
 
 Nothing in a kit crate names a game. A game supplies a type model
 (`PackSpec`), a placement (`ContentSpec`), a manifest extension
@@ -275,7 +276,11 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
 - **Assets.** `Content::asset(path)` names the pack that supplies an asset
   (the latest layer wins) and its file inside that pack, `<path>` in a root
   and `assets/<path>` in an overlay, and reads it; a game never spells the
-  two layouts itself. With provenance on, an overlay replacing another
+  two layouts itself. `Content::resolve_candidates` and
+  `Content::resolve_candidate_layers` resolve multi-format candidate paths
+  layer-first (highest load-order layer wins before candidate preference),
+  and `Content::assets_under` lists active assets under a directory prefix.
+  With provenance on, an overlay replacing another
   overlay's asset is classified like a second write of one field: the same
   bytes are a redundant write, a pack ordered after the other
   (`requires`, `load_after`, `load_before`) overrides on purpose, and two
@@ -283,6 +288,18 @@ the data it edits, with a few `$` directives (`$add`, `$delete`,
   refuses at `load`. Replacing a root's asset is what overlays are for and
   is never a conflict. `Content::asset_conflicts` lists every
   classification.
+- **Semantic resources and fingerprints.** `Content::classify_semantic_resources`
+  and `Content::classify_logical_asset` apply the same transitive ordering
+  graph, provenance mode, and conflict policy to non-JSON resources whose
+  identity is decoupled from physical filenames (event IDs, scripts, logical
+  audio cues, formulas, shaders), detecting intra-pack duplicates and
+  preserving true layer order even under deferred compilation.
+  `Content::stack_fingerprint` computes a deterministic SHA-256 digest over
+  all mounted packs and contributed files for saves, caches, and replay
+  receipts.
+- **Pack catalog.** `PackCatalog<Ext>` wraps `discover`, `open_dirs`,
+  incomplete-scan tracking, root reservation, `resolve`, and ready-plan pack
+  lookup in one generic pipeline, paired with `kit_settings::MigrationScan`.
 - **Open families.** A family is closed by default: a patch for a member
   the root does not ship is `UnknownPatchTarget`. `open_family` lets
   overlays add members. A file under `patches/<dir>/` with no root member is

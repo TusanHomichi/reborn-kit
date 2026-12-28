@@ -15,16 +15,20 @@ mod assets;
 mod budget;
 mod checks;
 pub(crate) mod doc;
+mod fingerprint;
 pub(crate) mod locate;
 mod mount;
 mod precheck;
 mod reload;
 mod rules;
+mod semantic;
 pub(crate) mod shorthand;
 
 pub use assets::{AssetConflict, AssetFile};
+pub use fingerprint::{PackFingerprint, StackFingerprint};
 pub use reload::Reloaded;
 pub use rules::{Finding, Rule, RuleCx};
+pub use semantic::{SemanticClaim, SemanticConflict, SemanticDuplicate, SemanticResolution};
 
 use crate::apply::History;
 use crate::compose::{DocWire, Provenance};
@@ -130,6 +134,7 @@ pub struct AssetSource {
 
 pub(crate) struct Layer {
     pub(crate) id: PackId,
+    pub(crate) version: semver::Version,
     pub(crate) source: Arc<dyn PackSource>,
     pub(crate) caps: BTreeSet<String>,
 }
@@ -171,6 +176,38 @@ impl std::fmt::Debug for Content {
 }
 
 impl Content {
+    /// Number of mounted pack layers (`0` is the root; overlays follow).
+    #[must_use]
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Pack identifier at load-order `layer`, or `None` if out of range.
+    #[must_use]
+    pub fn layer_id(&self, layer: usize) -> Option<&PackId> {
+        self.layers.get(layer).map(|l| &l.id)
+    }
+
+    /// Pack version at load-order `layer`, or `None` if out of range.
+    #[must_use]
+    pub fn layer_version(&self, layer: usize) -> Option<&semver::Version> {
+        self.layers.get(layer).map(|l| &l.version)
+    }
+
+    /// Whether `later_layer` is ordered after `earlier_layer` (directly or
+    /// transitively via `requires`, `load_after`, or `load_before`, or because
+    /// `earlier_layer` is the root at layer `0`).
+    #[must_use]
+    pub fn is_ordered_after(&self, later_layer: usize, earlier_layer: usize) -> bool {
+        if later_layer >= self.layers.len()
+            || earlier_layer >= self.layers.len()
+            || later_layer <= earlier_layer
+        {
+            return false;
+        }
+        earlier_layer == 0 || self.reach[later_layer - 1][earlier_layer - 1]
+    }
+
     /// Parsed inputs to a document, in load order and then member order.
     /// The IDs refer to the [`SourceMap`] supplied to the loader. This
     /// skips unread lazy files and never reads a source or materializes a

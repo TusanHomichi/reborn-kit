@@ -460,6 +460,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -478,6 +479,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kit-state"
+version = "0.4.0"
+dependencies = [
+ "jsonschema",
+ "kit-diag",
+ "kit-io",
+ "kit-pack",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "kit-test-consumers"
 version = "0.4.0"
 dependencies = [
@@ -486,6 +500,7 @@ dependencies = [
  "kit-oracle",
  "kit-pack",
  "kit-settings",
+ "kit-state",
  "kit-tiled",
  "kit-viewport",
  "kit-watch",

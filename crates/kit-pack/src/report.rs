@@ -4,7 +4,7 @@
 
 use crate::constraints::Violation;
 use crate::error::{PatchError, PatchErrorKind, Seg};
-use crate::loader::AssetConflict;
+use crate::loader::{AssetConflict, SemanticConflict, SemanticDuplicate};
 use crate::manifest::{PackId, PackIdError, PackKind, RelationKind, RelationProblem};
 use crate::provenance::ConflictKind;
 use crate::source::{FileError, RelPath, SourceError};
@@ -165,6 +165,12 @@ pub enum KitPackErrorKind {
     /// (by default: neither is ordered after the other and the bytes
     /// differ, so which one wins depends on load order alone).
     AssetConflict(AssetConflict),
+    /// Two overlays claim the same semantic resource (such as an event ID,
+    /// script handler, logical audio cue, or formula slot) in a way the
+    /// host's policy refuses.
+    SemanticConflict(Box<SemanticConflict>),
+    /// One pack claims the same semantic resource in more than one place.
+    SemanticDuplicate(Box<SemanticDuplicate>),
     /// A post-merge rule failed (dangling reference or exceeded budget).
     Constraint(Violation),
     /// A pack holds content derived from the original release and may not
@@ -395,6 +401,24 @@ impl fmt::Display for KitPackErrorKind {
                     c.earlier, c.later, c.path
                 ),
             },
+            Self::SemanticConflict(c) => match c.kind {
+                ConflictKind::UnorderedFieldConflict => write!(
+                    f,
+                    "`{}` ({}) and `{}` ({}) both define `{}` and neither loads after the other; \
+                     declare `load_after` on the one that should win",
+                    c.earlier, c.earlier_source, c.later, c.later_source, c.resource
+                ),
+                kind => write!(
+                    f,
+                    "{kind:?} between `{}` ({}) and `{}` ({}) at `{}`",
+                    c.earlier, c.earlier_source, c.later, c.later_source, c.resource
+                ),
+            },
+            Self::SemanticDuplicate(d) => write!(
+                f,
+                "duplicate `{}` in `{}` (`{}` and `{}`)",
+                d.resource, d.pack, d.earlier_source, d.later_source
+            ),
             Self::Constraint(v) => write!(f, "{v}"),
             Self::DerivedContent { path } => write!(
                 f,

@@ -69,6 +69,7 @@ pub(super) fn mount<Ext: GameExt>(
         }
         content.layers.push(Layer {
             id: id.clone(),
+            version: pack.manifest.version.clone(),
             source: Arc::clone(&pack.source),
             caps: pack.manifest.capabilities.clone(),
         });
