@@ -7,7 +7,8 @@
 //! by construction.
 
 use kit_diag::{DecodeError, DecodeMode, JsonNode, JsonPointer, decode, decode_lenient};
-use kit_pack::manifest::{PackId, PackKind};
+use kit_pack::catalog::PackCatalog;
+use kit_pack::manifest::{GameExt, PackId, PackKind};
 use serde::de::DeserializeOwned;
 use std::any::Any;
 use std::marker::PhantomData;
@@ -85,6 +86,80 @@ impl MigrationContext {
                     .iter()
                     .find(|p| p.path == wanted || p.path.ends_with(wanted))
             })
+    }
+}
+
+/// Discovered pack context paired with any incomplete-scan reason, ready to
+/// pass to [`crate::Store::open`] or [`crate::load`].
+#[derive(Debug, Clone, Default)]
+pub struct MigrationScan {
+    context: MigrationContext,
+    gap: Option<String>,
+}
+
+impl MigrationScan {
+    /// Builds a scan from a [`PackCatalog`], preserving any unreadable-source
+    /// gap reported by [`PackCatalog::incomplete`] so incomplete discovery can
+    /// never accidentally produce a writable migration context.
+    #[must_use]
+    pub fn from_catalog<Ext: GameExt>(catalog: &PackCatalog<Ext>) -> Self {
+        let packs = catalog
+            .found()
+            .iter()
+            .map(|found| KnownPack {
+                id: found.pack.manifest.id.clone(),
+                kind: found.pack.manifest.kind,
+                path: found
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(&found.label)),
+                enabled_by_default: found.pack.manifest.kind != PackKind::TotalConversion,
+            })
+            .collect();
+        Self {
+            context: MigrationContext { packs },
+            gap: catalog.incomplete(),
+        }
+    }
+
+    /// Marks the entire scan as unavailable for `reason` (for example when the
+    /// game's root pack could not be opened).
+    #[must_use]
+    pub fn unscanned(reason: impl Into<String>) -> Self {
+        Self {
+            context: MigrationContext::default(),
+            gap: Some(reason.into()),
+        }
+    }
+
+    /// Discovered packs (read-only inspection; pass `&scan` or `scan.input()`
+    /// to [`crate::Store::open`] or [`crate::load`] so incomplete-scan locks
+    /// are always preserved).
+    #[must_use]
+    pub fn packs(&self) -> &[KnownPack] {
+        &self.context.packs
+    }
+
+    /// Reason the scan is incomplete, if any.
+    #[must_use]
+    pub fn gap(&self) -> Option<&str> {
+        self.gap.as_deref()
+    }
+
+    /// Borrows this scan as a [`MigrationInput`] for [`crate::Store::open`] or
+    /// [`crate::load`], always preserving any incomplete-scan gap.
+    #[must_use]
+    pub fn input(&self) -> MigrationInput<'_> {
+        match &self.gap {
+            Some(reason) => self.context.incomplete(reason.clone()),
+            None => (&self.context).into(),
+        }
+    }
+}
+
+impl<'a> From<&'a MigrationScan> for MigrationInput<'a> {
+    fn from(scan: &'a MigrationScan) -> Self {
+        scan.input()
     }
 }
 

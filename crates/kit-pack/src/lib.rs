@@ -26,6 +26,7 @@
 //! - [`report`]: typed, located [`KitPackError`]s.
 
 pub mod apply;
+pub mod catalog;
 pub mod codec;
 pub mod compose;
 pub mod constraints;
@@ -55,12 +56,17 @@ pub mod testkit;
 pub mod ty;
 pub mod wire;
 
+pub use catalog::{FoundPack, IgnoredPack, PackCatalog};
 pub use codec::{CodecCx, CodecError, RoundTrip, ShorthandCodec, round_trip};
 pub use content::{ContentSpec, ContentSpecError, DocEntry, Load, Placement, Site, SiteStep};
 pub use discovery::{
     DiscoveryEntry, IgnoredReason, OpenPack, ScanPath, discover, discover_mods, open_pack,
 };
-pub use loader::{Content, FileRole, LoadOptions, PackFile, PackFiles, check, load, load_checked};
+pub use loader::{
+    AssetConflict, AssetFile, Content, FileRole, LoadOptions, PackFile, PackFiles, PackFingerprint,
+    SemanticClaim, SemanticConflict, SemanticDuplicate, SemanticResolution, SemanticWinner,
+    StackFingerprint, check, load, load_checked,
+};
 pub use manifest::{
     GameExt, ManifestBuildError, PackId, PackIdError, PackKind, PackManifest, Relations,
 };

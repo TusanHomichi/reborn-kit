@@ -10,7 +10,7 @@ use crate::discovery::OpenPack;
 use crate::manifest::{GameExt, MANIFEST_FILE, PackId};
 use crate::provenance::Ledger;
 use crate::report::{KitPackError, KitPackErrorKind};
-use crate::source::{RelPath, read_json};
+use crate::source::{RelPath, read_json_hashed};
 use kit_diag::{JsonPointer, Location, SourceMap, Span};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -49,6 +49,7 @@ pub(super) fn mount<Ext: GameExt>(
         conflicts: Vec::new(),
         asset_conflicts: Vec::new(),
         reach,
+        accepted_digests: BTreeMap::new(),
     };
     for (layer, pack) in packs.iter().enumerate() {
         let id = &pack.manifest.id;
@@ -69,6 +70,8 @@ pub(super) fn mount<Ext: GameExt>(
         }
         content.layers.push(Layer {
             id: id.clone(),
+            version: pack.manifest.version.clone(),
+            manifest_sha256: pack.meta.manifest_sha256,
             source: Arc::clone(&pack.source),
             caps: pack.manifest.capabilities.clone(),
         });
@@ -255,8 +258,11 @@ impl Mount<'_> {
             let Some(owner) = owner else {
                 return Err(KitPackErrorKind::UnknownPatchTarget { path: target }.into());
             };
-            let (file, node) =
-                read_json(self.sources, pack.source.as_ref(), path).map_err(KitPackError::file)?;
+            let (file, node, digest) = read_json_hashed(self.sources, pack.source.as_ref(), path)
+                .map_err(KitPackError::file)?;
+            content
+                .accepted_digests
+                .insert((layer, path.clone()), digest);
             let load = content.spec.docs[owner.spec].load;
             let state = content
                 .docs

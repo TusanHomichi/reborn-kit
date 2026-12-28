@@ -14,7 +14,7 @@ use super::{Content, PackFile, unknown_one};
 use crate::content::{Load, PATCHES_DIR};
 use crate::manifest::PackId;
 use crate::report::{KitPackError, KitPackErrorKind, Report};
-use crate::source::{RelPath, read_json};
+use crate::source::{RelPath, read_json_hashed};
 use kit_diag::SourceMap;
 
 /// What a reload did.
@@ -83,9 +83,9 @@ impl Content {
             // A root file that appeared after mount: remount instead.
             None => return Err(fail(unknown_one(&doc))),
         };
-        if is_patch {
+        let patch_digest = if is_patch {
             let source = self.layers[layer].source.clone();
-            let (file, node) = read_json(sources, source.as_ref(), path)
+            let (file, node, digest) = read_json_hashed(sources, source.as_ref(), path)
                 .map_err(|e| fail(KitPackError::file(e)))?;
             state.layer_mut(layer).files.insert(
                 member,
@@ -95,13 +95,15 @@ impl Content {
                 },
             );
             state.classify(&self.reach);
+            Some(digest)
         } else {
             let Some(base) = state.base.get_mut(&member) else {
                 return Err(fail(unknown_one(&doc)));
             };
             base.data = BaseData::Unread;
             base.file = None;
-        }
+            None
+        };
         let was_composed = state.composed.clear();
         if !was_composed && state.load == Load::Lazy {
             let refused = self.precheck(&doc, &state, sources);
@@ -109,6 +111,11 @@ impl Content {
                 return Err(Report { errors: refused });
             }
             self.docs.insert(doc.clone(), state);
+            if let Some(digest) = patch_digest {
+                self.accepted_digests.insert((layer, path.clone()), digest);
+            } else {
+                self.accepted_digests.remove(&(0, path.clone()));
+            }
             if is_patch {
                 self.list_patch(&doc, &target);
             }
@@ -118,6 +125,7 @@ impl Content {
             self.history.clone(),
             self.ledger.clone(),
             self.conflicts.clone(),
+            self.accepted_digests.clone(),
         );
         let eager = self.spec.eager.docs.contains_key(&state.spec);
         self.docs.insert(doc.clone(), state);
@@ -133,6 +141,9 @@ impl Content {
         }
         match result {
             Ok(()) => {
+                if let Some(digest) = patch_digest {
+                    self.accepted_digests.insert((layer, path.clone()), digest);
+                }
                 if is_patch {
                     self.list_patch(&doc, &target);
                 }
@@ -143,7 +154,12 @@ impl Content {
                     Some(previous) => self.docs.insert(doc, previous),
                     None => self.docs.remove(&doc),
                 };
-                (self.history, self.ledger, self.conflicts) = snapshot;
+                (
+                    self.history,
+                    self.ledger,
+                    self.conflicts,
+                    self.accepted_digests,
+                ) = snapshot;
                 Err(report)
             }
         }

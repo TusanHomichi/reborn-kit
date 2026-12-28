@@ -19,6 +19,7 @@ serde_json.workspace = true
 [dev-dependencies]
 kit-io.workspace = true
 kit-oracle.workspace = true
+kit-state.workspace = true
 kit-tiled.workspace = true
 kit-viewport.workspace = true
 kit-watch.workspace = true

@@ -15,16 +15,22 @@ mod assets;
 mod budget;
 mod checks;
 pub(crate) mod doc;
+pub(crate) mod fingerprint;
 pub(crate) mod locate;
 mod mount;
 mod precheck;
 mod reload;
 mod rules;
+mod semantic;
 pub(crate) mod shorthand;
 
 pub use assets::{AssetConflict, AssetFile};
+pub use fingerprint::{PackFingerprint, StackFingerprint};
 pub use reload::Reloaded;
 pub use rules::{Finding, Rule, RuleCx};
+pub use semantic::{
+    SemanticClaim, SemanticConflict, SemanticDuplicate, SemanticResolution, SemanticWinner,
+};
 
 use crate::apply::History;
 use crate::compose::{DocWire, Provenance};
@@ -36,7 +42,7 @@ use crate::manifest::{GameExt, PackId, PackKind};
 use crate::node::Node;
 use crate::provenance::{Conflict, Ledger, Off, Policy};
 use crate::report::{KitPackError, KitPackErrorKind, Report};
-use crate::source::{PackSource, RelPath, read_json};
+use crate::source::{PackSource, RelPath, read_json_hashed};
 use crate::ty::{Ty, named_tables};
 use crate::wire::encode;
 use doc::{BaseData, ComposeCx, DocComposed, DocState};
@@ -130,6 +136,8 @@ pub struct AssetSource {
 
 pub(crate) struct Layer {
     pub(crate) id: PackId,
+    pub(crate) version: semver::Version,
+    pub(crate) manifest_sha256: [u8; 32],
     pub(crate) source: Arc<dyn PackSource>,
     pub(crate) caps: BTreeSet<String>,
 }
@@ -159,6 +167,8 @@ pub struct Content {
     pub(crate) asset_conflicts: Vec<AssetConflict>,
     /// `reach[later][earlier]` over overlay positions (see the ledger).
     pub(crate) reach: Vec<Vec<bool>>,
+    /// Retained SHA-256 digests for accepted mounted/reloaded file contents.
+    pub(crate) accepted_digests: BTreeMap<(usize, RelPath), [u8; 32]>,
 }
 
 impl std::fmt::Debug for Content {
@@ -171,6 +181,38 @@ impl std::fmt::Debug for Content {
 }
 
 impl Content {
+    /// Number of mounted pack layers (`0` is the root; overlays follow).
+    #[must_use]
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Pack identifier at load-order `layer`, or `None` if out of range.
+    #[must_use]
+    pub fn layer_id(&self, layer: usize) -> Option<&PackId> {
+        self.layers.get(layer).map(|l| &l.id)
+    }
+
+    /// Pack version at load-order `layer`, or `None` if out of range.
+    #[must_use]
+    pub fn layer_version(&self, layer: usize) -> Option<&semver::Version> {
+        self.layers.get(layer).map(|l| &l.version)
+    }
+
+    /// Whether `later_layer` is ordered after `earlier_layer` (directly or
+    /// transitively via `requires`, `load_after`, or `load_before`, or because
+    /// `earlier_layer` is the root at layer `0`).
+    #[must_use]
+    pub fn is_ordered_after(&self, later_layer: usize, earlier_layer: usize) -> bool {
+        if later_layer >= self.layers.len()
+            || earlier_layer >= self.layers.len()
+            || later_layer <= earlier_layer
+        {
+            return false;
+        }
+        earlier_layer == 0 || self.reach[later_layer - 1][earlier_layer - 1]
+    }
+
     /// Parsed inputs to a document, in load order and then member order.
     /// The IDs refer to the [`SourceMap`] supplied to the loader. This
     /// skips unread lazy files and never reads a source or materializes a
@@ -359,11 +401,13 @@ impl Content {
         let mut state = state.clone();
         let mut errors = Vec::new();
         let layer0 = &self.layers[0];
+        let mut base_digests: Vec<(RelPath, [u8; 32])> = Vec::new();
         for base in state.base.values_mut().filter(|b| b.is_unread()) {
-            match read_json(sources, layer0.source.as_ref(), &base.path) {
-                Ok((file, node)) => {
+            match read_json_hashed(sources, layer0.source.as_ref(), &base.path) {
+                Ok((file, node, digest)) => {
                     base.file = Some(file);
                     base.data = BaseData::Value(node.to_value());
+                    base_digests.push((base.path.clone(), digest));
                 }
                 Err(e) => errors.push(KitPackError::file(e).in_pack(&layer0.id)),
             }
@@ -422,6 +466,9 @@ impl Content {
         errors.extend(self.outgoing_checks(name, &state, &node, ledger.as_ref(), sources));
         if !errors.is_empty() {
             return Err(Report { errors });
+        }
+        for (path, digest) in base_digests {
+            self.accepted_digests.insert((0, path), digest);
         }
         if purpose == Composition::ValidateLazy {
             // Only keep the verified input. doc() will publish the tree,

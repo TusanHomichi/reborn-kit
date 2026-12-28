@@ -275,6 +275,110 @@ pub fn stage_file(target: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     staged.into_path()
 }
 
+/// Stages `bytes` into a private (mode `0o600` on Unix), exclusively created
+/// sibling temporary file `<prefix>.<pid>.<seq>` inside `dir`, syncs it to
+/// disk, and returns its path. Refuses reserved [`STAGING_PREFIX`] names.
+pub fn stage_named_bytes(dir: &Path, prefix: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    if prefix.is_empty()
+        || prefix.contains(['/', '\\', '\0'])
+        || is_staging_name(OsStr::new(prefix))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid staging prefix",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("{prefix}.{pid}.{seq}"));
+        match options.open(&candidate) {
+            Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
+                        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                    }
+                }
+                let res = file.write_all(bytes).and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(err) = res {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err);
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free temporary name",
+    ))
+}
+
+/// Checks that `path`, if it exists, is a plain regular file (refusing
+/// symlinks, directories, FIFOs, sockets, and devices). Returns `Ok(true)` if
+/// it exists as a regular file, `Ok(false)` if it does not exist.
+pub fn check_regular_or_missing(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is a symlink",
+        )),
+        Ok(meta) if meta.is_dir() => Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            "path is a directory",
+        )),
+        Ok(meta) if !meta.file_type().is_file() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        )),
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Opens an existing plain regular file for reading without following symlinks
+/// and without blocking on FIFOs/special files.
+pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = open(path, flags, Mode::empty()).map_err(io::Error::from)?;
+        let file = File::from(fd);
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        if !check_regular_or_missing(path)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "file does not exist",
+            ));
+        }
+        File::open(path)
+    }
+}
+
 /// Atomically replaces `target` with `bytes` inside an existing parent
 /// directory: refuses reserved [`STAGING_PREFIX`] targets, symlinks,
 /// directories, non-regular files (such as FIFOs or sockets), and read-only

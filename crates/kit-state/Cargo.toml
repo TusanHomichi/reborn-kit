@@ -1,0 +1,24 @@
+[package]
+name = "kit-state"
+description = "Namespaced persistent mod save state, typed module state migrations, and crash-safe paired save transactions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kit-diag.workspace = true
+kit-io.workspace = true
+kit-pack.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
