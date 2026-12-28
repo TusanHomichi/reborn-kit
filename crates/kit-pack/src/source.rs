@@ -171,12 +171,19 @@ pub trait PackSource: Send + Sync {
 /// Opens consumer-defined pack containers found in a `mods/` directory.
 ///
 /// The seam for archive formats: discovery asks each registered format
-/// whether it claims a plain file, and the format returns a [`PackSource`].
+/// whether it claims a plain file, opens the regular file non-blockingly, and
+/// passes the validated handle to [`Self::open_file`].
 pub trait ContainerFormat: Sync {
     /// Whether this format handles the file named `file_name`.
     fn claims(&self, file_name: &str) -> bool;
     /// Opens the container at `path`.
     fn open(&self, path: &Path) -> Result<Box<dyn PackSource>, SourceError>;
+    /// Opens the container using an already-opened regular file handle verified
+    /// by discovery (eliminating TOCTOU swaps to special files between metadata
+    /// checks and open). Defaults to calling [`Self::open`].
+    fn open_file(&self, path: &Path, _file: fs::File) -> Result<Box<dyn PackSource>, SourceError> {
+        self.open(path)
+    }
 }
 
 /// A pack stored as a plain directory.
@@ -255,46 +262,13 @@ impl PackSource for DirectorySource {
     }
 
     fn read(&self, path: &RelPath) -> Result<Vec<u8>, SourceError> {
-        // Check every relative segment inside `self.root` without following
-        // symlinks so neither an intermediate directory nor the target leaf
-        // can escape the pack root via a symlink, and special files (FIFOs,
-        // sockets, device nodes) are rejected without blocking.
-        let mut full = self.root.clone();
         let segments: Vec<&str> = path.segments().collect();
-        for (idx, seg) in segments.iter().enumerate() {
-            full.push(seg);
-            let meta = fs::symlink_metadata(&full).map_err(|e| {
-                let kind = if e.kind() == std::io::ErrorKind::NotFound {
-                    SourceErrorKind::NotFound
-                } else {
-                    SourceErrorKind::Io(e.kind())
-                };
-                self.error(Some(path.to_string()), kind)
-            })?;
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                return Err(self.error(Some(path.to_string()), SourceErrorKind::Symlink));
-            }
-            let is_leaf = idx + 1 == segments.len();
-            if is_leaf {
-                if !ft.is_file() {
-                    return Err(self.error(Some(path.to_string()), SourceErrorKind::NotRegularFile));
-                }
-            } else if !ft.is_dir() {
-                return Err(self.error(Some(path.to_string()), SourceErrorKind::NotRegularFile));
-            }
-        }
-        let mut file = kit_io::open_regular_nofollow(&full).map_err(|e| {
-            let kind = match e.kind() {
-                std::io::ErrorKind::NotFound => SourceErrorKind::NotFound,
-                std::io::ErrorKind::InvalidInput => SourceErrorKind::NotRegularFile,
-                other => {
-                    if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()) {
-                        SourceErrorKind::Symlink
-                    } else {
-                        SourceErrorKind::Io(other)
-                    }
-                }
+        let mut file = kit_io::open_regular_under_root(&self.root, &segments).map_err(|err| {
+            let kind = match err {
+                kit_io::RegularOpenError::NotFound => SourceErrorKind::NotFound,
+                kit_io::RegularOpenError::Symlink => SourceErrorKind::Symlink,
+                kit_io::RegularOpenError::NotRegularFile => SourceErrorKind::NotRegularFile,
+                kit_io::RegularOpenError::Io(e) => SourceErrorKind::Io(e.kind()),
             };
             self.error(Some(path.to_string()), kind)
         })?;

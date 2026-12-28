@@ -802,65 +802,150 @@ fn stale_ready_plan_rejects_changed_dependencies_ordering_and_conflicts() {
 #[test]
 fn non_regular_files_in_packs_and_mods_never_block_discovery_or_fingerprinting() {
     use kit_pack::report::KitPackErrorKind;
-    use kit_pack::source::SourceErrorKind;
+    use kit_pack::source::{
+        ContainerFormat, MemorySource, PackSource, SourceError, SourceErrorKind,
+    };
+    use std::io::Read;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
-    let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().join("base");
-    let mods = tmp.path().join("mods");
-    fs::create_dir_all(base.join("assets")).unwrap();
-    fs::create_dir_all(&mods).unwrap();
+    struct DummyZipContainer {
+        open_file_calls: AtomicUsize,
+        open_path_calls: AtomicUsize,
+    }
+    impl ContainerFormat for DummyZipContainer {
+        fn claims(&self, file_name: &str) -> bool {
+            file_name.ends_with(".zip")
+        }
+        fn open(&self, path: &Path) -> Result<Box<dyn PackSource>, SourceError> {
+            self.open_path_calls.fetch_add(1, Ordering::SeqCst);
+            Err(SourceError {
+                source_label: path.display().to_string(),
+                path: None,
+                kind: SourceErrorKind::NotFound,
+            })
+        }
+        fn open_file(
+            &self,
+            path: &Path,
+            mut file: fs::File,
+        ) -> Result<Box<dyn PackSource>, SourceError> {
+            self.open_file_calls.fetch_add(1, Ordering::SeqCst);
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).map_err(|e| SourceError {
+                source_label: path.display().to_string(),
+                path: None,
+                kind: SourceErrorKind::Io(e.kind()),
+            })?;
+            Ok(Box::new(
+                MemorySource::new(path.display().to_string()).with("mod.json", buf),
+            ))
+        }
+    }
 
-    fs::write(base.join("mod.json"), manifest("base", "base", "")).unwrap();
-    fs::write(base.join("meta.json"), "{}").unwrap();
-    let asset = base.join("assets/sprite.bin");
-    fs::write(&asset, b"real-bytes").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let mods = tmp.path().join("mods");
+        fs::create_dir_all(base.join("assets")).unwrap();
+        fs::create_dir_all(&mods).unwrap();
 
-    // 1. A FIFO directly in `mods/` is rejected as Invalid(NotRegularFile) without blocking.
-    let mod_fifo = mods.join("rogue.zip");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&mod_fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let mut cat = PackCatalog::<TestExt>::scan_with_roots(
-        &[ScanPath::Pack(base.clone())],
-        &[ScanPath::Folder(mods.clone())],
-        &[],
-    );
-    assert_eq!(cat.invalid().len(), 1);
-    assert!(matches!(
-        cat.invalid()[0].error.kind.as_ref(),
-        KitPackErrorKind::Source(src) if matches!(src.kind, SourceErrorKind::NotRegularFile)
-    ));
+        fs::write(base.join("mod.json"), manifest("base", "base", "")).unwrap();
+        fs::write(base.join("meta.json"), "{}").unwrap();
+        let asset = base.join("assets/sprite.bin");
+        fs::write(&asset, b"real-bytes").unwrap();
 
-    // 2. Mount the valid base pack, then swap the regular asset for a FIFO
-    //    before fingerprinting: `stack_fingerprint` must return NotRegularFile
-    //    instead of blocking indefinitely.
-    let plan = cat.plan(&[], None, &[]);
-    assert_eq!(plan.status, PlanStatus::Ready);
-    let content = cat
-        .load_plan(&minimal_spec(), &plan, &LoadOptions::default())
-        .unwrap();
-    fs::remove_file(&asset).unwrap();
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&asset)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let fp_err = content
-        .stack_fingerprint()
-        .expect_err("FIFO asset must fail fingerprinting without blocking");
-    assert!(matches!(fp_err.kind, SourceErrorKind::NotRegularFile));
+        // 1. A FIFO in `mods/` whose extension IS claimed by a ContainerFormat
+        //    is rejected as Invalid(NotRegularFile) without calling `open`/`open_file`.
+        let mod_fifo = mods.join("rogue.zip");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&mod_fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Also place a valid `.zip` file to verify `open_file` (not `open`) runs.
+        fs::write(mods.join("good.zip"), manifest("good-zip", "overlay", "")).unwrap();
 
-    // 3. Re-scanning a pack containing that FIFO fails discovery cleanly with NotRegularFile.
-    let (_, open_err) = PackCatalog::<TestExt>::open_dirs(&[base])
-        .expect_err("open_dirs must reject a pack containing a FIFO");
-    assert!(matches!(
-        open_err.kind.as_ref(),
-        KitPackErrorKind::Source(src) if matches!(src.kind, SourceErrorKind::NotRegularFile)
-    ));
+        // 2. A folder `mods/fifo-mod/` whose `mod.json` is a FIFO must be routed
+        //    through validation (`Invalid(NotRegularFile)`), never `Ignored(NoDescriptor)`.
+        let fifo_mod = mods.join("fifo-mod");
+        fs::create_dir_all(&fifo_mod).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(fifo_mod.join("mod.json"))
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let zip = DummyZipContainer {
+            open_file_calls: AtomicUsize::new(0),
+            open_path_calls: AtomicUsize::new(0),
+        };
+        let containers: [&dyn ContainerFormat; 1] = [&zip];
+        let mut cat = PackCatalog::<TestExt>::scan_with_roots(
+            &[ScanPath::Pack(base.clone())],
+            &[ScanPath::Folder(mods.clone())],
+            &containers,
+        );
+        assert_eq!(zip.open_file_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(zip.open_path_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            cat.ignored().is_empty(),
+            "FIFO mod.json must not be ignored"
+        );
+        assert_eq!(cat.invalid().len(), 2);
+        assert!(cat.invalid().iter().all(|inv| matches!(
+            inv.error.kind.as_ref(),
+            KitPackErrorKind::Source(src) if matches!(src.kind, SourceErrorKind::NotRegularFile)
+        )));
+
+        // 3. Direct non-blocking safe-open helpers reject FIFOs immediately.
+        assert!(matches!(
+            kit_io::open_regular_nonblocking(&mod_fifo),
+            Err(kit_io::RegularOpenError::NotRegularFile)
+        ));
+        assert!(matches!(
+            kit_io::open_regular_under_root(&fifo_mod, &["mod.json"]),
+            Err(kit_io::RegularOpenError::NotRegularFile)
+        ));
+
+        // 4. Mount the valid base pack, then swap the regular asset for a FIFO
+        //    before fingerprinting: `stack_fingerprint` exercises `open_regular_under_root`
+        //    and returns NotRegularFile instead of blocking indefinitely.
+        let plan = cat.plan(&[], None, &[]);
+        assert_eq!(plan.status, PlanStatus::Ready);
+        let content = cat
+            .load_plan(&minimal_spec(), &plan, &LoadOptions::default())
+            .unwrap();
+        fs::remove_file(&asset).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&asset)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let fp_err = content
+            .stack_fingerprint()
+            .expect_err("FIFO asset must fail fingerprinting without blocking");
+        assert!(matches!(fp_err.kind, SourceErrorKind::NotRegularFile));
+
+        // 5. Re-scanning a pack containing that FIFO fails discovery cleanly with NotRegularFile.
+        let (_, open_err) = PackCatalog::<TestExt>::open_dirs(&[base])
+            .expect_err("open_dirs must reject a pack containing a FIFO");
+        assert!(matches!(
+            open_err.kind.as_ref(),
+            KitPackErrorKind::Source(src) if matches!(src.kind, SourceErrorKind::NotRegularFile)
+        ));
+
+        let _ = tx.send(());
+    });
+
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("FIFO regression test must complete promptly without blocking");
 }

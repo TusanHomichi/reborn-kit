@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 kit-diag.workspace = true
+kit-io.workspace = true
 kit-pack.workspace = true
 kit-settings.workspace = true
 semver.workspace = true
@@ -19,7 +20,6 @@ serde_json.workspace = true
 [dev-dependencies]
 jsonschema.workspace = true
 kit-expr.workspace = true
-kit-io.workspace = true
 kit-oracle.workspace = true
 kit-runtime.workspace = true
 kit-script.workspace = true

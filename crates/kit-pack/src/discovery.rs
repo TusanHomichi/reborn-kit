@@ -328,10 +328,12 @@ fn file_name(path: &Path) -> String {
 
 // Only absence proves this is an ordinary folder. Permission and other
 // I/O errors must reach the caller before it can persist a partial scan.
+// Non-directory special files (such as a FIFO named `mod.json`) also route
+// into pack validation so they surface as `Invalid(NotRegularFile)`.
 fn has_descriptor(path: &Path) -> std::io::Result<bool> {
     for name in std::iter::once(MANIFEST_FILE).chain(LEGACY_MANIFEST_FILES.iter().copied()) {
         match fs::symlink_metadata(path.join(name)) {
-            Ok(meta) if meta.is_file() || meta.is_symlink() => return Ok(true),
+            Ok(meta) if !meta.is_dir() => return Ok(true),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -404,14 +406,39 @@ fn candidate<Ext: GameExt>(
         };
     }
     match containers.iter().find(|c| c.claims(&file_name(path))) {
-        Some(format) => match format.open(path) {
-            Ok(source) => entry_for(Arc::from(source), Some(path.to_path_buf()), label, sources),
-            Err(e) => DiscoveryEntry::Invalid {
-                label,
-                id: None,
-                error: KitPackErrorKind::Source(e).into(),
-            },
-        },
+        Some(format) => {
+            let file = match kit_io::open_regular_nonblocking(path) {
+                Ok(file) => file,
+                Err(err) => {
+                    let kind = match err {
+                        kit_io::RegularOpenError::NotFound => SourceErrorKind::NotFound,
+                        kit_io::RegularOpenError::Symlink => SourceErrorKind::Symlink,
+                        kit_io::RegularOpenError::NotRegularFile => SourceErrorKind::NotRegularFile,
+                        kit_io::RegularOpenError::Io(e) => SourceErrorKind::Io(e.kind()),
+                    };
+                    return DiscoveryEntry::Invalid {
+                        label: label.clone(),
+                        id: None,
+                        error: KitPackErrorKind::Source(SourceError {
+                            source_label: label,
+                            path: None,
+                            kind,
+                        })
+                        .into(),
+                    };
+                }
+            };
+            match format.open_file(path, file) {
+                Ok(source) => {
+                    entry_for(Arc::from(source), Some(path.to_path_buf()), label, sources)
+                }
+                Err(e) => DiscoveryEntry::Invalid {
+                    label,
+                    id: None,
+                    error: KitPackErrorKind::Source(e).into(),
+                },
+            }
+        }
         None => DiscoveryEntry::Ignored {
             label,
             reason: IgnoredReason::UnclaimedFile,

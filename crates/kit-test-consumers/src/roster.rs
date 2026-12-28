@@ -378,12 +378,38 @@ impl ContainerFormat for Playbook {
 
     fn open(&self, path: &Path) -> Result<Box<dyn PackSource>, SourceError> {
         let label = path.display().to_string();
+        let file = kit_io::open_regular_nonblocking(path).map_err(|err| {
+            let kind = match err {
+                kit_io::RegularOpenError::NotFound => SourceErrorKind::NotFound,
+                kit_io::RegularOpenError::Symlink => SourceErrorKind::Symlink,
+                kit_io::RegularOpenError::NotRegularFile => SourceErrorKind::NotRegularFile,
+                kit_io::RegularOpenError::Io(e) => SourceErrorKind::Io(e.kind()),
+            };
+            SourceError {
+                source_label: label.clone(),
+                path: None,
+                kind,
+            }
+        })?;
+        self.open_file(path, file)
+    }
+
+    fn open_file(
+        &self,
+        path: &Path,
+        mut file: std::fs::File,
+    ) -> Result<Box<dyn PackSource>, SourceError> {
+        use std::io::Read;
+
+        let label = path.display().to_string();
         let error = |kind| SourceError {
             source_label: label.clone(),
             path: None,
             kind,
         };
-        let bytes = std::fs::read(path).map_err(|e| error(SourceErrorKind::Io(e.kind())))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| error(SourceErrorKind::Io(e.kind())))?;
         read_playbook(&label, &bytes)
             .map(|s| Box::new(s) as Box<dyn PackSource>)
             .map_err(|e| error(SourceErrorKind::Container(Arc::new(e))))
