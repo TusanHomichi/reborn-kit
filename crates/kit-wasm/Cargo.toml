@@ -1,0 +1,22 @@
+[package]
+name = "kit-wasm"
+description = "Deterministic, fuel- and memory-bounded WebAssembly sandbox for replaceable mod subsystems."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kit-pack.workspace = true
+kit-runtime.workspace = true
+sha2.workspace = true
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "validate", "deterministic", "libm", "prefer-btree-collections", "portable-dispatch"] }
+wasmparser = { version = "0.228", default-features = false, features = ["std", "validate", "features"] }
+
+[dev-dependencies]
+wat = "1.264"
+
+[lints]
+workspace = true

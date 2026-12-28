@@ -26,8 +26,10 @@ kit-script.workspace = true
 kit-state.workspace = true
 kit-tiled.workspace = true
 kit-viewport.workspace = true
+kit-wasm.workspace = true
 kit-watch.workspace = true
 tempfile.workspace = true
+wat = "1.264"
 
 [lints]
 workspace = true
