@@ -184,21 +184,32 @@ impl<'a, S> HostCaller<'a, S> {
     }
 }
 
-/// Helper trait implemented for host closures taking
+mod sealed {
+    use super::{HostLinker, WasmError};
+
+    pub trait SealedHostFunc<S, Params, Results>: Send + Sync + 'static {
+        fn register_on(
+            self,
+            linker: &mut HostLinker<S>,
+            module: &str,
+            name: &str,
+            step_cost: u64,
+            required_capability: Option<&'static str>,
+        ) -> Result<(), WasmError>;
+    }
+}
+
+/// Sealed trait implemented for host closures taking
 /// `(HostCaller<'_, S>, P0, ...)` (up to 8 Wasm parameters) and returning
 /// `Result<R, WasmHostTrap>`.
-pub trait HostFunc<S, Params, Results>: Send + Sync + 'static {
-    /// Registers this host function on `linker` with mandatory pre-call
-    /// `step_cost` fuel charging and optional `required_capability` gating.
-    #[doc(hidden)]
-    fn register_on(
-        self,
-        linker: &mut HostLinker<S>,
-        module: &str,
-        name: &str,
-        step_cost: u64,
-        required_capability: Option<&'static str>,
-    ) -> Result<(), WasmError>;
+///
+/// Sealed so downstream crates cannot bypass [`HostLinker::func_wrap`]'s
+/// mandatory non-zero `step_cost`, namespace allowlist, and capability checks.
+pub trait HostFunc<S, Params, Results>: sealed::SealedHostFunc<S, Params, Results> {}
+
+impl<T, S, Params, Results> HostFunc<S, Params, Results> for T where
+    T: sealed::SealedHostFunc<S, Params, Results>
+{
 }
 
 fn prepare_host_call<S>(
@@ -228,9 +239,19 @@ fn prepare_host_call<S>(
     Ok(())
 }
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
 macro_rules! impl_host_func {
     ($($param:ident : $ty:ident),*) => {
-        impl<S, $($ty,)* R, F> HostFunc<S, ($($ty,)*), R> for F
+        impl<S, $($ty,)* R, F> sealed::SealedHostFunc<S, ($($ty,)*), R> for F
         where
             S: 'static,
             $($ty: WasmTy,)*
@@ -253,8 +274,21 @@ macro_rules! impl_host_func {
                         move |mut caller: Caller<'_, WasmHostState<S>>, $($param: $ty),*|
                               -> Result<R, wasmi::Error> {
                             prepare_host_call(&mut caller, step_cost, required_capability)?;
-                            (self)(HostCaller::new(caller), $($param),*)
-                                .map_err(wasmi::Error::host)
+                            // Catch panics before crossing wasmi's non-unwinding
+                            // handler boundary so a panicking host callback
+                            // traps and poisons the instance cleanly instead of
+                            // aborting the entire process.
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                (self)(HostCaller::new(caller), $($param),*)
+                            })) {
+                                Ok(res) => res.map_err(wasmi::Error::host),
+                                Err(payload) => Err(wasmi::Error::host(WasmHostTrap::Message(
+                                    format!(
+                                        "host callback panicked: {}",
+                                        panic_payload_message(payload.as_ref())
+                                    ),
+                                ))),
+                            }
                         },
                     )
                     .map_err(|err| WasmError::InvalidConfig {

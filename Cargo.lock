@@ -589,6 +589,7 @@ dependencies = [
  "kit-runtime",
  "sha2",
  "wasmi",
+ "wasmparser 0.228.0",
  "wat",
 ]
 

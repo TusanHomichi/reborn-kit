@@ -111,8 +111,14 @@ pub struct WasmLimits {
     /// Maximum cumulative bytes read or written across host linear-memory
     /// helpers during a single guest call.
     pub max_host_io_bytes: usize,
-    /// Whether failed `memory.grow`/`table.grow` operations should trap rather
-    /// than returning `-1`.
+    /// Whether failed `memory.grow`/`table.grow` operations denied by
+    /// [`Self::max_memory_bytes`] or [`Self::max_table_elements`] should trap
+    /// rather than returning `-1`.
+    ///
+    /// Note: requests that exceed the core WebAssembly architectural maximum or
+    /// the module's own declared maximum (for example `memory.grow(-1)`) still
+    /// return `-1` per the WebAssembly specification before the resource
+    /// limiter is consulted.
     pub trap_on_grow_failure: bool,
 }
 

@@ -80,10 +80,18 @@ impl<S: 'static> WasmInstance<S> {
             user,
         };
 
+        let init_fuel = module.init_fuel();
+        if limits.instantiation_fuel < init_fuel {
+            return Err(WasmError::OutOfFuel {
+                fuel_used: limits.instantiation_fuel,
+            });
+        }
+        let start_fuel_budget = limits.instantiation_fuel - init_fuel;
+
         let mut store = Store::new(&engine.inner, state);
         store.limiter(|s| &mut s.store_limits);
         store
-            .set_fuel(limits.instantiation_fuel)
+            .set_fuel(start_fuel_budget)
             .map_err(|err| WasmError::InvalidConfig {
                 message: format!("failed to set instantiation fuel: {err}"),
             })?;
@@ -94,16 +102,14 @@ impl<S: 'static> WasmInstance<S> {
         {
             Ok(instance) => instance,
             Err(err) => {
-                let fuel_used = limits
-                    .instantiation_fuel
-                    .saturating_sub(store.get_fuel().unwrap_or(0));
+                let start_used = start_fuel_budget.saturating_sub(store.get_fuel().unwrap_or(0));
+                let fuel_used = init_fuel.saturating_add(start_used);
                 return Err(classify_instantiation_error(err, fuel_used));
             }
         };
 
-        let instantiation_fuel_used = limits
-            .instantiation_fuel
-            .saturating_sub(store.get_fuel().unwrap_or(0));
+        let start_used = start_fuel_budget.saturating_sub(store.get_fuel().unwrap_or(0));
+        let instantiation_fuel_used = init_fuel.saturating_add(start_used);
 
         Ok(Self {
             store,
@@ -172,8 +178,13 @@ impl<S: 'static> WasmInstance<S> {
                 message: format!("failed to set call fuel: {err}"),
             })?;
 
+        // Poison BEFORE entering guest/host execution and clear only on clean
+        // return so an unwinding panic caught by the embedder cannot leave
+        // partially mutated guest state callable.
+        self.poisoned = true;
         match typed.call(&mut self.store, params) {
             Ok(value) => {
+                self.poisoned = false;
                 let fuel_used = fuel_budget.saturating_sub(self.store.get_fuel().unwrap_or(0));
                 let host_calls = self.store.data().host_calls;
                 Ok(CallOutcome {
@@ -183,7 +194,6 @@ impl<S: 'static> WasmInstance<S> {
                 })
             }
             Err(err) => {
-                self.poisoned = true;
                 let fuel_used = fuel_budget.saturating_sub(self.store.get_fuel().unwrap_or(0));
                 Err(classify_call_error(err, fuel_used))
             }

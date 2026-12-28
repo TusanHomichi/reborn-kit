@@ -13,6 +13,7 @@ kit-pack.workspace = true
 kit-runtime.workspace = true
 sha2.workspace = true
 wasmi = { version = "2.0.6", default-features = false, features = ["std", "validate", "deterministic", "libm", "prefer-btree-collections", "portable-dispatch"] }
+wasmparser = { version = "0.228", default-features = false, features = ["std", "validate", "features"] }
 
 [dev-dependencies]
 wat = "1.264"

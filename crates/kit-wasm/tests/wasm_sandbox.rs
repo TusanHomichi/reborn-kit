@@ -455,3 +455,263 @@ fn host_calls_enforce_mandatory_fuel_capabilities_and_bounded_memory_io() {
         }
     ));
 }
+
+#[test]
+fn rejects_memory64_and_simd_independently_of_cargo_features() {
+    let engine = WasmEngine::new(WasmPolicy {
+        allow_floats: true,
+        ..WasmPolicy::default()
+    })
+    .unwrap();
+
+    // memory64 module must be rejected by strict wasmparser feature profile.
+    let mem64_wasm = wat_bytes("(module (memory i64 1))");
+    assert!(matches!(
+        engine.compile(id("m64"), 1, &mem64_wasm),
+        Err(WasmError::InvalidModule { .. })
+    ));
+
+    // SIMD v128 module must be rejected by strict wasmparser feature profile.
+    let simd_wasm = wat_bytes(
+        r#"
+        (module
+            (func (export "v") (result i32)
+                (i32x4.extract_lane 0 (v128.const i32x4 1 2 3 4))
+            )
+        )
+        "#,
+    );
+    assert!(matches!(
+        engine.compile(id("simd"), 1, &simd_wasm),
+        Err(WasmError::InvalidModule { .. })
+    ));
+}
+
+#[test]
+fn instantiation_fuel_accounts_for_initial_memory_and_active_data_segments() {
+    let big_data = "A".repeat(4096);
+    let src = format!(
+        r#"
+        (module
+            (memory (export "memory") 2)
+            (data (i32.const 0) "{big_data}")
+        )
+        "#
+    );
+    let wasm = wat_bytes(&src);
+    let engine = WasmEngine::new(WasmPolicy::default()).unwrap();
+    let module = engine.compile(id("data-heavy"), 1, &wasm).unwrap();
+    assert!(
+        module.init_fuel() >= 90,
+        "2 pages + 4 KiB active data must charge substantial init fuel, got {}",
+        module.init_fuel()
+    );
+
+    let linker = HostLinker::<()>::new(&engine);
+    // Insufficient instantiation fuel fails before allocation with OutOfFuel.
+    let err = WasmInstance::instantiate(
+        &engine,
+        &module,
+        &linker,
+        CapabilitySet::new(),
+        WasmLimits {
+            instantiation_fuel: 10,
+            ..WasmLimits::default()
+        },
+        (),
+    )
+    .err()
+    .expect("insufficient instantiation fuel must fail");
+    assert_eq!(err, WasmError::OutOfFuel { fuel_used: 10 });
+
+    // Sufficient instantiation fuel succeeds and reports exact init fuel used.
+    let inst = WasmInstance::instantiate(
+        &engine,
+        &module,
+        &linker,
+        CapabilitySet::new(),
+        WasmLimits::default(),
+        (),
+    )
+    .unwrap();
+    assert_eq!(inst.instantiation_fuel_used(), module.init_fuel());
+}
+
+#[test]
+fn enforces_table_limits_value_stack_cumulative_io_host_writes_and_panic_poisoning() {
+    // 1. Table element limit enforced via StoreLimits at instantiation.
+    let table_wasm = wat_bytes(
+        r#"
+        (module
+            (table 8 funcref)
+            (func (export "noop"))
+        )
+        "#,
+    );
+    let engine = WasmEngine::new(WasmPolicy::default()).unwrap();
+    let table_mod = engine.compile(id("tbl"), 1, &table_wasm).unwrap();
+    let unit_linker = HostLinker::<()>::new(&engine);
+    let tbl_err = WasmInstance::instantiate(
+        &engine,
+        &table_mod,
+        &unit_linker,
+        CapabilitySet::new(),
+        WasmLimits {
+            max_table_elements: 4,
+            ..WasmLimits::default()
+        },
+        (),
+    )
+    .err()
+    .expect("table initial size 8 > max_table_elements 4 must fail");
+    assert!(matches!(tbl_err, WasmError::InstantiationFailed { .. }));
+
+    // 2. Value-stack byte limit traps deterministically when locals exceed stack height.
+    let stack_wasm = wat_bytes(
+        r#"
+        (module
+            (func $deep (export "deep") (param $n i32) (result i32)
+                (local $a i64) (local $b i64) (local $c i64) (local $d i64)
+                (local $e i64) (local $f i64) (local $g i64) (local $h i64)
+                (if (result i32) (i32.le_s (local.get $n) (i32.const 0))
+                    (then (i32.const 0))
+                    (else (i32.add (i32.const 1) (call $deep (i32.sub (local.get $n) (i32.const 1)))))
+                )
+            )
+        )
+        "#,
+    );
+    let stack_engine = WasmEngine::new(WasmPolicy {
+        max_recursion_depth: 512,
+        max_stack_height_bytes: 1024,
+        ..WasmPolicy::default()
+    })
+    .unwrap();
+    let stack_mod = stack_engine.compile(id("stk"), 1, &stack_wasm).unwrap();
+    let stack_linker = HostLinker::<()>::new(&stack_engine);
+    let mut stack_inst = WasmInstance::instantiate(
+        &stack_engine,
+        &stack_mod,
+        &stack_linker,
+        CapabilitySet::new(),
+        WasmLimits::default(),
+        (),
+    )
+    .unwrap();
+    let stk_err = stack_inst.call::<i32, i32>("deep", 200).unwrap_err();
+    assert!(matches!(
+        stk_err,
+        WasmError::Trap { ref code, .. } if code.as_deref() == Some("StackOverflow")
+    ));
+
+    // 3. Cumulative I/O across multiple callbacks, host write_memory, between-call
+    //    write_memory/read_memory, and panic poisoning.
+    let io_engine = WasmEngine::new(WasmPolicy::default().allow_import_module("io")).unwrap();
+    let mut io_linker = HostLinker::<()>::new(&io_engine);
+    io_linker
+        .func_wrap(
+            "io",
+            "echo_upper",
+            2,
+            |mut caller: HostCaller<'_, ()>, ptr: u32, len: u32, out_ptr: u32| {
+                let bytes = caller.read_memory("memory", ptr, len)?;
+                let upper: Vec<u8> = bytes.into_iter().map(|b| b.to_ascii_uppercase()).collect();
+                caller.write_memory("memory", out_ptr, &upper)?;
+                Ok(upper.len() as i32)
+            },
+        )
+        .unwrap();
+    io_linker
+        .func_wrap(
+            "io",
+            "boom",
+            1,
+            |_caller: HostCaller<'_, ()>| -> Result<(), WasmHostTrap> {
+                panic!("simulated host callback panic");
+            },
+        )
+        .unwrap();
+
+    let io_wasm = wat_bytes(
+        r#"
+        (module
+            (import "io" "echo_upper" (func $echo (param i32 i32 i32) (result i32)))
+            (import "io" "boom" (func $boom))
+            (memory (export "memory") 1)
+            (func (export "twice") (param $len i32) (result i32)
+                (drop (call $echo (i32.const 0) (local.get $len) (i32.const 64)))
+                (call $echo (i32.const 0) (local.get $len) (i32.const 128))
+            )
+            (func (export "panic_now")
+                (call $boom)
+            )
+            (func (export "ping") (result i32) (i32.const 42))
+        )
+        "#,
+    );
+    let io_mod = io_engine.compile(id("io-mod"), 1, &io_wasm).unwrap();
+    let mut io_inst = WasmInstance::instantiate(
+        &io_engine,
+        &io_mod,
+        &io_linker,
+        CapabilitySet::new(),
+        WasmLimits {
+            max_host_io_bytes: 20,
+            ..WasmLimits::default()
+        },
+        (),
+    )
+    .unwrap();
+
+    // Between-call write_memory + read_memory + host callback write_memory.
+    io_inst.write_memory("memory", 0, b"hello").unwrap();
+    // Each call reads 5 bytes + writes 5 bytes = 10 bytes; two calls = 20 bytes (fits limit 20).
+    assert_eq!(io_inst.call::<i32, i32>("twice", 5).unwrap().value, 5);
+    assert_eq!(io_inst.read_memory("memory", 64, 5).unwrap(), b"HELLO");
+    assert_eq!(io_inst.read_memory("memory", 128, 5).unwrap(), b"HELLO");
+
+    // 6 bytes * 4 transfers = 24 bytes > limit 20 across two callbacks -> IoLimitExceeded!
+    io_inst.write_memory("memory", 0, b"abcdef").unwrap();
+    let cum_err = io_inst.call::<i32, i32>("twice", 6).unwrap_err();
+    assert!(matches!(
+        cum_err,
+        WasmError::IoLimitExceeded {
+            attempted: 24,
+            limit: 20,
+            ..
+        }
+    ));
+    // Direct memory access after poisoning must also return InstancePoisoned.
+    assert!(io_inst.is_poisoned());
+    assert_eq!(
+        io_inst.read_memory("memory", 0, 5),
+        Err(WasmError::InstancePoisoned)
+    );
+    assert_eq!(
+        io_inst.write_memory("memory", 0, b"x"),
+        Err(WasmError::InstancePoisoned)
+    );
+
+    // Host callback panic is caught cleanly (never aborts wasmi), returns a
+    // HostTrap with exact fuel_used, and leaves the instance permanently poisoned.
+    let mut panic_inst = WasmInstance::instantiate(
+        &io_engine,
+        &io_mod,
+        &io_linker,
+        CapabilitySet::new(),
+        WasmLimits::default(),
+        (),
+    )
+    .unwrap();
+    let panic_err = panic_inst.call::<(), ()>("panic_now", ()).unwrap_err();
+    assert!(matches!(
+        panic_err,
+        WasmError::HostTrap { ref message, fuel_used }
+            if message.contains("simulated host callback panic") && fuel_used > 0
+    ));
+    assert!(panic_inst.is_poisoned());
+    assert_eq!(
+        panic_inst.call::<(), i32>("ping", ()),
+        Err(WasmError::InstancePoisoned)
+    );
+}
