@@ -12,6 +12,7 @@ members = [
   "crates/kit-test-consumers",
   "crates/kit-tiled",
   "crates/kit-viewport",
+  "crates/kit-wasm",
   "crates/kit-watch",
 ]
 exclude = ["shell"]
@@ -40,6 +41,7 @@ kit-settings = { path = "crates/kit-settings" }
 kit-state = { path = "crates/kit-state" }
 kit-tiled = { path = "crates/kit-tiled" }
 kit-viewport = { path = "crates/kit-viewport" }
+kit-wasm = { path = "crates/kit-wasm" }
 kit-watch = { path = "crates/kit-watch" }
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }

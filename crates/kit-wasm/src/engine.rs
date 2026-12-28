@@ -1,0 +1,226 @@
+//! Deterministic `wasmi` engine construction and eager mount-time module
+//! validation.
+
+use crate::error::WasmError;
+use crate::policy::{WasmPolicy, is_wasi_namespace};
+use kit_pack::manifest::PackId;
+use sha2::{Digest, Sha256};
+use wasmi::{CompilationMode, Config, EnforcedLimits, Engine, Module};
+
+const WASM_BINARY_MAGIC: &[u8; 4] = b"\0asm";
+
+/// One import declared by a [`CompiledModule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl {
+    /// Import module namespace.
+    pub module: String,
+    /// Import item name.
+    pub name: String,
+}
+
+/// One export declared by a [`CompiledModule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportDecl {
+    /// Export name.
+    pub name: String,
+}
+
+/// Shared deterministic WebAssembly engine configured with strict sandbox
+/// policies.
+///
+/// Cheap to clone (`Arc`-backed inside `wasmi`) and safe to share across
+/// compiled modules and threads.
+#[derive(Debug, Clone)]
+pub struct WasmEngine {
+    pub(crate) inner: Engine,
+    policy: WasmPolicy,
+}
+
+impl WasmEngine {
+    /// Creates a new sandboxed engine enforcing `policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError::InvalidConfig`] if `policy` contains invalid bounds
+    /// or attempts to allow a WASI namespace.
+    pub fn new(policy: WasmPolicy) -> Result<Self, WasmError> {
+        policy.validate()?;
+        let mut cfg = Config::default();
+        cfg.consume_fuel(true);
+        cfg.compilation_mode(CompilationMode::Eager);
+        cfg.ignore_custom_sections(true);
+        cfg.allow_start_fn(policy.allow_start_fn);
+        cfg.enforced_limits(EnforcedLimits::strict());
+        cfg.set_max_recursion_depth(policy.max_recursion_depth);
+        let min_stack = policy.max_stack_height_bytes.min(1024);
+        cfg.set_min_stack_height(min_stack);
+        cfg.set_max_stack_height(policy.max_stack_height_bytes);
+
+        // Strict deterministic core feature profile: core MVP plus standard
+        // Rust wasm32-unknown-unknown proposals; no multi-memory, reference
+        // types, tail calls, extended const, custom page sizes, or wide
+        // arithmetic.
+        cfg.wasm_mutable_global(true);
+        cfg.wasm_sign_extension(true);
+        cfg.wasm_saturating_float_to_int(policy.allow_floats);
+        cfg.wasm_multi_value(true);
+        cfg.wasm_bulk_memory(true);
+        cfg.wasm_multi_memory(false);
+        cfg.wasm_reference_types(false);
+        cfg.wasm_tail_call(false);
+        cfg.wasm_extended_const(false);
+        cfg.wasm_custom_page_sizes(false);
+        cfg.wasm_wide_arithmetic(false);
+        cfg.floats(policy.allow_floats);
+
+        Ok(Self {
+            inner: Engine::new(&cfg),
+            policy,
+        })
+    }
+
+    /// Active engine policy.
+    #[must_use]
+    pub const fn policy(&self) -> &WasmPolicy {
+        &self.policy
+    }
+
+    /// Validates, eagerly compiles, and fingerprints binary `.wasm` bytes owned
+    /// by `owner` at load-order `layer`.
+    ///
+    /// # Errors
+    ///
+    /// - [`WasmError::ModuleTooLarge`] if `bytes.len() > policy.max_module_bytes`.
+    /// - [`WasmError::InvalidModule`] if `bytes` is not valid binary WASM or
+    ///   violates engine feature/compilation limits.
+    /// - [`WasmError::DisallowedImport`] if any import uses WASI or a namespace
+    ///   outside [`WasmPolicy::allowed_import_modules`].
+    /// - [`WasmError::LimitExceeded`] if import or export counts exceed policy.
+    pub fn compile(
+        &self,
+        owner: PackId,
+        layer: usize,
+        bytes: &[u8],
+    ) -> Result<CompiledModule, WasmError> {
+        if bytes.len() > self.policy.max_module_bytes {
+            return Err(WasmError::ModuleTooLarge {
+                size: bytes.len(),
+                limit: self.policy.max_module_bytes,
+            });
+        }
+        if bytes.len() < WASM_BINARY_MAGIC.len() || &bytes[..4] != WASM_BINARY_MAGIC {
+            return Err(WasmError::InvalidModule {
+                message: "expected binary WebAssembly magic header (\\0asm)".to_owned(),
+            });
+        }
+
+        let module = Module::new(&self.inner, bytes).map_err(|err| WasmError::InvalidModule {
+            message: err.to_string(),
+        })?;
+
+        let mut imports = Vec::new();
+        for import in module.imports() {
+            let mod_ns = import.module();
+            let name = import.name();
+            if is_wasi_namespace(mod_ns) {
+                return Err(WasmError::DisallowedImport {
+                    module: mod_ns.to_owned(),
+                    name: name.to_owned(),
+                    reason: "WASI imports are forbidden in kit-wasm".to_owned(),
+                });
+            }
+            if !self.policy.allowed_import_modules.contains(mod_ns) {
+                return Err(WasmError::DisallowedImport {
+                    module: mod_ns.to_owned(),
+                    name: name.to_owned(),
+                    reason: "import module namespace is not in allowed_import_modules".to_owned(),
+                });
+            }
+            imports.push(ImportDecl {
+                module: mod_ns.to_owned(),
+                name: name.to_owned(),
+            });
+            if imports.len() > self.policy.max_imports {
+                return Err(WasmError::LimitExceeded {
+                    limit: "import count",
+                    found: imports.len(),
+                    max: self.policy.max_imports,
+                });
+            }
+        }
+
+        let mut exports = Vec::new();
+        for export in module.exports() {
+            exports.push(ExportDecl {
+                name: export.name().to_owned(),
+            });
+            if exports.len() > self.policy.max_exports {
+                return Err(WasmError::LimitExceeded {
+                    limit: "export count",
+                    found: exports.len(),
+                    max: self.policy.max_exports,
+                });
+            }
+        }
+
+        let sha256: [u8; 32] = Sha256::digest(bytes).into();
+        Ok(CompiledModule {
+            owner,
+            layer,
+            sha256,
+            inner: module,
+            imports,
+            exports,
+        })
+    }
+}
+
+/// Eagerly validated and compiled WebAssembly module tagged with its owning
+/// pack, load-order layer, and SHA-256 content digest.
+#[derive(Debug, Clone)]
+pub struct CompiledModule {
+    owner: PackId,
+    layer: usize,
+    sha256: [u8; 32],
+    pub(crate) inner: Module,
+    imports: Vec<ImportDecl>,
+    exports: Vec<ExportDecl>,
+}
+
+impl CompiledModule {
+    /// Owning pack identifier.
+    #[must_use]
+    pub const fn owner(&self) -> &PackId {
+        &self.owner
+    }
+
+    /// Load-order layer index of the owning pack.
+    #[must_use]
+    pub const fn layer(&self) -> usize {
+        self.layer
+    }
+
+    /// SHA-256 digest of the raw `.wasm` binary bytes.
+    #[must_use]
+    pub const fn sha256(&self) -> &[u8; 32] {
+        &self.sha256
+    }
+
+    /// Declared imports validated against [`WasmPolicy::allowed_import_modules`].
+    #[must_use]
+    pub fn imports(&self) -> &[ImportDecl] {
+        &self.imports
+    }
+
+    /// Declared exports of this module.
+    #[must_use]
+    pub fn exports(&self) -> &[ExportDecl] {
+        &self.exports
+    }
+
+    /// Whether the module exports an item named `name`.
+    #[must_use]
+    pub fn has_export(&self, name: &str) -> bool {
+        self.exports.iter().any(|e| e.name == name)
+    }
+}
