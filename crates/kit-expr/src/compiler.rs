@@ -641,7 +641,16 @@ impl Compiler<'_> {
         }
         let count = match args[0].kind {
             ExprKind::Int(n) if n >= 0 => {
-                let n_u32 = u32::try_from(n).unwrap_or(u32::MAX);
+                let Ok(n_u32) = u32::try_from(n) else {
+                    return Err(CompileError::new(
+                        args[0].span,
+                        CompileErrorKind::LimitExceeded {
+                            limit: "sum iteration count",
+                            found: usize::try_from(n).unwrap_or(usize::MAX),
+                            max: self.limits.max_loop_iters as usize,
+                        },
+                    ));
+                };
                 if n_u32 > self.limits.max_loop_iters {
                     return Err(CompileError::new(
                         args[0].span,

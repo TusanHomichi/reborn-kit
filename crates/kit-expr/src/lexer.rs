@@ -7,16 +7,21 @@ use kit_diag::Span;
 /// unary `-` in the parser.
 pub(crate) const I64_MIN_MAG: u64 = (i64::MAX as u64) + 1;
 
+/// Maximum byte length of a single identifier token, parameter name, or host
+/// function name.
+pub(crate) const MAX_IDENT_BYTES: usize = 128;
+
 /// Reserved expression keywords that cannot be used as parameter or host names.
 pub(crate) const KEYWORDS: &[&str] = &["true", "false", "if", "else", "let"];
 
 /// Returns `true` iff `name` is a valid non-keyword expression identifier
-/// matching `[a-zA-Z_][a-zA-Z0-9_]*`.
+/// matching `[a-zA-Z_][a-zA-Z0-9_]*` within [`MAX_IDENT_BYTES`].
 pub(crate) fn is_valid_ident(name: &str) -> bool {
     let bytes = name.as_bytes();
-    let Some(&first) = bytes.first() else {
+    if bytes.is_empty() || bytes.len() > MAX_IDENT_BYTES {
         return false;
-    };
+    }
+    let first = bytes[0];
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return false;
     }
@@ -318,6 +323,16 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, CompileError> {
                     i += 1;
                 }
                 let word = &src[start..i];
+                if word.len() > MAX_IDENT_BYTES {
+                    return Err(CompileError::new(
+                        Span { start, end: i },
+                        CompileErrorKind::LimitExceeded {
+                            limit: "identifier byte length",
+                            found: word.len(),
+                            max: MAX_IDENT_BYTES,
+                        },
+                    ));
+                }
                 let kind = match word {
                     "true" => TokKind::True,
                     "false" => TokKind::False,

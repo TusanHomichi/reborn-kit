@@ -39,6 +39,9 @@ where
 /// Edit distance between `a` and `b` (insertions, deletions,
 /// substitutions and adjacent transpositions each cost one) if it is at most
 /// `bound`.
+///
+/// Uses a banded DP window of width `2 * bound + 1`, so runtime is
+/// `O(len * bound)` and auxiliary DP storage is `O(bound)`.
 #[must_use]
 pub fn distance_within(a: &str, b: &str, bound: usize) -> Option<usize> {
     let a: Vec<char> = a.chars().collect();
@@ -46,20 +49,44 @@ pub fn distance_within(a: &str, b: &str, bound: usize) -> Option<usize> {
     if a.len().abs_diff(b.len()) > bound {
         return None;
     }
-    let width = b.len() + 1;
-    let mut before: Vec<usize> = vec![0; width];
-    let mut prev: Vec<usize> = (0..width).collect();
-    let mut row = vec![0; width];
+    let inf = bound.saturating_add(1);
+    let band_len = bound.saturating_mul(2).saturating_add(1);
+    let get = |band: &[usize], r: usize, c: usize| -> usize {
+        if c + bound < r {
+            return inf;
+        }
+        let idx = c + bound - r;
+        band.get(idx).copied().unwrap_or(inf)
+    };
+
+    let mut before = vec![inf; band_len];
+    let mut prev = vec![inf; band_len];
+    for c in 0..=bound.min(b.len()) {
+        prev[bound + c] = c;
+    }
+    let mut row = vec![inf; band_len];
+
     for i in 0..a.len() {
-        row[0] = i + 1;
-        let mut row_min = row[0];
-        for j in 0..b.len() {
-            let cost = usize::from(a[i] != b[j]);
-            let mut d = (prev[j] + cost).min(prev[j + 1] + 1).min(row[j] + 1);
-            if i > 0 && j > 0 && a[i] == b[j - 1] && a[i - 1] == b[j] {
-                d = d.min(before[j - 1] + 1);
-            }
-            row[j + 1] = d;
+        let r = i + 1;
+        row.fill(inf);
+        let c_min = r.saturating_sub(bound);
+        let c_max = r.saturating_add(bound).min(b.len());
+        let mut row_min = inf;
+        for c in c_min..=c_max {
+            let d = if c == 0 {
+                r
+            } else {
+                let cost = usize::from(a[i] != b[c - 1]);
+                let mut d = get(&prev, i, c - 1)
+                    .saturating_add(cost)
+                    .min(get(&prev, i, c).saturating_add(1))
+                    .min(get(&row, r, c - 1).saturating_add(1));
+                if i > 0 && c >= 2 && a[i] == b[c - 2] && a[i - 1] == b[c - 1] {
+                    d = d.min(get(&before, i - 1, c - 2).saturating_add(1));
+                }
+                d
+            };
+            row[c + bound - r] = d;
             row_min = row_min.min(d);
         }
         if row_min > bound {
@@ -68,7 +95,7 @@ pub fn distance_within(a: &str, b: &str, bound: usize) -> Option<usize> {
         std::mem::swap(&mut before, &mut prev);
         std::mem::swap(&mut prev, &mut row);
     }
-    let d = prev[b.len()];
+    let d = get(&prev, a.len(), b.len());
     (d <= bound).then_some(d)
 }
 
@@ -174,5 +201,12 @@ mod tests {
         assert_eq!(distance_within("kitten", "sitting", 2), None);
         assert_eq!(distance_within("", "abc", 3), Some(3));
         assert_eq!(distance_within("fats", "fast", 1), Some(1));
+        assert_eq!(distance_within("abcdef", "abcdfe", 1), Some(1));
+        assert_eq!(distance_within("abc", "abc", 0), Some(0));
+        assert_eq!(distance_within("abc", "abd", 0), None);
+        // Long near-identical identifiers stay O(len * bound) and complete immediately.
+        let long_a = format!("{}a", "x".repeat(8188));
+        let long_b = format!("{}b", "x".repeat(8188));
+        assert_eq!(distance_within(&long_a, &long_b, MAX_EDITS), Some(1));
     }
 }

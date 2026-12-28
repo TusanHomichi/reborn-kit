@@ -6,40 +6,100 @@ use crate::error::{CompileError, CompileErrorKind, EvalError};
 use crate::ty::{HostRegistry, Signature, Val, ValTy};
 use crate::vm::{EvalBudget, HostEnv, eval_with_host_validated, validate_inputs};
 use kit_diag::Span;
+use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-
-/// Rejects explicit `null` when a field is present while still allowing the
-/// field to be omitted via `#[serde(default)]`.
-fn deserialize_some_string<'de, D>(de: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    String::deserialize(de).map(Some)
-}
+use std::fmt;
 
 /// Data wire representation of one rule in an ordered decision table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Deserializes strictly from a JSON object (rejecting positional arrays,
+/// unknown fields, duplicate fields, and explicit `null` for `id`/`when`) to
+/// match [`crate::rule_entry_schema`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleEntry {
     /// Optional rule identifier for diagnostics and tracing.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_some_string"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// Higher priority evaluates earlier; equal priority keeps declaration order.
     #[serde(default)]
     pub priority: i32,
     /// Boolean predicate expression; when omitted, always matches (`true`).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_some_string"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
     /// Result expression evaluated when `when` matches.
     pub value: String,
+}
+
+impl<'de> Deserialize<'de> for RuleEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RuleEntryVisitor;
+
+        impl<'de> Visitor<'de> for RuleEntryVisitor {
+            type Value = RuleEntry;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a rule entry JSON object with required string field `value`")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut id: Option<String> = None;
+                let mut priority: Option<i32> = None;
+                let mut when: Option<String> = None;
+                let mut value: Option<String> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "id" => {
+                            if id.is_some() {
+                                return Err(de::Error::duplicate_field("id"));
+                            }
+                            id = Some(map.next_value::<String>()?);
+                        }
+                        "priority" => {
+                            if priority.is_some() {
+                                return Err(de::Error::duplicate_field("priority"));
+                            }
+                            priority = Some(map.next_value::<i32>()?);
+                        }
+                        "when" => {
+                            if when.is_some() {
+                                return Err(de::Error::duplicate_field("when"));
+                            }
+                            when = Some(map.next_value::<String>()?);
+                        }
+                        "value" => {
+                            if value.is_some() {
+                                return Err(de::Error::duplicate_field("value"));
+                            }
+                            value = Some(map.next_value::<String>()?);
+                        }
+                        other => {
+                            return Err(de::Error::unknown_field(
+                                other,
+                                &["id", "priority", "when", "value"],
+                            ));
+                        }
+                    }
+                }
+
+                let value = value.ok_or_else(|| de::Error::missing_field("value"))?;
+                Ok(RuleEntry {
+                    id,
+                    priority: priority.unwrap_or(0),
+                    when,
+                    value,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(RuleEntryVisitor)
+    }
 }
 
 /// Aggregate mount-time limits bounding a [`CompiledRuleTable`].
@@ -49,7 +109,8 @@ pub struct RuleTableLimits {
     pub max_rules: usize,
     /// Maximum total compiled bytecode instructions retained across all rules.
     pub max_total_instructions: usize,
-    /// Maximum total constant string bytes retained across all rules.
+    /// Maximum total retained string bytes (rule IDs plus expression string
+    /// constants) across all rules.
     pub max_total_string_bytes: usize,
     /// Maximum total lookup-table points retained across all rules.
     pub max_total_table_points: usize,
@@ -95,9 +156,9 @@ pub struct CompiledRuleTable {
 pub struct RuleCompileError {
     /// Index in the caller's input `entries` slice (`0` for table-level limits).
     pub index: usize,
-    /// Optional rule id.
+    /// Optional rule id (omitted if the id itself exceeded storage limits).
     pub id: Option<String>,
-    /// Which field failed (`"when"`, `"value"`, or `"table"`).
+    /// Which field failed (`"id"`, `"when"`, `"value"`, or `"table"`).
     pub field: &'static str,
     /// Located expression compilation error.
     pub error: CompileError,
@@ -153,7 +214,7 @@ impl CompiledRuleTable {
     /// # Errors
     ///
     /// Returns table-wide limit violations or every per-entry compilation error
-    /// found across both `when` and `value`.
+    /// found across `id`, `when`, and `value`.
     pub fn compile_with_limits(
         entries: &[RuleEntry],
         value_signature: &Signature,
@@ -187,6 +248,43 @@ impl CompiledRuleTable {
         let mut total_table_points = 0usize;
 
         for (index, entry) in entries.iter().enumerate() {
+            // Check rule ID size BEFORE cloning it into errors or compiled rules.
+            let id_len = entry.id.as_deref().map_or(0, str::len);
+            if id_len > limits.expr.max_string_bytes {
+                errors.push(RuleCompileError {
+                    index,
+                    id: None,
+                    field: "id",
+                    error: CompileError::new(
+                        Span { start: 0, end: 0 },
+                        CompileErrorKind::LimitExceeded {
+                            limit: "rule id byte length",
+                            found: id_len,
+                            max: limits.expr.max_string_bytes,
+                        },
+                    ),
+                });
+                continue;
+            }
+            let next_str_with_id = total_string_bytes.saturating_add(id_len);
+            if next_str_with_id > limits.max_total_string_bytes {
+                errors.push(RuleCompileError {
+                    index,
+                    id: None,
+                    field: "table",
+                    error: CompileError::new(
+                        Span { start: 0, end: 0 },
+                        CompileErrorKind::LimitExceeded {
+                            limit: "rule table total string bytes",
+                            found: next_str_with_id,
+                            max: limits.max_total_string_bytes,
+                        },
+                    ),
+                });
+                break;
+            }
+            total_string_bytes = next_str_with_id;
+
             let mut rule_ok = true;
             let when = match &entry.when {
                 Some(src) => match compile(src, &cond_sig, hosts, &limits.expr) {

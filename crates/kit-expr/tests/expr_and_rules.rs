@@ -25,107 +25,110 @@ impl HostEnv for SliceRng<'_> {
     }
 }
 
-/// Verifies 16-bit wrapping damage math with 16 deterministic host RNG draws,
-/// wrapping 16-bit multiplies, logical `shr_u16` shifts, signed `i16`
-/// conversion, and clamping.
+/// Verifies 16-bit wrapping arithmetic (including an intermediate product that
+/// overflows `u16::MAX`), 16 deterministic host RNG draws, logical `shr_u16`,
+/// signed `i16` conversion, and clamping on an invented damage-like formula.
 #[test]
 fn wrapping_16bit_formula_with_multi_draw_rng_is_bit_exact() {
     let mut hosts = HostRegistry::new();
-    hosts.register("rng_draw", vec![ValTy::Int], ValTy::Int, 2);
+    hosts.register("roll_die", vec![ValTy::Int], ValTy::Int, 2);
 
     let sig = Signature::new(ValTy::Int)
-        .param("attack", ValTy::Int)
-        .param("defence", ValTy::Int)
-        .param("element_factor", ValTy::Int)
-        .param("bonus", ValTy::Int);
+        .param("might", ValTy::Int)
+        .param("ward", ValTy::Int)
+        .param("affinity", ValTy::Int)
+        .param("surge", ValTy::Int);
 
+    // Invented 16-bit wrapping formula exercising:
+    // - 16 bounded host RNG draws masked to 0..=15
+    // - u16 wrapping multiply that overflows 65535 when inputs are large
+    // - logical 16-bit right shift, signed i16 interpretation, and clamping
     let src = r#"
-        let s = sum(16, rng_draw(7));
-        let t0 = shr_u16(u16(u16(s + 8) * attack), 6);
-        let t1 = u16(u16(t0 + attack) + u16(bonus + bonus));
-        let t2 = shr_u16(u16(t1 * element_factor), 2);
-        let raw = i16(u16(t2 - defence));
-        clamp(raw, 1, 999)
+        let spread = sum(16, roll_die(15));
+        let wrapped = u16(u16(might * might) + u16(spread * 3));
+        let scaled = shr_u16(u16(wrapped + surge), 3);
+        let signed = i16(u16(u16(scaled * affinity) - ward));
+        clamp(signed, 5, 500)
     "#;
 
     let prog = compile(src, &sig, &hosts, &CompileLimits::default()).unwrap();
 
-    // Mean roll (S = 56): attack 18, defence 0, element 2, bonus 0 -> 18.
-    let mut draws_mean = [0u16; 16];
-    for slot in draws_mean.iter_mut().take(8) {
-        *slot = 7;
-    }
-    let mut rng = SliceRng {
-        draws: &draws_mean,
+    // Case 1: might = 300 overflows u16 (300*300 = 90000 -> u16 24464).
+    // 16 draws of 10 -> spread = 160 -> wrapped = u16(24464 + 480) = 24944.
+    // surge = 16 -> scaled = 24960 >> 3 = 3120.
+    // affinity = 1, ward = 2800 -> signed = 320 -> clamp(320, 5, 500) = 320.
+    let draws_mid = [10u16; 16];
+    let mut rng_mid = SliceRng {
+        draws: &draws_mid,
         pos: 0,
     };
-    let dmg = eval_with_host(
+    let res_mid = eval_with_host(
         &prog,
-        &[Val::Int(18), Val::Int(0), Val::Int(2), Val::Int(0)],
-        &mut rng,
+        &[Val::Int(300), Val::Int(2800), Val::Int(1), Val::Int(16)],
+        &mut rng_mid,
         EvalBudget::default(),
     )
     .unwrap();
-    assert_eq!(dmg, Val::Int(18));
-    assert_eq!(rng.pos, 16, "always consumes all 16 RNG draws");
+    assert_eq!(res_mid, Val::Int(320));
+    assert_eq!(rng_mid.pos, 16, "always consumes all 16 RNG draws");
 
-    // Minimum roll (S = 0): attack 14, defence 10, element 2, bonus 0 -> raw -3 -> clamped to 1.
-    let draws_min = [0u16; 16];
-    let mut rng_min = SliceRng {
-        draws: &draws_min,
+    // Case 2: negative signed i16 result clamps to lower bound 5.
+    let draws_zero = [0u16; 16];
+    let mut rng_low = SliceRng {
+        draws: &draws_zero,
         pos: 0,
     };
-    let dmg_min = eval_with_host(
+    let res_low = eval_with_host(
         &prog,
-        &[Val::Int(14), Val::Int(10), Val::Int(2), Val::Int(0)],
-        &mut rng_min,
+        &[Val::Int(10), Val::Int(500), Val::Int(1), Val::Int(0)],
+        &mut rng_low,
         EvalBudget::default(),
     )
     .unwrap();
-    assert_eq!(dmg_min, Val::Int(1));
+    assert_eq!(res_low, Val::Int(5));
 
-    // Maximum roll (S = 112): attack 18, defence 0, element 2, bonus 0 -> 25.
-    let draws_max = [7u16; 16];
-    let mut rng_max = SliceRng {
+    // Case 3: high result clamps to upper bound 500.
+    let draws_max = [15u16; 16];
+    let mut rng_hi = SliceRng {
         draws: &draws_max,
         pos: 0,
     };
-    let dmg_max = eval_with_host(
+    let res_hi = eval_with_host(
         &prog,
-        &[Val::Int(18), Val::Int(0), Val::Int(2), Val::Int(0)],
-        &mut rng_max,
+        &[Val::Int(200), Val::Int(0), Val::Int(2), Val::Int(0)],
+        &mut rng_hi,
         EvalBudget::default(),
     )
     .unwrap();
-    assert_eq!(dmg_max, Val::Int(25));
+    assert_eq!(res_hi, Val::Int(500));
 }
 
-/// Verifies a fixed-point scaled combat formula and piecewise rating-to-speed
-/// interpolation curve via `FormulaCatalog`.
+/// Verifies an invented fixed-point armor mitigation formula and an invented
+/// piecewise rating-to-velocity curve via `FormulaCatalog`.
 #[test]
 fn formula_catalog_runs_scaled_combat_and_curve_formulas_with_clean_diagnostics() {
     let mut catalog = FormulaCatalog::new();
     catalog.register(
-        "battle.physical_damage",
+        "combat.mitigated_hit",
         Signature::new(ValTy::Int)
-            .param("power", ValTy::Int)
-            .param("defense", ValTy::Int),
+            .param("strike", ValTy::Int)
+            .param("armor", ValTy::Int),
         HostRegistry::new(),
     );
     catalog.register(
-        "field.rating_to_speed_milli",
-        Signature::new(ValTy::Int).param("rating", ValTy::Int),
+        "motion.stride_rate",
+        Signature::new(ValTy::Int).param("agility", ValTy::Int),
         HostRegistry::new(),
     );
 
     let mut overrides = BTreeMap::new();
     overrides.insert(
-        "battle.physical_damage".to_owned(),
-        "max(1, ((power * 3) * (256 - min(defense, 255))) >> 8)".to_owned(),
+        "combat.mitigated_hit".to_owned(),
+        "max(2, ((strike * 5) * (128 - min(armor, 120))) >> 7)".to_owned(),
     );
     overrides.insert(
-        "field.rating_to_speed_milli".to_owned(),
-        "lerp_table(rating, 6, 100, 50, 137, 100, 180)".to_owned(),
+        "motion.stride_rate".to_owned(),
+        "lerp_table(agility, 10, 40, 40, 100, 80, 220)".to_owned(),
     );
 
     let compiled = catalog
@@ -133,32 +136,32 @@ fn formula_catalog_runs_scaled_combat_and_curve_formulas_with_clean_diagnostics(
         .unwrap();
     assert_eq!(compiled.len(), 2);
 
-    // Scaled combat formula: power 40, defense 128 -> ((120 * 128) >> 8) = 60.
-    let p_dmg = eval(
-        compiled.get("battle.physical_damage").unwrap(),
-        &[Val::Int(40), Val::Int(128)],
+    // strike = 32, armor = 64 -> ((160 * 64) >> 7) = 80.
+    let hit = eval(
+        compiled.get("combat.mitigated_hit").unwrap(),
+        &[Val::Int(32), Val::Int(64)],
         EvalBudget::default(),
     )
     .unwrap();
-    assert_eq!(p_dmg, Val::Int(60));
+    assert_eq!(hit, Val::Int(80));
 
-    // Piecewise rating interpolation curve.
-    let spd_mid = eval(
-        compiled.get("field.rating_to_speed_milli").unwrap(),
-        &[Val::Int(75)],
+    // agility = 60 -> 100 + (120 * 20) / 40 = 160.
+    let stride = eval(
+        compiled.get("motion.stride_rate").unwrap(),
+        &[Val::Int(60)],
         EvalBudget::default(),
     )
     .unwrap();
-    assert_eq!(spd_mid, Val::Int(158)); // 137 + (43 * 25) / 50 = 137 + 21 = 158
+    assert_eq!(stride, Val::Int(160));
 
     // Unknown slot gives closest-match suggestion.
     let mut bad = BTreeMap::new();
-    bad.insert("battle.physical_damge".to_owned(), "1".to_owned());
+    bad.insert("combat.mitgated_hit".to_owned(), "1".to_owned());
     let errs = catalog
         .compile_overrides(&bad, &CompileLimits::default())
         .unwrap_err();
     assert_eq!(errs.len(), 1);
-    assert!(errs[0].to_string().contains("battle.physical_damage"));
+    assert!(errs[0].to_string().contains("combat.mitigated_hit"));
 }
 
 #[test]
@@ -687,6 +690,7 @@ fn schemas_agree_with_serde_deserialization_including_null_rejection() {
             serde_json::json!({ "priority": i64::from(i32::MAX) + 1, "value": "x" }),
             false,
         ),
+        (serde_json::json!(["r1", 10, "true", "42"]), false),
     ];
     for (payload, expected_ok) in cases {
         assert_eq!(
@@ -704,6 +708,9 @@ fn schemas_agree_with_serde_deserialization_including_null_rejection() {
         { "value": "1" },
         { "id": "a", "priority": -5, "when": "true", "value": "2" }
     ])));
+    let positional_table = serde_json::json!([["r1", 10, "true", "42"]]);
+    assert!(!table_validator.is_valid(&positional_table));
+    assert!(serde_json::from_value::<Vec<RuleEntry>>(positional_table).is_err());
     assert!(!table_validator.is_valid(&serde_json::json!([
         { "when": null, "value": "1" }
     ])));
@@ -724,4 +731,123 @@ fn schemas_agree_with_serde_deserialization_including_null_rejection() {
     assert!(!overrides_validator.is_valid(&serde_json::json!({
         "unknown.slot": "atk"
     })));
+}
+
+#[test]
+fn long_identifiers_are_bounded_and_near_identical_suggestions_stay_fast() {
+    let sig = Signature::new(ValTy::Int);
+
+    // Identifiers longer than 128 bytes are rejected immediately by the lexer.
+    let huge_a = format!("{}a", "x".repeat(8000));
+    let huge_b = format!("{}b", "x".repeat(8000));
+    let src_huge = format!("let {huge_a} = 1; {huge_b}");
+    let err = compile(
+        &src_huge,
+        &sig,
+        &HostRegistry::new(),
+        &CompileLimits::default(),
+    )
+    .expect_err("oversized identifier must fail");
+    assert!(matches!(
+        err.kind,
+        CompileErrorKind::LimitExceeded {
+            limit: "identifier byte length",
+            ..
+        }
+    ));
+
+    // Max-length (128-byte) near-identical identifiers still produce a fast suggestion.
+    let max_a = format!("{}a", "x".repeat(127));
+    let max_b = format!("{}b", "x".repeat(127));
+    let src_max = format!("let {max_a} = 1; {max_b}");
+    let err = compile(
+        &src_max,
+        &sig,
+        &HostRegistry::new(),
+        &CompileLimits::default(),
+    )
+    .expect_err("unknown variable");
+    assert!(matches!(
+        err.kind,
+        CompileErrorKind::UnknownVar {
+            suggestion: Some(ref s),
+            ..
+        } if s == &max_a
+    ));
+}
+
+#[test]
+fn rule_ids_count_against_aggregate_string_storage_limits() {
+    let sig = Signature::new(ValTy::Int);
+
+    // Non-empty rule id rejected when max_total_string_bytes = 0.
+    let entries = vec![RuleEntry {
+        id: Some("rule_id".to_owned()),
+        priority: 0,
+        when: None,
+        value: "1".to_owned(),
+    }];
+    let errs = CompiledRuleTable::compile_with_limits(
+        &entries,
+        &sig,
+        &HostRegistry::new(),
+        &RuleTableLimits {
+            max_total_string_bytes: 0,
+            ..RuleTableLimits::default()
+        },
+    )
+    .expect_err("rule id must count toward max_total_string_bytes");
+    assert_eq!(errs[0].field, "table");
+    assert!(errs[0].id.is_none());
+
+    // Oversized single rule id rejected before cloning.
+    let huge_entries = vec![RuleEntry {
+        id: Some("r".repeat(10_000)),
+        priority: 0,
+        when: None,
+        value: "1".to_owned(),
+    }];
+    let errs = CompiledRuleTable::compile_with_limits(
+        &huge_entries,
+        &sig,
+        &HostRegistry::new(),
+        &RuleTableLimits::default(),
+    )
+    .expect_err("oversized rule id must fail");
+    assert_eq!(errs[0].field, "id");
+    assert!(errs[0].id.is_none());
+}
+
+#[test]
+fn sum_loop_count_enforces_exact_u32_max_boundary_without_truncation() {
+    let sig = Signature::new(ValTy::Int);
+    let max_limits = CompileLimits {
+        max_loop_iters: u32::MAX,
+        ..CompileLimits::default()
+    };
+
+    // Exactly u32::MAX compiles when max_loop_iters == u32::MAX.
+    compile(
+        "sum(4294967295, 1)",
+        &sig,
+        &HostRegistry::new(),
+        &max_limits,
+    )
+    .expect("u32::MAX should compile when limit is u32::MAX");
+
+    // u32::MAX + 1 must be rejected instead of truncating to u32::MAX.
+    let err = compile(
+        "sum(4294967296, 1)",
+        &sig,
+        &HostRegistry::new(),
+        &max_limits,
+    )
+    .expect_err("u32::MAX + 1 must fail");
+    assert!(matches!(
+        err.kind,
+        CompileErrorKind::LimitExceeded {
+            limit: "sum iteration count",
+            ..
+        }
+    ));
 }
