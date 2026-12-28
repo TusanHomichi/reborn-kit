@@ -14,8 +14,8 @@ use crate::loader::{Content, LoadOptions, load, load_checked};
 use crate::manifest::{GameExt, PackId, PackKind};
 use crate::report::{KitPackError, KitPackErrorKind, Report};
 use crate::resolver::{
-    Candidate, InvalidPack, ModEntry, ModInfo, PlanStatus, ResolveInput, ResolvedPlan, Strategy,
-    resolve,
+    Candidate, InvalidPack, ModEntry, ModInfo, PlanStatus, ResolveInput, ResolvedPlan, RowState,
+    Strategy, resolve,
 };
 use crate::source::{ContainerFormat, DirectorySource};
 use kit_diag::SourceMap;
@@ -564,6 +564,20 @@ fn resolve_packs_for_plan<'a, Ext>(
                 if let Some(fixed) = fixed_root
                     && id != fixed
                 {
+                    return None;
+                }
+            } else if kind == PackKind::TotalConversion && !entry.trusted_root {
+                // An untrusted TotalConversion from a mod folder may serve as
+                // root ONLY when the supplied plan explicitly enabled it as a
+                // TotalConversion root (never via a stale plan for a base root
+                // that happened to share its id).
+                let enabled_tc_root = plan.rows.iter().any(|row| {
+                    row.id.as_ref() == Some(id)
+                        && row.kind == Some(PackKind::TotalConversion)
+                        && row.enabled
+                        && row.state == RowState::Root
+                });
+                if !enabled_tc_root {
                     return None;
                 }
             }

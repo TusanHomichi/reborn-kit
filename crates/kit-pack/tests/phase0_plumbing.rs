@@ -543,7 +543,19 @@ fn catalog_rejects_stale_untrusted_root_plans_keeps_tc_candidate_and_preserves_a
     fs::write(tc_dir.join("meta.json"), "{}").unwrap();
 
     // `scan_with_roots` keeps TotalConversion as a disabled candidate (not
-    // promoted to a trusted default root).
+    // promoted to a trusted default root), even when no base/sandbox exists!
+    let tc_only_cat =
+        PackCatalog::<TestExt>::scan_with_roots(&[ScanPath::Pack(tc_dir.clone())], &[], &[]);
+    assert!(!tc_only_cat.found()[0].is_trusted_root());
+    let tc_only_plan = tc_only_cat.plan(&[], None, &[]);
+    assert_eq!(tc_only_plan.status, PlanStatus::Blocked);
+    assert!(
+        tc_only_plan
+            .rows
+            .iter()
+            .any(|r| r.id.as_ref().map(PackId::as_str) == Some("tc") && !r.enabled)
+    );
+
     let cat1 = PackCatalog::<TestExt>::scan_with_roots(
         &[ScanPath::Folder(root_dir.clone())],
         &[ScanPath::Folder(mods_dir.clone())],
@@ -553,9 +565,10 @@ fn catalog_rejects_stale_untrusted_root_plans_keeps_tc_candidate_and_preserves_a
     assert_eq!(plan1.status, PlanStatus::Ready);
     assert_eq!(plan1.load_order, vec![PackId::new("base").unwrap()]);
 
-    // Now remove the trusted `base` root and drop a fake `base` inside `mods/`:
-    // replaying the stale Ready plan from `cat1` against `cat2` MUST fail in
-    // BOTH `load_plan` and `check_plan`!
+    // Now remove the trusted `base` root and drop a fake `base` inside `mods/`
+    // (both as `base` AND as an untrusted `total_conversion` sharing id `base`):
+    // replaying the stale Ready plan from `cat1` MUST fail in BOTH `load_plan`
+    // and `check_plan`!
     fs::remove_dir_all(&base_dir).unwrap();
     let fake_base = mods_dir.join("fake-base");
     fs::create_dir_all(&fake_base).unwrap();
@@ -563,7 +576,7 @@ fn catalog_rejects_stale_untrusted_root_plans_keeps_tc_candidate_and_preserves_a
     fs::write(fake_base.join("meta.json"), "{}").unwrap();
 
     let mut cat2 = PackCatalog::<TestExt>::scan_with_roots(
-        &[ScanPath::Folder(root_dir)],
+        &[ScanPath::Folder(root_dir.clone())],
         &[ScanPath::Folder(mods_dir.clone())],
         &[],
     );
@@ -575,6 +588,43 @@ fn catalog_rejects_stale_untrusted_root_plans_keeps_tc_candidate_and_preserves_a
     assert!(
         cat2.check_plan(&minimal_spec(), &plan1, &LoadOptions::default())
             .is_err()
+    );
+
+    // Replace fake `base` with an untrusted `total_conversion` claiming id `base`:
+    // stale `plan1` (which expected a `Base` root, never enabling a TC) MUST fail!
+    fs::write(
+        fake_base.join("mod.json"),
+        manifest("base", "total_conversion", ""),
+    )
+    .unwrap();
+    let mut cat3 = PackCatalog::<TestExt>::scan_with_roots(
+        &[ScanPath::Folder(root_dir)],
+        &[ScanPath::Folder(mods_dir.clone())],
+        &[],
+    );
+    assert!(cat3.packs_for_plan(&plan1).is_none());
+    assert!(
+        cat3.load_plan(&minimal_spec(), &plan1, &LoadOptions::default())
+            .is_err()
+    );
+    assert!(
+        cat3.check_plan(&minimal_spec(), &plan1, &LoadOptions::default())
+            .is_err()
+    );
+
+    // Explicitly enabling that TC in a fresh plan DOES mount cleanly!
+    let tc_enabled_plan = cat3.plan(
+        &[],
+        None,
+        &[ModEntry {
+            id: PackId::new("base").unwrap(),
+            enabled: true,
+        }],
+    );
+    assert_eq!(tc_enabled_plan.status, PlanStatus::Ready);
+    assert!(
+        cat3.load_plan(&minimal_spec(), &tc_enabled_plan, &LoadOptions::default())
+            .is_ok()
     );
 
     // Container format backed by `MemorySource` still preserves archive PathBuf!

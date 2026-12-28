@@ -84,13 +84,25 @@ pub(super) fn ensure_real_directory(dir: &Path, create: bool) -> Result<bool, St
 
 pub(super) fn with_exclusive_lock<T>(
     paths: &PairedSlotPaths,
-    create_dir: bool,
     f: impl FnOnce() -> Result<T, StateError>,
 ) -> Result<T, StateError> {
-    if create_dir {
-        ensure_real_directory(paths.dir(), true)?;
-    } else if !ensure_real_directory(paths.dir(), false)? {
-        return f();
+    ensure_real_directory(paths.dir(), true)?;
+    let mutex = process_slot_mutex(&paths.lock_path());
+    let _proc = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let _file = open_lock_file_exclusive(paths)?;
+    f()
+}
+
+/// Acquires the exclusive per-slot lock when `paths.dir()` exists; when the
+/// directory is absent, returns `Ok(missing_value)` immediately without
+/// invoking `f` unlocked (avoiding a race against a concurrent first commit).
+pub(super) fn with_exclusive_lock_if_exists<T>(
+    paths: &PairedSlotPaths,
+    missing_value: T,
+    f: impl FnOnce() -> Result<T, StateError>,
+) -> Result<T, StateError> {
+    if !ensure_real_directory(paths.dir(), false)? {
+        return Ok(missing_value);
     }
     let mutex = process_slot_mutex(&paths.lock_path());
     let _proc = mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -100,17 +112,20 @@ pub(super) fn with_exclusive_lock<T>(
 
 /// Runs a read-only probe under a shared OS lock when the lock file exists.
 ///
-/// If the lock file did not exist yet (for example a legacy save predating the
-/// lock file), performs an unlocked read without creating any file on disk and
-/// then rechecks whether a writer created the lock file concurrently; if it
+/// When `paths.dir()` does not exist, returns `Ok(missing_value)` immediately
+/// without invoking `f` unlocked. If the directory exists but the lock file
+/// does not exist yet (for example a legacy save predating the lock file),
+/// performs an unlocked read without creating any file on disk and then
+/// rechecks whether a writer created the lock file concurrently; if it
 /// appeared, retries under the shared OS lock so cross-process writers can
 /// never expose mixed generations.
 pub(super) fn with_shared_lock_readonly<T>(
     paths: &PairedSlotPaths,
+    missing_value: T,
     mut f: impl FnMut() -> Result<T, StateError>,
 ) -> Result<T, StateError> {
     if !ensure_real_directory(paths.dir(), false)? {
-        return f();
+        return Ok(missing_value);
     }
     let mutex = process_slot_mutex(&paths.lock_path());
     let _proc = mutex.lock().unwrap_or_else(|e| e.into_inner());

@@ -241,6 +241,19 @@ fn slot_paths_reject_aliasing_case_collisions_staging_namespaces_and_traversal()
         ),
         Err(StateError::InvalidSlotPaths(_))
     ));
+    // Non-ASCII filenames rejected so Unicode case-folding cannot alias files.
+    assert!(matches!(
+        PairedSlotPaths::custom(
+            tmp.path(),
+            "É.sav",
+            "é.sav",
+            ".a.txn",
+            ".a.lock",
+            ".p.tmp",
+            ".s.tmp",
+        ),
+        Err(StateError::InvalidSlotPaths(_))
+    ));
     // Traversal in stem or extension.
     assert!(matches!(
         PairedSlotPaths::for_slot(tmp.path(), "../escape", "sram"),
@@ -517,4 +530,47 @@ fn cross_process_reader_starting_without_lockfile_never_observes_mixed_generatio
     let final_view = read_paired_readonly(&paths, &limits).unwrap().unwrap();
     assert_eq!(final_view.primary_bytes, b"GEN:60");
     assert_eq!(final_view.sidecar.unwrap().var(&key), 60);
+}
+
+#[test]
+fn missing_directory_operations_return_immediately_and_survive_concurrent_first_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_dir = tmp.path().join("not_yet_created");
+    let paths = Arc::new(PairedSlotPaths::for_slot(&missing_dir, "slot_1", "sram").unwrap());
+    let limits = StateLimits::default();
+
+    // Missing directory returns immediately without creating anything on disk.
+    assert!(read_paired_readonly(&paths, &limits).unwrap().is_none());
+    assert!(!recover_paired(&paths, &limits).unwrap());
+    assert_eq!(
+        erase_paired(&paths, &limits).unwrap(),
+        CommitOutcome::Committed
+    );
+    assert!(!missing_dir.exists());
+
+    // Concurrent first commit creating the directory while readers/recoverers probe.
+    let writer_paths = Arc::clone(&paths);
+    let writer = thread::spawn(move || {
+        let key = StateKey::parse("init:gen").unwrap();
+        for g in 1i64..=30 {
+            let mut st = ModStateFile::empty();
+            st.set_var(&key, g);
+            commit_paired(
+                &writer_paths,
+                format!("GEN:{g}").as_bytes(),
+                Some(&st),
+                &limits,
+            )
+            .unwrap();
+        }
+    });
+    let key = StateKey::parse("init:gen").unwrap();
+    for _ in 0..50 {
+        if let Some(view) = read_paired_readonly(&paths, &limits).unwrap() {
+            let p_str = String::from_utf8(view.primary_bytes).unwrap();
+            let p_gen: i64 = p_str.strip_prefix("GEN:").unwrap().parse().unwrap();
+            assert_eq!(p_gen, view.sidecar.unwrap().var(&key));
+        }
+    }
+    writer.join().unwrap();
 }
