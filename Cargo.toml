@@ -11,6 +11,7 @@ members = [
   "crates/kit-state",
   "crates/kit-test-consumers",
   "crates/kit-tiled",
+  "crates/kit-ui",
   "crates/kit-viewport",
   "crates/kit-wasm",
   "crates/kit-watch",
@@ -40,6 +41,7 @@ kit-script = { path = "crates/kit-script" }
 kit-settings = { path = "crates/kit-settings" }
 kit-state = { path = "crates/kit-state" }
 kit-tiled = { path = "crates/kit-tiled" }
+kit-ui = { path = "crates/kit-ui" }
 kit-viewport = { path = "crates/kit-viewport" }
 kit-wasm = { path = "crates/kit-wasm" }
 kit-watch = { path = "crates/kit-watch" }
@@ -48,6 +50,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11"
 schemars = "1.2"
+unicode-ident = "1"
 # Test-only.
 allocation-counter = "0.8.1"
 jsonschema = { version = "0.61", default-features = false }

@@ -21,8 +21,9 @@ publish = false
 [workspace.dependencies]
 # Bevy supplies the display. Clients can use the audio sources without Bevy.
 bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui"] }
-# Pure hot-reload path filtering from the root workspace.
+# Pure hot-reload path filtering and presentation seams from the root workspace.
 kit-audio = { path = "crates/kit-audio" }
+kit-ui = { path = "../crates/kit-ui" }
 kit-watch = { path = "../crates/kit-watch" }
 # Cross-platform filesystem event watcher for kit-watch-notify (no Bevy dependency).
 notify = "9"
