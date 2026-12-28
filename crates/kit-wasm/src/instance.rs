@@ -7,9 +7,7 @@ use crate::host::{HostLinker, WasmHostState};
 use crate::policy::WasmLimits;
 use kit_pack::manifest::PackId;
 use kit_runtime::CapabilitySet;
-use wasmi::{
-    Engine, Extern, Instance, Store, StoreLimitsBuilder, TrapCode, WasmParams, WasmResults,
-};
+use wasmi::{Engine, Extern, Instance, Store, TrapCode, WasmParams, WasmResults};
 
 /// Successful invocation outcome carrying the return value, exact fuel used,
 /// and number of host calls performed.
@@ -60,14 +58,11 @@ impl<S: 'static> WasmInstance<S> {
             return Err(WasmError::EngineMismatch);
         }
 
-        let store_limits = StoreLimitsBuilder::new()
-            .memory_size(limits.max_memory_bytes)
-            .table_elements(limits.max_table_elements)
-            .instances(1)
-            .memories(1)
-            .tables(1)
-            .trap_on_grow_failure(limits.trap_on_grow_failure)
-            .build();
+        let store_limits = crate::host::KitResourceLimiter {
+            max_memory_bytes: limits.max_memory_bytes,
+            max_table_elements: limits.max_table_elements,
+            trap_on_grow_failure: limits.trap_on_grow_failure,
+        };
 
         let state = WasmHostState {
             store_limits,

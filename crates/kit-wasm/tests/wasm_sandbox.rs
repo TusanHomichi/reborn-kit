@@ -715,3 +715,104 @@ fn enforces_table_limits_value_stack_cumulative_io_host_writes_and_panic_poisoni
         Err(WasmError::InstancePoisoned)
     );
 }
+
+#[test]
+fn passive_element_segments_and_functions_charge_init_fuel() {
+    // 640 passive element entries + 16 functions must charge proportional init fuel.
+    let funcs: String = (0..16).map(|i| format!("(func $f{i})")).collect();
+    let elems: String = (0..640).map(|i| format!("$f{} ", i % 16)).collect();
+    let src = format!(
+        r#"
+        (module
+            (table 1 funcref)
+            {funcs}
+            (elem func {elems})
+        )
+        "#
+    );
+    let wasm = wat_bytes(&src);
+    let engine = WasmEngine::new(WasmPolicy::default()).unwrap();
+    let module = engine.compile(id("elem-heavy"), 1, &wasm).unwrap();
+    // 1 base + 16 funcs + 1 table + (1 + 640/16 = 41) passive elem = 59 fuel.
+    assert!(
+        module.init_fuel() >= 55,
+        "passive element items + functions must charge proportional init fuel, got {}",
+        module.init_fuel()
+    );
+    let linker = HostLinker::<()>::new(&engine);
+    let err = WasmInstance::instantiate(
+        &engine,
+        &module,
+        &linker,
+        CapabilitySet::new(),
+        WasmLimits {
+            instantiation_fuel: 20,
+            ..WasmLimits::default()
+        },
+        (),
+    )
+    .err()
+    .expect("insufficient instantiation fuel for passive elements must fail");
+    assert_eq!(err, WasmError::OutOfFuel { fuel_used: 20 });
+}
+
+#[test]
+fn trap_on_grow_failure_traps_limit_denials_but_preserves_out_of_fuel() {
+    let mem_wasm = wat_bytes(
+        r#"
+        (module
+            (memory (export "memory") 1 2)
+            (func (export "grow") (param $pages i32) (result i32)
+                (memory.grow (local.get $pages))
+            )
+        )
+        "#,
+    );
+    let engine = WasmEngine::new(WasmPolicy::default()).unwrap();
+    let module = engine.compile(id("grow"), 1, &mem_wasm).unwrap();
+    let linker = HostLinker::<()>::new(&engine);
+
+    // 1. Exceeding the module's declared maximum with trap_on_grow_failure = true
+    //    traps with Trap (not returning -1).
+    let mut inst_trap = WasmInstance::instantiate(
+        &engine,
+        &module,
+        &linker,
+        CapabilitySet::new(),
+        WasmLimits {
+            max_memory_bytes: 4 * 65_536,
+            trap_on_grow_failure: true,
+            ..WasmLimits::default()
+        },
+        (),
+    )
+    .unwrap();
+    let err = inst_trap.call::<i32, i32>("grow", 2).unwrap_err();
+    assert!(
+        matches!(err, WasmError::Trap { .. }),
+        "expected Trap, got {err:?}"
+    );
+
+    // 2. Insufficient fuel for `memory.grow` with trap_on_grow_failure = true
+    //    MUST still report OutOfFuel (never masked as GrowthOperationLimited).
+    let mut inst_oof = WasmInstance::instantiate(
+        &engine,
+        &module,
+        &linker,
+        CapabilitySet::new(),
+        WasmLimits {
+            max_memory_bytes: 4 * 65_536,
+            trap_on_grow_failure: true,
+            ..WasmLimits::default()
+        },
+        (),
+    )
+    .unwrap();
+    let oof = inst_oof
+        .call_with_fuel::<i32, i32>("grow", 1, 5)
+        .unwrap_err();
+    assert!(
+        matches!(oof, WasmError::OutOfFuel { fuel_used } if fuel_used <= 5),
+        "expected OutOfFuel, got {oof:?}"
+    );
+}

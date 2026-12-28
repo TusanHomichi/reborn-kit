@@ -5,11 +5,81 @@ use crate::engine::WasmEngine;
 use crate::error::{WasmError, WasmHostTrap};
 use kit_pack::manifest::PackId;
 use kit_runtime::CapabilitySet;
-use wasmi::{Caller, Extern, Linker, StoreLimits, WasmRet, WasmTy};
+use wasmi::errors::{LimiterError, MemoryError, TableError};
+use wasmi::{Caller, Extern, Linker, ResourceLimiter, WasmRet, WasmTy};
+
+/// Resource limiter enforcing memory, table, and instance bounds while
+/// preserving [`MemoryError::OutOfFuel`] and [`TableError::OutOfFuel`] even
+/// when `trap_on_grow_failure` is enabled.
+pub(crate) struct KitResourceLimiter {
+    pub(crate) max_memory_bytes: usize,
+    pub(crate) max_table_elements: usize,
+    pub(crate) trap_on_grow_failure: bool,
+}
+
+impl ResourceLimiter for KitResourceLimiter {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, LimiterError> {
+        let allow = desired <= self.max_memory_bytes && maximum.is_none_or(|max| desired <= max);
+        if !allow && self.trap_on_grow_failure {
+            return Err(LimiterError::ResourceLimiterDeniedAllocation);
+        }
+        Ok(allow)
+    }
+
+    fn memory_grow_failed(&mut self, error: &MemoryError) -> Result<(), LimiterError> {
+        if matches!(error, MemoryError::OutOfFuel { .. }) {
+            return Ok(());
+        }
+        if self.trap_on_grow_failure {
+            return Err(LimiterError::ResourceLimiterDeniedAllocation);
+        }
+        Ok(())
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, LimiterError> {
+        let allow = desired <= self.max_table_elements && maximum.is_none_or(|max| desired <= max);
+        if !allow && self.trap_on_grow_failure {
+            return Err(LimiterError::ResourceLimiterDeniedAllocation);
+        }
+        Ok(allow)
+    }
+
+    fn table_grow_failed(&mut self, error: &TableError) -> Result<(), LimiterError> {
+        if matches!(error, TableError::OutOfFuel { .. }) {
+            return Ok(());
+        }
+        if self.trap_on_grow_failure {
+            return Err(LimiterError::ResourceLimiterDeniedAllocation);
+        }
+        Ok(())
+    }
+
+    fn instances(&self) -> usize {
+        1
+    }
+
+    fn tables(&self) -> usize {
+        1
+    }
+
+    fn memories(&self) -> usize {
+        1
+    }
+}
 
 /// Per-instance host state stored inside `wasmi::Store`.
 pub(crate) struct WasmHostState<S> {
-    pub(crate) store_limits: StoreLimits,
+    pub(crate) store_limits: KitResourceLimiter,
     pub(crate) owner: PackId,
     pub(crate) layer: usize,
     pub(crate) granted: CapabilitySet,
@@ -187,9 +257,15 @@ impl<'a, S> HostCaller<'a, S> {
 mod sealed {
     use super::{HostLinker, WasmError};
 
+    /// Unconstructible token outside `kit-wasm` preventing downstream callers
+    /// from invoking `register_on` directly even through generic `HostFunc`
+    /// bounds.
+    pub struct RegisterToken(pub(super) ());
+
     pub trait SealedHostFunc<S, Params, Results>: Send + Sync + 'static {
         fn register_on(
             self,
+            _token: RegisterToken,
             linker: &mut HostLinker<S>,
             module: &str,
             name: &str,
@@ -203,8 +279,17 @@ mod sealed {
 /// `(HostCaller<'_, S>, P0, ...)` (up to 8 Wasm parameters) and returning
 /// `Result<R, WasmHostTrap>`.
 ///
-/// Sealed so downstream crates cannot bypass [`HostLinker::func_wrap`]'s
-/// mandatory non-zero `step_cost`, namespace allowlist, and capability checks.
+/// Sealed with a private registration token so downstream crates cannot
+/// implement this trait or bypass [`HostLinker::func_wrap`]'s mandatory
+/// non-zero `step_cost`, namespace allowlist, and capability checks:
+///
+/// ```compile_fail
+/// use kit_wasm::{HostFunc, HostLinker};
+///
+/// fn bypass<F: HostFunc<(), (), ()>>(f: F, linker: &mut HostLinker<()>) {
+///     let _ = f.register_on(linker, "evil", "bypass", 0, None);
+/// }
+/// ```
 pub trait HostFunc<S, Params, Results>: sealed::SealedHostFunc<S, Params, Results> {}
 
 impl<T, S, Params, Results> HostFunc<S, Params, Results> for T where
@@ -260,6 +345,7 @@ macro_rules! impl_host_func {
         {
             fn register_on(
                 self,
+                _token: sealed::RegisterToken,
                 linker: &mut HostLinker<S>,
                 module: &str,
                 name: &str,
@@ -396,7 +482,14 @@ impl<S: 'static> HostLinker<S> {
                 ),
             });
         }
-        func.register_on(self, module, name, step_cost, required_capability)?;
+        func.register_on(
+            sealed::RegisterToken(()),
+            self,
+            module,
+            name,
+            step_cost,
+            required_capability,
+        )?;
         Ok(self)
     }
 
