@@ -390,13 +390,22 @@ impl std::error::Error for RegularOpenError {
 pub fn open_regular_nonblocking(path: &Path) -> Result<File, RegularOpenError> {
     #[cfg(unix)]
     {
-        use rustix::fs::{Mode, OFlags, open};
+        use rustix::fs::{FileType, Mode, OFlags, open, stat};
         use rustix::io::Errno;
 
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let fd = open(path, flags, Mode::empty()).map_err(|err| match err {
             Errno::NOENT => RegularOpenError::NotFound,
             Errno::ISDIR => RegularOpenError::NotRegularFile,
+            Errno::NXIO | Errno::OPNOTSUPP => {
+                if let Ok(st) = stat(path)
+                    && FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+                {
+                    RegularOpenError::NotRegularFile
+                } else {
+                    RegularOpenError::Io(io::Error::from(err))
+                }
+            }
             other => RegularOpenError::Io(io::Error::from(other)),
         })?;
         let file = File::from(fd);
@@ -432,8 +441,11 @@ pub fn open_regular_nonblocking(path: &Path) -> Result<File, RegularOpenError> {
 /// beneath `root`. On non-Unix platforms, components are checked sequentially
 /// with `symlink_metadata` (which assumes trusted ancestors during the call).
 pub fn open_regular_under_root(root: &Path, segments: &[&str]) -> Result<File, RegularOpenError> {
-    if segments.is_empty() {
-        return Err(RegularOpenError::NotRegularFile);
+    if segments.is_empty() || !segments.iter().all(|seg| paths::is_single_name(seg)) {
+        return Err(RegularOpenError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid relative path segment",
+        )));
     }
     #[cfg(unix)]
     {
@@ -487,6 +499,17 @@ pub fn open_regular_under_root(root: &Path, segments: &[&str]) -> Result<File, R
             Errno::NOENT => RegularOpenError::NotFound,
             Errno::LOOP => RegularOpenError::Symlink,
             Errno::ISDIR => RegularOpenError::NotRegularFile,
+            Errno::NXIO | Errno::OPNOTSUPP => {
+                if let Ok(st) = statat(&dir_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                    match FileType::from_raw_mode(st.st_mode) {
+                        FileType::Symlink => RegularOpenError::Symlink,
+                        FileType::RegularFile => RegularOpenError::Io(io::Error::from(err)),
+                        _ => RegularOpenError::NotRegularFile,
+                    }
+                } else {
+                    RegularOpenError::Io(io::Error::from(err))
+                }
+            }
             other => RegularOpenError::Io(io::Error::from(other)),
         })?;
         let file = File::from(fd);

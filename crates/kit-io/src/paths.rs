@@ -65,7 +65,7 @@ fn non_empty_path(raw: Option<&OsStr>) -> Option<PathBuf> {
     raw.filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-fn is_single_name(name: &str) -> bool {
+pub(crate) fn is_single_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."

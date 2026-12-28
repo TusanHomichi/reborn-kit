@@ -633,7 +633,11 @@ fn catalog_rejects_stale_untrusted_root_plans_keeps_tc_candidate_and_preserves_a
         fn claims(&self, file_name: &str) -> bool {
             file_name.ends_with(".fakepack")
         }
-        fn open(&self, path: &std::path::Path) -> Result<Box<dyn PackSource>, SourceError> {
+        fn open_file(
+            &self,
+            path: &std::path::Path,
+            _file: fs::File,
+        ) -> Result<Box<dyn PackSource>, SourceError> {
             let mut mem = MemorySource::new(format!("archive:{}", path.display()));
             mem.insert("mod.json", manifest("zipped", "overlay", "").into_bytes());
             Ok(Box::new(mem))
@@ -812,19 +816,10 @@ fn non_regular_files_in_packs_and_mods_never_block_discovery_or_fingerprinting()
 
     struct DummyZipContainer {
         open_file_calls: AtomicUsize,
-        open_path_calls: AtomicUsize,
     }
     impl ContainerFormat for DummyZipContainer {
         fn claims(&self, file_name: &str) -> bool {
             file_name.ends_with(".zip")
-        }
-        fn open(&self, path: &Path) -> Result<Box<dyn PackSource>, SourceError> {
-            self.open_path_calls.fetch_add(1, Ordering::SeqCst);
-            Err(SourceError {
-                source_label: path.display().to_string(),
-                path: None,
-                kind: SourceErrorKind::NotFound,
-            })
         }
         fn open_file(
             &self,
@@ -846,6 +841,8 @@ fn non_regular_files_in_packs_and_mods_never_block_discovery_or_fingerprinting()
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        use std::os::unix::net::UnixListener;
+
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("base");
         let mods = tmp.path().join("mods");
@@ -857,8 +854,9 @@ fn non_regular_files_in_packs_and_mods_never_block_discovery_or_fingerprinting()
         let asset = base.join("assets/sprite.bin");
         fs::write(&asset, b"real-bytes").unwrap();
 
-        // 1. A FIFO in `mods/` whose extension IS claimed by a ContainerFormat
-        //    is rejected as Invalid(NotRegularFile) without calling `open`/`open_file`.
+        // 1. A FIFO and a Unix domain socket in `mods/` whose extensions ARE
+        //    claimed by a ContainerFormat are rejected as Invalid(NotRegularFile)
+        //    without calling `open_file` and without marking the scan incomplete.
         let mod_fifo = mods.join("rogue.zip");
         assert!(
             std::process::Command::new("mkfifo")
@@ -867,7 +865,10 @@ fn non_regular_files_in_packs_and_mods_never_block_discovery_or_fingerprinting()
                 .unwrap()
                 .success()
         );
-        // Also place a valid `.zip` file to verify `open_file` (not `open`) runs.
+        let mod_sock = mods.join("rogue_sock.zip");
+        let _listener = UnixListener::bind(&mod_sock).unwrap();
+
+        // Also place a valid `.zip` file to verify `open_file` runs on it.
         fs::write(mods.join("good.zip"), manifest("good-zip", "overlay", "")).unwrap();
 
         // 2. A folder `mods/fifo-mod/` whose `mod.json` is a FIFO must be routed
@@ -884,7 +885,6 @@ fn non_regular_files_in_packs_and_mods_never_block_discovery_or_fingerprinting()
 
         let zip = DummyZipContainer {
             open_file_calls: AtomicUsize::new(0),
-            open_path_calls: AtomicUsize::new(0),
         };
         let containers: [&dyn ContainerFormat; 1] = [&zip];
         let mut cat = PackCatalog::<TestExt>::scan_with_roots(
@@ -893,26 +893,61 @@ fn non_regular_files_in_packs_and_mods_never_block_discovery_or_fingerprinting()
             &containers,
         );
         assert_eq!(zip.open_file_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(zip.open_path_calls.load(Ordering::SeqCst), 0);
         assert!(
             cat.ignored().is_empty(),
             "FIFO mod.json must not be ignored"
         );
-        assert_eq!(cat.invalid().len(), 2);
+        assert!(
+            cat.incomplete().is_none(),
+            "special files (FIFOs/sockets) are conclusive failures, not incomplete scans"
+        );
+        assert_eq!(cat.invalid().len(), 3);
         assert!(cat.invalid().iter().all(|inv| matches!(
             inv.error.kind.as_ref(),
             KitPackErrorKind::Source(src) if matches!(src.kind, SourceErrorKind::NotRegularFile)
         )));
 
-        // 3. Direct non-blocking safe-open helpers reject FIFOs immediately.
+        // 3. Direct safe-open helpers reject FIFOs, sockets, and unsafe segments immediately.
         assert!(matches!(
             kit_io::open_regular_nonblocking(&mod_fifo),
+            Err(kit_io::RegularOpenError::NotRegularFile)
+        ));
+        assert!(matches!(
+            kit_io::open_regular_nonblocking(&mod_sock),
             Err(kit_io::RegularOpenError::NotRegularFile)
         ));
         assert!(matches!(
             kit_io::open_regular_under_root(&fifo_mod, &["mod.json"]),
             Err(kit_io::RegularOpenError::NotRegularFile)
         ));
+        assert!(matches!(
+            kit_io::open_regular_under_root(&mods, &["rogue_sock.zip"]),
+            Err(kit_io::RegularOpenError::NotRegularFile)
+        ));
+        assert!(matches!(
+            zip.open(&mod_fifo),
+            Err(SourceError {
+                kind: SourceErrorKind::NotRegularFile,
+                ..
+            })
+        ));
+        assert!(matches!(
+            zip.open(&mod_sock),
+            Err(SourceError {
+                kind: SourceErrorKind::NotRegularFile,
+                ..
+            })
+        ));
+        for bad in [&[".."][..], &["."], &["/etc/passwd"], &["a/b"], &[""], &[]] {
+            assert!(
+                matches!(
+                    kit_io::open_regular_under_root(&base, bad),
+                    Err(kit_io::RegularOpenError::Io(ref e))
+                        if e.kind() == std::io::ErrorKind::InvalidInput
+                ),
+                "bad segment {bad:?} must be rejected"
+            );
+        }
 
         // 4. Mount the valid base pack, then swap the regular asset for a FIFO
         //    before fingerprinting: `stack_fingerprint` exercises `open_regular_under_root`

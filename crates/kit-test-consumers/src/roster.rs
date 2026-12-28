@@ -376,24 +376,6 @@ impl ContainerFormat for Playbook {
         file_name.ends_with(".playbook")
     }
 
-    fn open(&self, path: &Path) -> Result<Box<dyn PackSource>, SourceError> {
-        let label = path.display().to_string();
-        let file = kit_io::open_regular_nonblocking(path).map_err(|err| {
-            let kind = match err {
-                kit_io::RegularOpenError::NotFound => SourceErrorKind::NotFound,
-                kit_io::RegularOpenError::Symlink => SourceErrorKind::Symlink,
-                kit_io::RegularOpenError::NotRegularFile => SourceErrorKind::NotRegularFile,
-                kit_io::RegularOpenError::Io(e) => SourceErrorKind::Io(e.kind()),
-            };
-            SourceError {
-                source_label: label.clone(),
-                path: None,
-                kind,
-            }
-        })?;
-        self.open_file(path, file)
-    }
-
     fn open_file(
         &self,
         path: &Path,
