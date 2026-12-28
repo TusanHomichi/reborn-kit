@@ -554,6 +554,7 @@ dependencies = [
  "kit-settings",
  "kit-state",
  "kit-tiled",
+ "kit-ui",
  "kit-viewport",
  "kit-wasm",
  "kit-watch",
@@ -572,6 +573,17 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "kit-ui"
+version = "0.4.0"
+dependencies = [
+ "kit-diag",
+ "kit-pack",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -14,6 +14,7 @@ audio = ["dep:kit-audio", "bevy/bevy_audio"]
 [dependencies]
 bevy.workspace = true
 kit-audio = { workspace = true, optional = true }
+kit-ui.workspace = true
 
 [lints]
 workspace = true
