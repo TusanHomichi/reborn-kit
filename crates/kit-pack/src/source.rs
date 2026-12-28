@@ -6,6 +6,7 @@ use kit_diag::{FileId, JsonNode, SourceMap, SyntaxError};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -104,6 +105,9 @@ pub enum SourceErrorKind {
     Io(std::io::ErrorKind),
     /// A symlink inside a pack (packs must be plain files).
     Symlink,
+    /// A non-regular special file (such as a FIFO, socket, or device node)
+    /// inside a pack.
+    NotRegularFile,
     /// A file name that is not a valid [`RelPath`].
     InvalidPath(RelPathError),
     /// The file is not in the source.
@@ -132,6 +136,9 @@ impl fmt::Display for SourceError {
         match &self.kind {
             SourceErrorKind::Io(kind) => write!(f, ": I/O error ({kind})"),
             SourceErrorKind::Symlink => f.write_str(": symlinks are not allowed in packs"),
+            SourceErrorKind::NotRegularFile => {
+                f.write_str(": non-regular files are not allowed in packs")
+            }
             SourceErrorKind::InvalidPath(e) => write!(f, ": invalid pack path ({e:?})"),
             SourceErrorKind::NotFound => f.write_str(": not found"),
             SourceErrorKind::Container(e) => write!(f, ": container error: {e}"),
@@ -164,12 +171,33 @@ pub trait PackSource: Send + Sync {
 /// Opens consumer-defined pack containers found in a `mods/` directory.
 ///
 /// The seam for archive formats: discovery asks each registered format
-/// whether it claims a plain file, and the format returns a [`PackSource`].
+/// whether it claims a plain file, opens the regular file non-blockingly, and
+/// passes the validated handle to [`Self::open_file`].
 pub trait ContainerFormat: Sync {
     /// Whether this format handles the file named `file_name`.
     fn claims(&self, file_name: &str) -> bool;
-    /// Opens the container at `path`.
-    fn open(&self, path: &Path) -> Result<Box<dyn PackSource>, SourceError>;
+    /// Opens the container using an already-opened regular file handle verified
+    /// by discovery (eliminating TOCTOU swaps to special files between metadata
+    /// checks and open).
+    fn open_file(&self, path: &Path, file: fs::File) -> Result<Box<dyn PackSource>, SourceError>;
+    /// Convenience wrapper that safely opens `path` non-blockingly as a regular
+    /// file and delegates to [`Self::open_file`].
+    fn open(&self, path: &Path) -> Result<Box<dyn PackSource>, SourceError> {
+        let file = kit_io::open_regular_nonblocking(path).map_err(|err| {
+            let kind = match err {
+                kit_io::RegularOpenError::NotFound => SourceErrorKind::NotFound,
+                kit_io::RegularOpenError::Symlink => SourceErrorKind::Symlink,
+                kit_io::RegularOpenError::NotRegularFile => SourceErrorKind::NotRegularFile,
+                kit_io::RegularOpenError::Io(e) => SourceErrorKind::Io(e.kind()),
+            };
+            SourceError {
+                source_label: path.display().to_string(),
+                path: None,
+                kind,
+            }
+        })?;
+        self.open_file(path, file)
+    }
 }
 
 /// A pack stored as a plain directory.
@@ -219,10 +247,12 @@ impl DirectorySource {
             }
             if kind.is_dir() {
                 self.walk(&entry.path(), &rel, out)?;
-            } else {
+            } else if kind.is_file() {
                 let path = RelPath::parse(&rel)
                     .map_err(|e| self.error(Some(rel.clone()), SourceErrorKind::InvalidPath(e)))?;
                 out.push(path);
+            } else {
+                return Err(self.error(Some(rel), SourceErrorKind::NotRegularFile));
             }
         }
         Ok(())
@@ -246,22 +276,20 @@ impl PackSource for DirectorySource {
     }
 
     fn read(&self, path: &RelPath) -> Result<Vec<u8>, SourceError> {
-        let full = path
-            .segments()
-            .fold(self.root.clone(), |acc, s| acc.join(s));
-        let meta = fs::symlink_metadata(&full).map_err(|e| {
-            let kind = if e.kind() == std::io::ErrorKind::NotFound {
-                SourceErrorKind::NotFound
-            } else {
-                SourceErrorKind::Io(e.kind())
+        let segments: Vec<&str> = path.segments().collect();
+        let mut file = kit_io::open_regular_under_root(&self.root, &segments).map_err(|err| {
+            let kind = match err {
+                kit_io::RegularOpenError::NotFound => SourceErrorKind::NotFound,
+                kit_io::RegularOpenError::Symlink => SourceErrorKind::Symlink,
+                kit_io::RegularOpenError::NotRegularFile => SourceErrorKind::NotRegularFile,
+                kit_io::RegularOpenError::Io(e) => SourceErrorKind::Io(e.kind()),
             };
             self.error(Some(path.to_string()), kind)
         })?;
-        if meta.file_type().is_symlink() {
-            return Err(self.error(Some(path.to_string()), SourceErrorKind::Symlink));
-        }
-        fs::read(&full)
-            .map_err(|e| self.error(Some(path.to_string()), SourceErrorKind::Io(e.kind())))
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| self.error(Some(path.to_string()), SourceErrorKind::Io(e.kind())))?;
+        Ok(bytes)
     }
 }
 
@@ -408,7 +436,41 @@ mod tests {
                 .expect("symlink");
             let err = src.list().expect_err("symlink");
             assert!(matches!(err.kind, SourceErrorKind::Symlink));
+            // Also reject reading through a symlinked parent directory.
+            std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("dir_link"))
+                .expect("dir symlink");
+            let rel = RelPath::parse("dir_link/x.json").expect("valid");
+            let err = src.read(&rel).expect_err("symlinked parent");
+            assert!(matches!(err.kind, SourceErrorKind::Symlink));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_source_rejects_fifos_in_list_and_read_without_blocking() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().expect("tempdir");
+            fs::create_dir_all(dir.path().join("assets")).expect("mkdir");
+            let fifo = dir.path().join("assets/pipe.bin");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo must succeed");
+
+            let src = DirectorySource::new(dir.path());
+            let list_err = src.list().expect_err("list must reject FIFO");
+            assert!(matches!(list_err.kind, SourceErrorKind::NotRegularFile));
+            assert_eq!(list_err.path.as_deref(), Some("assets/pipe.bin"));
+
+            let rel = RelPath::parse("assets/pipe.bin").expect("valid");
+            let read_err = src.read(&rel).expect_err("read must reject FIFO");
+            assert!(matches!(read_err.kind, SourceErrorKind::NotRegularFile));
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("FIFO unit test must complete promptly without blocking");
     }
 
     #[test]

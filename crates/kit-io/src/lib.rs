@@ -349,6 +349,256 @@ pub fn check_regular_or_missing(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Why opening a plain regular file failed via [`open_regular_nonblocking`] or
+/// [`open_regular_under_root`].
+#[derive(Debug)]
+pub enum RegularOpenError {
+    /// The file (or a parent component) does not exist.
+    NotFound,
+    /// A symlink was encountered where symlinks are forbidden.
+    Symlink,
+    /// The entry exists but is not a plain regular file (e.g. FIFO, socket,
+    /// device node, or directory).
+    NotRegularFile,
+    /// Any other operating-system I/O error.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for RegularOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("file not found"),
+            Self::Symlink => f.write_str("symlink is not allowed"),
+            Self::NotRegularFile => f.write_str("path is not a regular file"),
+            Self::Io(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RegularOpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+/// Opens an existing plain regular file for reading without blocking on FIFOs
+/// or other special files. Follows symlinks to a regular target (suitable for
+/// top-level caller-selected files such as archive containers in `mods/`).
+pub fn open_regular_nonblocking(path: &Path) -> Result<File, RegularOpenError> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{FileType, Mode, OFlags, open, stat};
+        use rustix::io::Errno;
+
+        // Pre-validate with `stat` before calling `open` so known special files
+        // (such as device nodes with open-time side effects, FIFOs, or sockets)
+        // are rejected without ever opening them; re-check the opened fd below
+        // to close replacement races.
+        let pre = stat(path).map_err(|err| match err {
+            Errno::NOENT => RegularOpenError::NotFound,
+            other => RegularOpenError::Io(io::Error::from(other)),
+        })?;
+        if FileType::from_raw_mode(pre.st_mode) != FileType::RegularFile {
+            return Err(RegularOpenError::NotRegularFile);
+        }
+
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = open(path, flags, Mode::empty()).map_err(|err| match err {
+            Errno::NOENT => RegularOpenError::NotFound,
+            Errno::ISDIR => RegularOpenError::NotRegularFile,
+            Errno::NXIO | Errno::OPNOTSUPP => {
+                if let Ok(st) = stat(path)
+                    && FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+                {
+                    RegularOpenError::NotRegularFile
+                } else {
+                    RegularOpenError::Io(io::Error::from(err))
+                }
+            }
+            other => RegularOpenError::Io(io::Error::from(other)),
+        })?;
+        let file = File::from(fd);
+        let meta = file.metadata().map_err(RegularOpenError::Io)?;
+        if !meta.file_type().is_file() {
+            return Err(RegularOpenError::NotRegularFile);
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::metadata(path).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                RegularOpenError::NotFound
+            } else {
+                RegularOpenError::Io(e)
+            }
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(RegularOpenError::NotRegularFile);
+        }
+        let file = File::open(path).map_err(RegularOpenError::Io)?;
+        let opened = file.metadata().map_err(RegularOpenError::Io)?;
+        if !opened.file_type().is_file() {
+            return Err(RegularOpenError::NotRegularFile);
+        }
+        Ok(file)
+    }
+}
+
+/// Opens a plain regular file located at relative `segments` beneath `root`,
+/// rejecting symlinks on any relative segment (intermediate directory or leaf)
+/// and rejecting non-regular special files (FIFOs, sockets, device nodes,
+/// directories) without blocking.
+///
+/// On Unix, traversal uses descriptor-relative `openat(..., O_NOFOLLOW)` from
+/// an open handle on `root`, eliminating intermediate ancestor-swap races
+/// beneath `root`. On non-Unix platforms, components are checked sequentially
+/// with `symlink_metadata` (which assumes trusted ancestors during the call).
+pub fn open_regular_under_root(root: &Path, segments: &[&str]) -> Result<File, RegularOpenError> {
+    if segments.is_empty() || !segments.iter().all(|seg| paths::is_single_name(seg)) {
+        return Err(RegularOpenError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid relative path segment",
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
+        use rustix::io::Errno;
+
+        let mut dir_fd = open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| match err {
+            Errno::NOENT => RegularOpenError::NotFound,
+            Errno::NOTDIR => RegularOpenError::NotRegularFile,
+            other => RegularOpenError::Io(io::Error::from(other)),
+        })?;
+
+        let (parents, leaf_slice) = segments.split_at(segments.len() - 1);
+        let leaf = leaf_slice[0];
+
+        for &seg in parents {
+            let next = openat(
+                &dir_fd,
+                seg,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            );
+            match next {
+                Ok(fd) => dir_fd = fd,
+                Err(Errno::NOENT) => return Err(RegularOpenError::NotFound),
+                Err(Errno::LOOP) => return Err(RegularOpenError::Symlink),
+                Err(Errno::NOTDIR) => {
+                    if let Ok(st) = statat(&dir_fd, seg, AtFlags::SYMLINK_NOFOLLOW)
+                        && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
+                    {
+                        return Err(RegularOpenError::Symlink);
+                    }
+                    return Err(RegularOpenError::NotRegularFile);
+                }
+                Err(other) => return Err(RegularOpenError::Io(io::Error::from(other))),
+            }
+        }
+
+        // Pre-validate the leaf with `statat(..., SYMLINK_NOFOLLOW)` before
+        // calling `openat` so known symlinks and special files (including
+        // device nodes with open-time side effects) are never opened; re-check
+        // the opened descriptor below against replacement races.
+        let pre = statat(&dir_fd, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|err| match err {
+            Errno::NOENT => RegularOpenError::NotFound,
+            other => RegularOpenError::Io(io::Error::from(other)),
+        })?;
+        match FileType::from_raw_mode(pre.st_mode) {
+            FileType::RegularFile => {}
+            FileType::Symlink => return Err(RegularOpenError::Symlink),
+            _ => return Err(RegularOpenError::NotRegularFile),
+        }
+
+        let fd = openat(
+            &dir_fd,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| match err {
+            Errno::NOENT => RegularOpenError::NotFound,
+            Errno::LOOP => RegularOpenError::Symlink,
+            Errno::ISDIR => RegularOpenError::NotRegularFile,
+            Errno::NXIO | Errno::OPNOTSUPP => {
+                if let Ok(st) = statat(&dir_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                    match FileType::from_raw_mode(st.st_mode) {
+                        FileType::Symlink => RegularOpenError::Symlink,
+                        FileType::RegularFile => RegularOpenError::Io(io::Error::from(err)),
+                        _ => RegularOpenError::NotRegularFile,
+                    }
+                } else {
+                    RegularOpenError::Io(io::Error::from(err))
+                }
+            }
+            other => RegularOpenError::Io(io::Error::from(other)),
+        })?;
+        let file = File::from(fd);
+        let meta = file.metadata().map_err(RegularOpenError::Io)?;
+        if !meta.file_type().is_file() {
+            return Err(RegularOpenError::NotRegularFile);
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut full = root.to_path_buf();
+        for (idx, seg) in segments.iter().enumerate() {
+            full.push(seg);
+            let meta = fs::symlink_metadata(&full).map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    RegularOpenError::NotFound
+                } else {
+                    RegularOpenError::Io(e)
+                }
+            })?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return Err(RegularOpenError::Symlink);
+            }
+            if idx + 1 == segments.len() {
+                if !ft.is_file() {
+                    return Err(RegularOpenError::NotRegularFile);
+                }
+            } else if !ft.is_dir() {
+                return Err(RegularOpenError::NotRegularFile);
+            }
+        }
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT prevents following a leaf symlink
+            // swapped in after `symlink_metadata`.
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&full)
+                .map_err(RegularOpenError::Io)?
+        };
+        #[cfg(not(windows))]
+        let file = File::open(&full).map_err(RegularOpenError::Io)?;
+        let opened = file.metadata().map_err(RegularOpenError::Io)?.file_type();
+        if opened.is_symlink() {
+            return Err(RegularOpenError::Symlink);
+        }
+        if !opened.is_file() {
+            return Err(RegularOpenError::NotRegularFile);
+        }
+        Ok(file)
+    }
+}
+
 /// Opens an existing plain regular file for reading without following symlinks
 /// and without blocking on FIFOs/special files.
 pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {

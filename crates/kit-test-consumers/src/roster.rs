@@ -376,14 +376,22 @@ impl ContainerFormat for Playbook {
         file_name.ends_with(".playbook")
     }
 
-    fn open(&self, path: &Path) -> Result<Box<dyn PackSource>, SourceError> {
+    fn open_file(
+        &self,
+        path: &Path,
+        mut file: std::fs::File,
+    ) -> Result<Box<dyn PackSource>, SourceError> {
+        use std::io::Read;
+
         let label = path.display().to_string();
         let error = |kind| SourceError {
             source_label: label.clone(),
             path: None,
             kind,
         };
-        let bytes = std::fs::read(path).map_err(|e| error(SourceErrorKind::Io(e.kind())))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| error(SourceErrorKind::Io(e.kind())))?;
         read_playbook(&label, &bytes)
             .map(|s| Box::new(s) as Box<dyn PackSource>)
             .map_err(|e| error(SourceErrorKind::Container(Arc::new(e))))

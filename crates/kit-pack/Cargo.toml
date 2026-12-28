@@ -15,6 +15,7 @@ testkit = []
 
 [dependencies]
 kit-diag.workspace = true
+kit-io.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }

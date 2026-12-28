@@ -465,6 +465,7 @@ dependencies = [
  "allocation-counter",
  "jsonschema",
  "kit-diag",
+ "kit-io",
  "kit-pack",
  "proptest",
  "schemars",
