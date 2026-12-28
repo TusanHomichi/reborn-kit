@@ -28,6 +28,9 @@ pub struct ScriptBudget {
     /// Maximum bytecode, expression, and host-call steps permitted for this
     /// coroutine in one tick.
     pub max_steps_per_tick: u32,
+    /// Maximum cumulative steps permitted across one or more ticks for a single
+    /// `EvalExpr` evaluation when paused by a shared scheduler budget.
+    pub max_expr_steps: u32,
     /// Maximum operand stack height permitted.
     pub max_stack: usize,
     /// Maximum nested subroutine calls permitted (`0` forbids all `Call`
@@ -42,6 +45,7 @@ impl Default for ScriptBudget {
     fn default() -> Self {
         Self {
             max_steps_per_tick: 4096,
+            max_expr_steps: 4096,
             max_stack: 128,
             max_call_depth: 32,
             max_string_bytes: 4096,
@@ -273,10 +277,11 @@ struct Frame {
 #[derive(Debug)]
 pub struct ScriptVm<HostOp> {
     program: Arc<ScriptProgram<HostOp>>,
+    exprs: Vec<Arc<kit_expr::Program>>,
     pc: usize,
     frames: Vec<Frame>,
     stack: Vec<ScriptVal>,
-    pending_expr: Option<(usize, ExprRunner)>,
+    pending_expr: Option<ExprRunner>,
     state: VmState,
 }
 
@@ -291,9 +296,11 @@ impl<HostOp> ScriptVm<HostOp> {
         limits: &ScriptLimits,
     ) -> Result<Self, ScriptError> {
         program.validate(limits).map_err(ScriptError::Validation)?;
+        let exprs = program.exprs.iter().cloned().map(Arc::new).collect();
         let locals = vec![ScriptVal::Unit; usize::from(program.local_count)];
         Ok(Self {
             program,
+            exprs,
             pc: 0,
             frames: vec![Frame {
                 return_pc: 0,
@@ -502,32 +509,31 @@ impl<HostOp> ScriptVm<HostOp> {
 
     fn step_pending_expr(
         &mut self,
-        program: &ScriptProgram<HostOp>,
         ctx: &ExecContext<'_>,
         host: &mut dyn ScriptHost<HostOp>,
         budget: ScriptBudget,
         shared_remaining: u32,
         steps: &mut u32,
     ) -> Result<Option<VmYield>, ScriptError> {
-        let Some((expr_index, mut runner)) = self.pending_expr.take() else {
+        let Some(mut runner) = self.pending_expr.take() else {
             return Ok(None);
         };
+        // Recheck result-stack capacity BEFORE resuming so tightening
+        // `budget.max_stack` between ticks faults cleanly without running
+        // stateful expression host calls.
+        if self.stack.len() >= budget.max_stack {
+            return Err(ScriptError::StackOverflow { pc: self.pc });
+        }
         let per_tick_rem = budget.max_steps_per_tick.saturating_sub(*steps);
         let shared_rem = shared_remaining.saturating_sub(*steps);
         let expr_budget = EvalBudget {
-            max_steps: budget.max_steps_per_tick,
+            max_steps: budget.max_expr_steps,
             max_stack: budget.max_stack,
             max_string_bytes: budget.max_string_bytes,
         };
         let mut fallback = NoHost;
         let expr_host: &mut dyn HostEnv = host.expr_host_opt(ctx).unwrap_or(&mut fallback);
-        match runner.step(
-            &program.exprs[expr_index],
-            expr_host,
-            expr_budget,
-            per_tick_rem,
-            shared_rem,
-        ) {
+        match runner.step(expr_host, expr_budget, per_tick_rem, shared_rem) {
             ExprStep::Done(val, used) => {
                 *steps = steps.saturating_add(used);
                 self.push(ScriptVal::from_expr_val(val), budget)?;
@@ -536,7 +542,7 @@ impl<HostOp> ScriptVm<HostOp> {
             }
             ExprStep::Deferred(used) => {
                 *steps = steps.saturating_add(used);
-                self.pending_expr = Some((expr_index, runner));
+                self.pending_expr = Some(runner);
                 Ok(Some(VmYield::Deferred))
             }
             ExprStep::Err(error, used) => {
@@ -557,7 +563,7 @@ impl<HostOp> ScriptVm<HostOp> {
         let program = Arc::clone(&self.program);
         loop {
             if let Some(yielded) =
-                self.step_pending_expr(&program, ctx, host, budget, shared_remaining, steps)?
+                self.step_pending_expr(ctx, host, budget, shared_remaining, steps)?
             {
                 return Ok(yielded);
             }
@@ -700,21 +706,17 @@ impl<HostOp> ScriptVm<HostOp> {
                     }
                     let idx = *expr_index as usize;
                     let expr_budget = EvalBudget {
-                        max_steps: budget.max_steps_per_tick,
+                        max_steps: budget.max_expr_steps,
                         max_stack: budget.max_stack,
                         max_string_bytes: budget.max_string_bytes,
                     };
-                    let runner = ExprRunner::new(&program.exprs[idx], &expr_args, expr_budget)
-                        .map_err(|error| ScriptError::ExprError { pc: self.pc, error })?;
-                    self.pending_expr = Some((idx, runner));
-                    if let Some(yielded) = self.step_pending_expr(
-                        &program,
-                        ctx,
-                        host,
-                        budget,
-                        shared_remaining,
-                        steps,
-                    )? {
+                    let runner =
+                        ExprRunner::new(Arc::clone(&self.exprs[idx]), &expr_args, expr_budget)
+                            .map_err(|error| ScriptError::ExprError { pc: self.pc, error })?;
+                    self.pending_expr = Some(runner);
+                    if let Some(yielded) =
+                        self.step_pending_expr(ctx, host, budget, shared_remaining, steps)?
+                    {
                         return Ok(yielded);
                     }
                 }

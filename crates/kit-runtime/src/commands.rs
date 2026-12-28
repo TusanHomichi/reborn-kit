@@ -119,6 +119,11 @@ pub enum CommandError {
         /// Full key string.
         key: String,
     },
+    /// Active event dispatch exceeded `RuntimeBudget::max_commands_per_event`.
+    EventLimitExceeded {
+        /// Configured per-event command limit.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for CommandError {
@@ -138,6 +143,9 @@ impl fmt::Display for CommandError {
                     f,
                     "pack `{pack}` cannot write foreign state key `{key}` owned by `{owner}`"
                 )
+            }
+            Self::EventLimitExceeded { limit } => {
+                write!(f, "event dispatch exceeded limit of {limit} commands")
             }
         }
     }

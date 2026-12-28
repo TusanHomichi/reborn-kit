@@ -1,5 +1,7 @@
 //! Deterministic per-event execution budgets and unwind-safe reentrancy guards.
 
+use crate::commands::{CapabilitySet, CommandBuffer, CommandError, CommandPolicy};
+use kit_pack::manifest::PackId;
 use std::fmt;
 
 /// Deterministic bounds for one event dispatch cycle.
@@ -37,6 +39,11 @@ pub enum RuntimeBudgetError {
         /// Configured maximum depth.
         limit: usize,
     },
+    /// Event dispatch queued more commands than `max_commands_per_event`.
+    TooManyCommands {
+        /// Configured maximum commands per event.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for RuntimeBudgetError {
@@ -47,6 +54,9 @@ impl fmt::Display for RuntimeBudgetError {
             }
             Self::ReentryLimitExceeded { limit } => {
                 write!(f, "event reentrancy exceeded depth limit of {limit}")
+            }
+            Self::TooManyCommands { limit } => {
+                write!(f, "event dispatch exceeded limit of {limit} commands")
             }
         }
     }
@@ -74,6 +84,7 @@ pub struct DispatchScope<'a> {
     depth: &'a mut usize,
     budget: RuntimeBudget,
     hooks_used: usize,
+    commands_used: usize,
 }
 
 impl DispatchScope<'_> {
@@ -87,6 +98,12 @@ impl DispatchScope<'_> {
     #[must_use]
     pub const fn hooks_used(&self) -> usize {
         self.hooks_used
+    }
+
+    /// Number of commands charged so far in this event scope.
+    #[must_use]
+    pub const fn commands_used(&self) -> usize {
+        self.commands_used
     }
 
     /// Charges one hook handler execution against
@@ -104,6 +121,54 @@ impl DispatchScope<'_> {
             });
         }
         self.hooks_used = next;
+        Ok(())
+    }
+
+    /// Charges one queued command against
+    /// [`RuntimeBudget::max_commands_per_event`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeBudgetError::TooManyCommands`] when the limit would be
+    /// exceeded.
+    pub fn record_command(&mut self) -> Result<(), RuntimeBudgetError> {
+        let next = self.commands_used.saturating_add(1);
+        if next > self.budget.max_commands_per_event {
+            return Err(RuntimeBudgetError::TooManyCommands {
+                limit: self.budget.max_commands_per_event,
+            });
+        }
+        self.commands_used = next;
+        Ok(())
+    }
+
+    /// Pushes `command` into `buffer` while enforcing
+    /// [`RuntimeBudget::max_commands_per_event`] for this event scope.
+    ///
+    /// If `buffer.push` rejects the command (e.g. missing capability or foreign
+    /// namespace), the per-event command counter is not incremented.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError::EventLimitExceeded`] if this event scope has
+    /// already queued `max_commands_per_event` commands, or any [`CommandError`]
+    /// produced by [`CommandBuffer::push`].
+    pub fn push_command<C: CommandPolicy>(
+        &mut self,
+        buffer: &mut CommandBuffer<C>,
+        layer: usize,
+        pack: &PackId,
+        granted: &CapabilitySet,
+        command: C,
+    ) -> Result<(), CommandError> {
+        let next = self.commands_used.saturating_add(1);
+        if next > self.budget.max_commands_per_event {
+            return Err(CommandError::EventLimitExceeded {
+                limit: self.budget.max_commands_per_event,
+            });
+        }
+        buffer.push(layer, pack, granted, command)?;
+        self.commands_used = next;
         Ok(())
     }
 
@@ -139,6 +204,7 @@ fn enter_depth<T>(
         depth: guard.depth,
         budget,
         hooks_used: 0,
+        commands_used: 0,
     };
     Ok(f(&mut scope))
 }

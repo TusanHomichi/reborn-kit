@@ -565,6 +565,8 @@ fn static_validator_enforces_all_embedded_expr_limits_independently() {
     )));
 
     // 3. Aggregate embedded expression instructions > max_total_expr_instructions.
+    // `1 + 2 + 3 + 4` compiles to 7 instructions; limit 8 allows 1 copy but
+    // rejects 2 copies (14 > 8), distinguishing aggregate from per-expression checks.
     let math_expr = compile(
         "1 + 2 + 3 + 4",
         &Signature::new(ValTy::Int),
@@ -572,13 +574,19 @@ fn static_validator_enforces_all_embedded_expr_limits_independently() {
         &CompileLimits::default(),
     )
     .unwrap();
+    assert_eq!(math_expr.instruction_count(), 7);
+    let instr_limits = ScriptLimits {
+        max_total_expr_instructions: 8,
+        ..ScriptLimits::default()
+    };
+    let prog_one_math = ScriptProgram::<DemoOp>::new(0, vec![math_expr.clone()], vec![Instr::Halt]);
+    prog_one_math
+        .validate(&instr_limits)
+        .expect("single 7-instruction expression must fit under aggregate limit 8");
     let prog_instrs =
         ScriptProgram::<DemoOp>::new(0, vec![math_expr.clone(), math_expr], vec![Instr::Halt]);
     let errs = prog_instrs
-        .validate(&ScriptLimits {
-            max_total_expr_instructions: 4,
-            ..ScriptLimits::default()
-        })
+        .validate(&instr_limits)
         .expect_err("aggregate expression instructions must be enforced");
     assert!(errs.iter().any(|e| matches!(
         e,
@@ -589,6 +597,8 @@ fn static_validator_enforces_all_embedded_expr_limits_independently() {
     )));
 
     // 4. Aggregate embedded lookup-table points > max_total_expr_table_points.
+    // `lookup(x, 0, 10, 5, 20, 10, 30)` has 3 points; limit 4 allows 1 copy
+    // but rejects 2 copies (6 > 4).
     let tbl_expr = compile(
         "lookup(x, 0, 10, 5, 20, 10, 30)",
         &Signature::new(ValTy::Int).param("x", ValTy::Int),
@@ -596,13 +606,18 @@ fn static_validator_enforces_all_embedded_expr_limits_independently() {
         &CompileLimits::default(),
     )
     .unwrap();
+    let tbl_limits = ScriptLimits {
+        max_total_expr_table_points: 4,
+        ..ScriptLimits::default()
+    };
+    let prog_one_tbl = ScriptProgram::<DemoOp>::new(0, vec![tbl_expr.clone()], vec![Instr::Halt]);
+    prog_one_tbl
+        .validate(&tbl_limits)
+        .expect("single 3-point table must fit under aggregate limit 4");
     let prog_tbl =
         ScriptProgram::<DemoOp>::new(0, vec![tbl_expr.clone(), tbl_expr], vec![Instr::Halt]);
     let errs = prog_tbl
-        .validate(&ScriptLimits {
-            max_total_expr_table_points: 4,
-            ..ScriptLimits::default()
-        })
+        .validate(&tbl_limits)
         .expect_err("aggregate expression table points must be enforced");
     assert!(errs.iter().any(|e| matches!(
         e,
@@ -650,4 +665,178 @@ fn static_validator_rejects_bad_jumps_locals_zero_cost_and_expr_arity() {
         errs[3],
         ScriptValidateError::ZeroHostStepCost { .. }
     ));
+}
+
+#[test]
+fn deferred_expr_separates_per_tick_limit_from_lifetime_and_rechecks_stack() {
+    // 1. `1 + 2 + 3` takes 5 expression steps. With max_steps_per_tick = 4,
+    //    default max_expr_steps = 4096, and shared budget = 2, no single tick
+    //    exceeds 4 steps so it must complete cleanly across ticks.
+    let expr = compile(
+        "1 + 2 + 3",
+        &Signature::new(ValTy::Int),
+        &HostRegistry::new(),
+        &CompileLimits::default(),
+    )
+    .unwrap();
+    let prog = Arc::new(ScriptProgram::<DemoOp>::new(
+        0,
+        vec![expr],
+        vec![
+            Instr::EvalExpr {
+                expr_index: 0,
+                arg_count: 0,
+            },
+            Instr::Return,
+        ],
+    ));
+    let mut sched = ScriptScheduler::new(SchedulerLimits::default());
+    let c = sched
+        .spawn(1, PackId::new("mod-a").unwrap(), Arc::clone(&prog))
+        .unwrap();
+    let mut host = DemoHost::default();
+    let budget = SchedulerBudget {
+        max_total_steps_per_tick: 2,
+        coroutine: ScriptBudget {
+            max_steps_per_tick: 4,
+            ..ScriptBudget::default()
+        },
+    };
+    let mut completed = None;
+    for _ in 0..8 {
+        let rep = sched.tick_all(&mut host, budget);
+        assert!(rep.faulted.is_empty(), "must not fault: {:?}", rep.faulted);
+        if let Some((_, _, val)) = rep.completed.first() {
+            completed = Some(val.clone());
+            break;
+        }
+    }
+    assert_eq!(completed, Some(ScriptVal::Int(6)));
+
+    // 2. When cumulative `max_expr_steps = 4` is tighter than the 5-step
+    //    expression, it must still fault even with shared budget = 2.
+    let mut sched_cap = ScriptScheduler::new(SchedulerLimits::default());
+    let _ = sched_cap
+        .spawn(1, PackId::new("mod-a").unwrap(), Arc::clone(&prog))
+        .unwrap();
+    let tight_expr = SchedulerBudget {
+        max_total_steps_per_tick: 2,
+        coroutine: ScriptBudget {
+            max_steps_per_tick: 4,
+            max_expr_steps: 4,
+            ..ScriptBudget::default()
+        },
+    };
+    let mut saw_budget_fault = false;
+    for _ in 0..8 {
+        let rep = sched_cap.tick_all(&mut host, tight_expr);
+        if let Some((_, _, err)) = rep.faulted.first() {
+            assert!(matches!(
+                err,
+                ScriptError::ExprError {
+                    error: EvalError::BudgetExhausted { limit: 4 },
+                    ..
+                }
+            ));
+            saw_budget_fault = true;
+            break;
+        }
+    }
+    assert!(
+        saw_budget_fault,
+        "cumulative max_expr_steps must be enforced"
+    );
+
+    // 3. Tightening `max_stack` between ticks before resuming a deferred
+    //    expression containing a host call must fail with StackOverflow BEFORE
+    //    invoking the stateful host call.
+    struct TickDrawHost {
+        draws: usize,
+    }
+    impl HostEnv for TickDrawHost {
+        fn call(&mut self, _index: usize, _args: &[Val]) -> Result<Val, String> {
+            self.draws += 1;
+            Ok(Val::Int(10))
+        }
+    }
+    struct WrappedTickHost {
+        expr: TickDrawHost,
+    }
+    impl ScriptHost<DemoOp> for WrappedTickHost {
+        fn exec(
+            &mut self,
+            _ctx: &ExecContext<'_>,
+            _op: &DemoOp,
+            _args: &[ScriptVal],
+        ) -> Result<HostStep, String> {
+            Ok(HostStep::Return(ScriptVal::Unit))
+        }
+        fn expr_host_opt(&mut self, _ctx: &ExecContext<'_>) -> Option<&mut dyn HostEnv> {
+            Some(&mut self.expr)
+        }
+    }
+
+    let mut reg = HostRegistry::new();
+    reg.register("tick_draw", vec![], ValTy::Int, 1);
+    let host_expr = compile(
+        "1 + tick_draw()",
+        &Signature::new(ValTy::Int),
+        &reg,
+        &CompileLimits::default(),
+    )
+    .unwrap();
+    let host_prog = Arc::new(ScriptProgram::<DemoOp>::new(
+        0,
+        vec![host_expr],
+        vec![
+            Instr::Push(ScriptVal::Int(99)), // keeps 1 item on script stack
+            Instr::EvalExpr {
+                expr_index: 0,
+                arg_count: 0,
+            },
+            Instr::Return,
+        ],
+    ));
+    let mut sched_stack = ScriptScheduler::new(SchedulerLimits::default());
+    let _ = sched_stack
+        .spawn(1, PackId::new("mod-a").unwrap(), host_prog)
+        .unwrap();
+    let mut stateful_host = WrappedTickHost {
+        expr: TickDrawHost { draws: 0 },
+    };
+    // Tick 1: Push(99) [1 step], EvalExpr [1 step] -> PushInt(1) [1 step] ->
+    // shared budget 3 runs out right BEFORE `tick_draw()`!
+    let rep1 = sched_stack.tick_all(
+        &mut stateful_host,
+        SchedulerBudget {
+            max_total_steps_per_tick: 3,
+            coroutine: ScriptBudget::default(),
+        },
+    );
+    assert!(rep1.faulted.is_empty());
+    assert_eq!(rep1.deferred.len(), 1);
+    assert_eq!(stateful_host.expr.draws, 0);
+
+    // Tick 2: tighten max_stack to 1 (script stack already holds `99`), so
+    // resuming must fail with StackOverflow before calling `tick_draw()`.
+    let rep2 = sched_stack.tick_all(
+        &mut stateful_host,
+        SchedulerBudget {
+            max_total_steps_per_tick: 10,
+            coroutine: ScriptBudget {
+                max_stack: 1,
+                ..ScriptBudget::default()
+            },
+        },
+    );
+    assert_eq!(rep2.faulted.len(), 1);
+    assert!(matches!(
+        rep2.faulted[0].2,
+        ScriptError::StackOverflow { pc: 1 }
+    ));
+    assert_eq!(
+        stateful_host.expr.draws, 0,
+        "host call must not execute when tightened script stack cannot hold result"
+    );
+    let _ = c;
 }

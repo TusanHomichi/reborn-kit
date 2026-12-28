@@ -21,17 +21,19 @@ pub enum ExprStep {
     Err(EvalError, u32),
 }
 
-/// Resumable, deterministic VM execution state for one [`Program`].
+/// Resumable, deterministic VM execution state bound to one [`Program`].
 ///
 /// Allows embedding schedulers (such as `kit-script`) to pause an expression
 /// cleanly when a shared per-tick step budget runs out and resume it on the
 /// next tick from the exact instruction without re-executing earlier host calls.
 #[derive(Debug, Clone)]
 pub struct ExprRunner {
+    program: Arc<Program>,
     pc: usize,
     slots: Vec<OwnedVmVal>,
     stack: Vec<OwnedVmVal>,
     total_steps: u32,
+    finished: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -83,35 +85,47 @@ impl OwnedVmVal {
 
 impl ExprRunner {
     /// Validates `inputs` against `program` and `budget` and constructs a
-    /// ready-to-step runner at instruction 0.
+    /// ready-to-step runner bound to `program` at instruction 0.
     ///
     /// # Errors
     ///
     /// [`EvalError`] on input count, type, or string-length violations.
-    pub fn new(program: &Program, inputs: &[Val], budget: EvalBudget) -> Result<Self, EvalError> {
+    pub fn new(
+        program: Arc<Program>,
+        inputs: &[Val],
+        budget: EvalBudget,
+    ) -> Result<Self, EvalError> {
         validate_inputs(&program.signature.params, inputs, budget)?;
         let mut slots = Vec::with_capacity(program.slot_count);
         slots.extend(inputs.iter().map(OwnedVmVal::from_val));
         slots.resize(program.slot_count, OwnedVmVal::Int(0));
         Ok(Self {
+            program,
             pc: 0,
             slots,
             stack: Vec::with_capacity(16),
             total_steps: 0,
+            finished: false,
         })
     }
 
-    /// Advances execution until completion, error, per-expression
+    /// Advances execution until completion, error, cumulative expression
     /// `budget.max_steps` exhaustion, `per_tick_limit` exhaustion, or
     /// `shared_remaining` deferral.
+    ///
+    /// Stepping a runner after it has already returned [`ExprStep::Done`] or
+    /// [`ExprStep::Err`] returns [`EvalError::AlreadyFinished`] with 0 steps.
     pub fn step(
         &mut self,
-        program: &Program,
         host: &mut dyn HostEnv,
         budget: EvalBudget,
         per_tick_limit: u32,
         shared_remaining: u32,
     ) -> ExprStep {
+        if self.finished {
+            return ExprStep::Err(EvalError::AlreadyFinished, 0);
+        }
+        let program = Arc::clone(&self.program);
         let mut used = 0u32;
 
         while self.pc < program.code.len() {
@@ -137,6 +151,7 @@ impl ExprRunner {
             };
 
             let Some(instr_cost) = instr_cost else {
+                self.finished = true;
                 return ExprStep::Err(
                     EvalError::BudgetExhausted {
                         limit: budget.max_steps,
@@ -146,6 +161,7 @@ impl ExprRunner {
             };
             let next_total = self.total_steps.checked_add(instr_cost);
             if next_total.is_none_or(|n| n > budget.max_steps) {
+                self.finished = true;
                 return ExprStep::Err(
                     EvalError::BudgetExhausted {
                         limit: budget.max_steps,
@@ -155,9 +171,10 @@ impl ExprRunner {
             }
             let next_tick = used.checked_add(instr_cost);
             if next_tick.is_none_or(|n| n > per_tick_limit) {
+                self.finished = true;
                 return ExprStep::Err(
                     EvalError::BudgetExhausted {
-                        limit: budget.max_steps,
+                        limit: per_tick_limit,
                     },
                     used,
                 );
@@ -354,10 +371,12 @@ impl ExprRunner {
             };
 
             if let Err(err) = step_res {
+                self.finished = true;
                 return ExprStep::Err(err, used);
             }
         }
 
+        self.finished = true;
         let result = self
             .stack
             .pop()

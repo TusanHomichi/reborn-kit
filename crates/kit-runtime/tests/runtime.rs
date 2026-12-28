@@ -346,17 +346,87 @@ fn command_buffer_and_unwind_safe_dispatch_tracker_enforce_all_limits() {
         "depth must unwind cleanly to 0 after caught panic"
     );
 
-    // Subsequent normal nested dispatch & hook charging work cleanly.
+    // Subsequent normal nested dispatch, hook charging, and per-event command
+    // limits work cleanly even when the CommandBuffer has greater capacity.
     let res = tracker
-        .enter(budget, |s1| {
-            s1.record_hook().unwrap();
-            s1.record_hook().unwrap();
-            assert_eq!(
-                s1.record_hook(),
-                Err(RuntimeBudgetError::TooManyHooks { limit: 2 })
-            );
-            s1.enter_nested(|s2| s2.enter_nested(|_| ()))
-        })
+        .enter(
+            RuntimeBudget {
+                max_hooks_per_event: 2,
+                max_reentry_depth: 2,
+                max_commands_per_event: 2,
+            },
+            |s1| {
+                s1.record_hook().unwrap();
+                s1.record_hook().unwrap();
+                assert_eq!(
+                    s1.record_hook(),
+                    Err(RuntimeBudgetError::TooManyHooks { limit: 2 })
+                );
+
+                let mut big_buf = CommandBuffer::new(100);
+                // Rejected command must not consume per-event command budget.
+                assert!(matches!(
+                    s1.push_command(
+                        &mut big_buf,
+                        1,
+                        &pack,
+                        &granted,
+                        DemoCmd::SetFlag {
+                            key: "other-mod:nope".to_owned(),
+                            val: true,
+                        },
+                    ),
+                    Err(CommandError::ForeignNamespace { .. })
+                ));
+                assert_eq!(s1.commands_used(), 0);
+
+                // Two valid commands succeed; the third hits max_commands_per_event
+                // even though big_buf has capacity 100.
+                s1.push_command(
+                    &mut big_buf,
+                    1,
+                    &pack,
+                    &granted,
+                    DemoCmd::SetFlag {
+                        key: "hero-mod:one".to_owned(),
+                        val: true,
+                    },
+                )
+                .unwrap();
+                s1.push_command(
+                    &mut big_buf,
+                    1,
+                    &pack,
+                    &granted,
+                    DemoCmd::SetFlag {
+                        key: "hero-mod:two".to_owned(),
+                        val: false,
+                    },
+                )
+                .unwrap();
+                assert_eq!(s1.commands_used(), 2);
+                assert_eq!(
+                    s1.push_command(
+                        &mut big_buf,
+                        1,
+                        &pack,
+                        &granted,
+                        DemoCmd::SetFlag {
+                            key: "hero-mod:three".to_owned(),
+                            val: true,
+                        },
+                    ),
+                    Err(CommandError::EventLimitExceeded { limit: 2 })
+                );
+                assert_eq!(
+                    s1.record_command(),
+                    Err(RuntimeBudgetError::TooManyCommands { limit: 2 })
+                );
+                assert_eq!(big_buf.len(), 2);
+
+                s1.enter_nested(|s2| s2.enter_nested(|_| ()))
+            },
+        )
         .unwrap()
         .unwrap();
     assert_eq!(
