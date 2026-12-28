@@ -1,0 +1,91 @@
+{
+  "conary": "note v1",
+  "change": "2hf8757sf7d7xpnfnmxc9hbg5r",
+  "repo": {
+    "owner": "TusanHomichi",
+    "name": "reborn-kit"
+  },
+  "pr": 59,
+  "url": "https://github.com/TusanHomichi/reborn-kit/pull/59",
+  "summary": "kit-ui: add presentation modding seams, unified mod CLI, and Bevy adapter",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "3bca968987286246e2d871d0f5ae8f2f206608fe609eadf2649a7139fb3b32cb",
+    "before": "f1606c362363866cf29b98d550d5bee40c2910cc",
+    "after": "9cab2d66aa093009ba1ad849e207bdab0025e52a",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1798461570000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "attest / attest",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52295792474/job/161733088474"
+    },
+    {
+      "kind": "ci",
+      "check": "rust-shell",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52295792474/job/161730265590"
+    },
+    {
+      "kind": "ci",
+      "check": "rust-root",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52295792474/job/161730265460"
+    },
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52295792474/job/161730146669"
+    },
+    {
+      "kind": "ci",
+      "check": "links",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52295792474/job/161730146194"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52295791713/job/161730143530"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#59)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52295791713"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#59)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52295791713"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#59)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52295791713"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#59)",
+      "result": "pass",
+      "source": "https://github.com/TusanHomichi/reborn-kit/actions/runs/52295791713"
+    }
+  ]
+}
