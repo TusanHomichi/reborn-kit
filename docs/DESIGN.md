@@ -9,6 +9,7 @@ the map and the reasons.
 | Crate | Owns | Depends on |
 |---|---|---|
 | `kit-diag` | Spanned JSON (duplicate members rejected, one leading byte-order mark dropped), JSON Pointers, located diagnostics, closest-match hints, strict and lenient decoding | serde, serde_json |
+| `kit-expr` | Deterministic, bounded integer/boolean/string expression engine, `FormulaCatalog` override slots, priority-ordered `CompiledRuleTable`, Draft 2020-12 rule schemas | `kit-diag`, serde, serde_json |
 | `kit-io` | Private directories and complete files published without replacement | rustix on Unix |
 | `kit-oracle` | Host interfaces, input replay, RGB24 checks and frame receipts | serde, schemars, sha2 |
 | `kit-pack` | The patch engine, pack manifests, sources and discovery, the content spec, the loader, shorthand codecs, the resolver, save isolation, the shareability guard | `kit-diag`, semver |
@@ -17,7 +18,7 @@ the map and the reasons.
 | `kit-tiled` | Tiled 1.10 constants, custom property lookups, and bounded tile-layer data decoding | serde, serde_json |
 | `kit-viewport` | Uniform fit scaling, pixel-aspect sizing and camera-axis clamping | none |
 | `kit-watch` | Hot-reload path and path-list filtering with root-relative prefix stripping | none |
-| `kit-test-consumers` | Three differently shaped games written against public API only (never shipped) | `kit-diag`, `kit-pack`, `kit-settings` and, in tests, `kit-io`, `kit-oracle`, `kit-state`, `kit-tiled`, `kit-viewport`, `kit-watch` |
+| `kit-test-consumers` | Three differently shaped games written against public API only (never shipped) | `kit-diag`, `kit-pack`, `kit-settings` and, in tests, `kit-expr`, `kit-io`, `kit-oracle`, `kit-state`, `kit-tiled`, `kit-viewport`, `kit-watch` |
 
 Nothing in a kit crate names a game. A game supplies a type model
 (`PackSpec`), a placement (`ContentSpec`), a manifest extension

@@ -17,6 +17,8 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+jsonschema.workspace = true
+kit-expr.workspace = true
 kit-io.workspace = true
 kit-oracle.workspace = true
 kit-state.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "kit-expr"
+description = "Deterministic, bounded expression, formula, and rule-table engine for game-agnostic moddable rules."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kit-diag.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true
