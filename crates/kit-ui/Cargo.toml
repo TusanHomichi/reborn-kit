@@ -14,6 +14,7 @@ kit-pack.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+unicode-ident.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

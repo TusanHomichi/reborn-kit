@@ -489,11 +489,13 @@ fn wgsl_shader_validation_rejects_escapes_and_falls_back_fail_closed() {
         }
     )));
 
-    // Truncated / bodyless / unbalanced shaders cannot activate (P2 #3 & R2 #1).
+    // Truncated / bodyless / missing-return-type / unbalanced shaders cannot activate (P2 #3, R2 #1, R3 #1).
     for malformed in [
         "@fragment fn fs_main(",
         "@fragment fn fs_main() fn helper() {}",
         "@fragment fn fs_main() -> fn helper() {}",
+        "@fragment fn fs_main() -> @location(0) {}",
+        "@fragment fn fs_main() -> 123 {}",
     ] {
         assert!(
             !reg.apply_override(
@@ -508,6 +510,23 @@ fn wgsl_shader_validation_rejects_escapes_and_falls_back_fail_closed() {
         assert_eq!(reg.resolve("post.crt").unwrap().wgsl, builtin);
         assert!(reg.resolve("post.crt").unwrap().used_fallback);
     }
+
+    // Unicode XID identifiers (e.g. combining accent `cafe\u{0301}`) match Naga's lexer (R3 P3).
+    let unicode_spec = ShaderSlotSpec {
+        slot_id: "post.unicode".to_owned(),
+        stage: ShaderStage::FragmentPostProcess,
+        fragment_entry: "cafe\u{0301}".to_owned(),
+        vertex_entry: None,
+        builtin_wgsl:
+            "@fragment fn cafe\u{0301}() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"
+                .to_owned(),
+    };
+    validate_wgsl_source(
+        "@fragment fn cafe\u{0301}() -> @location(0) vec4<f32> { return vec4<f32>(0.5); }",
+        &unicode_spec,
+        &ShaderLimits::default(),
+    )
+    .expect("Unicode XID entry point must be accepted");
 
     // Backend compile failure on a statically accepted override reverts fail-closed (P2 #3).
     assert!(

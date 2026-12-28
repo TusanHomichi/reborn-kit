@@ -270,8 +270,12 @@ enum WgslToken<'a> {
     Punct(char),
 }
 
-fn is_wgsl_ident_char(ch: char) -> bool {
-    ch == '_' || ch.is_alphanumeric()
+fn is_wgsl_ident_start(ch: char) -> bool {
+    ch == '_' || unicode_ident::is_xid_start(ch)
+}
+
+fn is_wgsl_ident_continue(ch: char) -> bool {
+    ch == '_' || unicode_ident::is_xid_continue(ch)
 }
 
 /// Tokenizes comment-stripped WGSL source using exact WGSL Section 4.1
@@ -306,10 +310,10 @@ fn tokenize_wgsl(stripped: &str) -> Vec<WgslToken<'_>> {
                 }
                 tokens.push(WgslToken::Number(&stripped[idx..end]));
             }
-            c if is_wgsl_ident_char(c) => {
+            c if is_wgsl_ident_start(c) => {
                 let mut end = idx + c.len_utf8();
                 while let Some(&(next_idx, next_ch)) = iter.peek() {
-                    if is_wgsl_ident_char(next_ch) {
+                    if is_wgsl_ident_continue(next_ch) {
                         end = next_idx + next_ch.len_utf8();
                         iter.next();
                     } else {
@@ -480,28 +484,60 @@ fn has_complete_staged_entry_fn(tokens: &[WgslToken<'_>], stage_attr: &str, fn_n
                 && tokens.get(sig_cur + 1) == Some(&WgslToken::RAngle)
             {
                 sig_cur += 2;
-                let mut ret_tokens = 0usize;
-                while sig_cur < tokens.len() {
-                    match tokens[sig_cur] {
-                        WgslToken::LBrace if ret_tokens > 0 => {
-                            if skip_balanced(tokens, sig_cur, WgslToken::LBrace, WgslToken::RBrace)
-                                .is_some()
-                            {
-                                return true;
-                            }
+                // Consume zero or more return attributes (`@location(0)`, `@builtin(...)`, etc.).
+                while sig_cur < tokens.len() && tokens[sig_cur] == WgslToken::At {
+                    sig_cur += 1;
+                    if !matches!(tokens.get(sig_cur), Some(WgslToken::Ident(_))) {
+                        sig_cur = tokens.len();
+                        break;
+                    }
+                    sig_cur += 1;
+                    if tokens.get(sig_cur) == Some(&WgslToken::LParen) {
+                        let Some(after_args) =
+                            skip_balanced(tokens, sig_cur, WgslToken::LParen, WgslToken::RParen)
+                        else {
                             return false;
-                        }
-                        WgslToken::LBrace
-                        | WgslToken::RBrace
-                        | WgslToken::Punct(';')
-                        | WgslToken::Ident(
-                            "fn" | "var" | "struct" | "const" | "override" | "alias" | "enable"
-                            | "diagnostic" | "requires",
-                        ) => break,
-                        _ => {
-                            ret_tokens += 1;
-                            sig_cur += 1;
-                        }
+                        };
+                        sig_cur = after_args;
+                    }
+                }
+                // Require an actual return type identifier (not a keyword or literal),
+                // optionally followed by balanced template arguments `<...>`, then `{`.
+                if let Some(WgslToken::Ident(ty_name)) = tokens.get(sig_cur)
+                    && !matches!(
+                        *ty_name,
+                        "fn" | "var"
+                            | "struct"
+                            | "const"
+                            | "override"
+                            | "alias"
+                            | "enable"
+                            | "diagnostic"
+                            | "requires"
+                            | "let"
+                            | "return"
+                            | "if"
+                            | "else"
+                            | "for"
+                            | "while"
+                            | "loop"
+                            | "switch"
+                    )
+                {
+                    sig_cur += 1;
+                    if tokens.get(sig_cur) == Some(&WgslToken::LAngle) {
+                        let Some(after_ty_args) =
+                            skip_balanced(tokens, sig_cur, WgslToken::LAngle, WgslToken::RAngle)
+                        else {
+                            return false;
+                        };
+                        sig_cur = after_ty_args;
+                    }
+                    if tokens.get(sig_cur) == Some(&WgslToken::LBrace)
+                        && skip_balanced(tokens, sig_cur, WgslToken::LBrace, WgslToken::RBrace)
+                            .is_some()
+                    {
+                        return true;
                     }
                 }
             }
