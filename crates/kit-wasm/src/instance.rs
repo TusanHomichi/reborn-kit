@@ -1,5 +1,5 @@
-//! Instantiated sandboxed WASM modules with fuel accounting, `StoreLimits`,
-//! and fail-closed trap poisoning.
+//! Instantiated sandboxed WASM modules with fuel accounting, a custom
+//! `ResourceLimiter`, and fail-closed trap poisoning.
 
 use crate::engine::{CompiledModule, WasmEngine};
 use crate::error::{WasmError, WasmHostTrap};
@@ -22,7 +22,7 @@ pub struct CallOutcome<T> {
 }
 
 /// Live sandboxed instance of a [`CompiledModule`] backed by a dedicated
-/// `wasmi::Store` with fuel metering and `StoreLimits`.
+/// `wasmi::Store` with fuel metering and a custom `ResourceLimiter`.
 ///
 /// Any runtime trap or fuel exhaustion poisons the instance so partially
 /// mutated guest linear memory or globals cannot affect subsequent calls.

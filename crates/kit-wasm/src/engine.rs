@@ -6,16 +6,32 @@ use crate::policy::{WasmPolicy, is_wasi_namespace};
 use kit_pack::manifest::PackId;
 use sha2::{Digest, Sha256};
 use wasmi::{CompilationMode, Config, EnforcedLimits, Engine, Module};
-use wasmparser::{ElementItems, Parser, Payload, Validator, WasmFeatures};
+use wasmparser::{
+    CompositeInnerType, ElementItems, Parser, Payload, TypeRef, Validator, WasmFeatures,
+};
 
 const WASM_BINARY_MAGIC: &[u8; 4] = b"\0asm";
 
 /// Fuel charged per initial 64 KiB linear-memory page declared by a module.
 const INIT_FUEL_PER_MEMORY_PAGE: u64 = 16;
-/// Byte granularity for charging active data-segment initialization fuel.
+/// Byte granularity for charging active/passive data segments and import/export names.
 const INIT_FUEL_BYTES_PER_UNIT: u64 = 64;
-/// Element granularity for charging table and active element-segment fuel.
+/// Element granularity for charging table and element-segment fuel.
 const INIT_FUEL_ELEMS_PER_UNIT: u64 = 16;
+
+// Mirror `wasmi::EnforcedLimits::strict()` inside our pre-scan so modules
+// violating strict compiler bounds are rejected BEFORE `wasmi::Module::new`
+// allocates any entries in the shared engine's append-only code map.
+const STRICT_MAX_GLOBALS: usize = 1_000;
+const STRICT_MAX_FUNCTIONS: usize = 10_000;
+const STRICT_MAX_TABLES: usize = 100;
+const STRICT_MAX_MEMORIES: usize = 1;
+const STRICT_MAX_ELEMENT_SEGMENTS: usize = 1_000;
+const STRICT_MAX_DATA_SEGMENTS: usize = 1_000;
+const STRICT_MAX_PARAMS: usize = 32;
+const STRICT_MAX_RESULTS: usize = 32;
+const STRICT_MIN_AVG_BYTES_THRESHOLD: u64 = 1_000;
+const STRICT_MIN_AVG_BYTES_PER_FN: u64 = 40;
 
 /// One import declared by a [`CompiledModule`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,19 +195,51 @@ fn strict_wasm_features(allow_floats: bool) -> WasmFeatures {
 }
 
 /// Validates policy rules (import allowlist, import/export count limits,
-/// `allow_start_fn`) and computes deterministic instantiation fuel covering
-/// functions, linear memory allocation, table allocation, globals, and both
-/// active and passive data/element segments before `wasmi::Module::new` runs.
+/// `allow_start_fn`, and every `wasmi::EnforcedLimits::strict()` bound) and
+/// computes deterministic instantiation fuel covering functions, import/export
+/// name allocations, linear memory allocation, table allocation, globals, and
+/// data/element segments before `wasmi::Module::new` runs.
 fn prescan_module(bytes: &[u8], policy: &WasmPolicy) -> Result<PreScan, WasmError> {
     let mut init_fuel = 1u64;
     let mut imports = Vec::new();
     let mut exports = Vec::new();
+    let mut total_globals = 0usize;
+    let mut total_functions = 0usize;
+    let mut total_tables = 0usize;
+    let mut total_memories = 0usize;
+    let mut defined_functions = 0u64;
+    let mut code_body_bytes = 0u64;
 
     for payload in Parser::new(0).parse_all(bytes) {
         let payload = payload.map_err(|err| WasmError::InvalidModule {
             message: err.to_string(),
         })?;
         match payload {
+            Payload::TypeSection(reader) => {
+                for rec_group in reader {
+                    let rec_group = rec_group.map_err(|err| WasmError::InvalidModule {
+                        message: err.to_string(),
+                    })?;
+                    for sub_ty in rec_group.into_types() {
+                        if let CompositeInnerType::Func(func_ty) = sub_ty.composite_type.inner {
+                            if func_ty.params().len() > STRICT_MAX_PARAMS {
+                                return Err(WasmError::LimitExceeded {
+                                    limit: "function parameter count",
+                                    found: func_ty.params().len(),
+                                    max: STRICT_MAX_PARAMS,
+                                });
+                            }
+                            if func_ty.results().len() > STRICT_MAX_RESULTS {
+                                return Err(WasmError::LimitExceeded {
+                                    limit: "function result count",
+                                    found: func_ty.results().len(),
+                                    max: STRICT_MAX_RESULTS,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             Payload::ImportSection(reader) => {
                 for import in reader {
                     let import = import.map_err(|err| WasmError::InvalidModule {
@@ -212,6 +260,17 @@ fn prescan_module(bytes: &[u8], policy: &WasmPolicy) -> Result<PreScan, WasmErro
                                 .to_owned(),
                         });
                     }
+                    match import.ty {
+                        TypeRef::Func(_) => total_functions += 1,
+                        TypeRef::Table(_) => total_tables += 1,
+                        TypeRef::Memory(_) => total_memories += 1,
+                        TypeRef::Global(_) => total_globals += 1,
+                        TypeRef::Tag(_) => {}
+                    }
+                    let name_bytes = import.module.len().saturating_add(import.name.len()) as u64;
+                    init_fuel = init_fuel
+                        .saturating_add(1)
+                        .saturating_add(name_bytes / INIT_FUEL_BYTES_PER_UNIT);
                     imports.push(ImportDecl {
                         module: import.module.to_owned(),
                         name: import.name.to_owned(),
@@ -230,6 +289,9 @@ fn prescan_module(bytes: &[u8], policy: &WasmPolicy) -> Result<PreScan, WasmErro
                     let export = export.map_err(|err| WasmError::InvalidModule {
                         message: err.to_string(),
                     })?;
+                    init_fuel = init_fuel
+                        .saturating_add(1)
+                        .saturating_add(export.name.len() as u64 / INIT_FUEL_BYTES_PER_UNIT);
                     exports.push(ExportDecl {
                         name: export.name.to_owned(),
                     });
@@ -248,9 +310,27 @@ fn prescan_module(bytes: &[u8], policy: &WasmPolicy) -> Result<PreScan, WasmErro
                 });
             }
             Payload::FunctionSection(reader) => {
-                init_fuel = init_fuel.saturating_add(u64::from(reader.count()));
+                let count = reader.count();
+                total_functions = total_functions.saturating_add(count as usize);
+                defined_functions = defined_functions.saturating_add(u64::from(count));
+                if total_functions > STRICT_MAX_FUNCTIONS {
+                    return Err(WasmError::LimitExceeded {
+                        limit: "function count",
+                        found: total_functions,
+                        max: STRICT_MAX_FUNCTIONS,
+                    });
+                }
+                init_fuel = init_fuel.saturating_add(u64::from(count));
             }
             Payload::MemorySection(reader) => {
+                total_memories = total_memories.saturating_add(reader.count() as usize);
+                if total_memories > STRICT_MAX_MEMORIES {
+                    return Err(WasmError::LimitExceeded {
+                        limit: "memory count",
+                        found: total_memories,
+                        max: STRICT_MAX_MEMORIES,
+                    });
+                }
                 for mem in reader {
                     let mem = mem.map_err(|err| WasmError::InvalidModule {
                         message: err.to_string(),
@@ -260,6 +340,14 @@ fn prescan_module(bytes: &[u8], policy: &WasmPolicy) -> Result<PreScan, WasmErro
                 }
             }
             Payload::TableSection(reader) => {
+                total_tables = total_tables.saturating_add(reader.count() as usize);
+                if total_tables > STRICT_MAX_TABLES {
+                    return Err(WasmError::LimitExceeded {
+                        limit: "table count",
+                        found: total_tables,
+                        max: STRICT_MAX_TABLES,
+                    });
+                }
                 for table in reader {
                     let table = table.map_err(|err| WasmError::InvalidModule {
                         message: err.to_string(),
@@ -269,9 +357,26 @@ fn prescan_module(bytes: &[u8], policy: &WasmPolicy) -> Result<PreScan, WasmErro
                 }
             }
             Payload::GlobalSection(reader) => {
-                init_fuel = init_fuel.saturating_add(u64::from(reader.count()));
+                let count = reader.count();
+                total_globals = total_globals.saturating_add(count as usize);
+                if total_globals > STRICT_MAX_GLOBALS {
+                    return Err(WasmError::LimitExceeded {
+                        limit: "global count",
+                        found: total_globals,
+                        max: STRICT_MAX_GLOBALS,
+                    });
+                }
+                init_fuel = init_fuel.saturating_add(u64::from(count));
             }
             Payload::DataSection(reader) => {
+                let count = reader.count() as usize;
+                if count > STRICT_MAX_DATA_SEGMENTS {
+                    return Err(WasmError::LimitExceeded {
+                        limit: "data segment count",
+                        found: count,
+                        max: STRICT_MAX_DATA_SEGMENTS,
+                    });
+                }
                 for seg in reader {
                     let seg = seg.map_err(|err| WasmError::InvalidModule {
                         message: err.to_string(),
@@ -282,6 +387,14 @@ fn prescan_module(bytes: &[u8], policy: &WasmPolicy) -> Result<PreScan, WasmErro
                 }
             }
             Payload::ElementSection(reader) => {
+                let count = reader.count() as usize;
+                if count > STRICT_MAX_ELEMENT_SEGMENTS {
+                    return Err(WasmError::LimitExceeded {
+                        limit: "element segment count",
+                        found: count,
+                        max: STRICT_MAX_ELEMENT_SEGMENTS,
+                    });
+                }
                 for elem in reader {
                     let elem = elem.map_err(|err| WasmError::InvalidModule {
                         message: err.to_string(),
@@ -294,7 +407,50 @@ fn prescan_module(bytes: &[u8], policy: &WasmPolicy) -> Result<PreScan, WasmErro
                     init_fuel = init_fuel.saturating_add(cost);
                 }
             }
+            Payload::CodeSectionEntry(body) => {
+                code_body_bytes = code_body_bytes.saturating_add(body.range().len() as u64);
+            }
             _ => {}
+        }
+    }
+
+    if total_globals > STRICT_MAX_GLOBALS {
+        return Err(WasmError::LimitExceeded {
+            limit: "global count",
+            found: total_globals,
+            max: STRICT_MAX_GLOBALS,
+        });
+    }
+    if total_functions > STRICT_MAX_FUNCTIONS {
+        return Err(WasmError::LimitExceeded {
+            limit: "function count",
+            found: total_functions,
+            max: STRICT_MAX_FUNCTIONS,
+        });
+    }
+    if total_tables > STRICT_MAX_TABLES {
+        return Err(WasmError::LimitExceeded {
+            limit: "table count",
+            found: total_tables,
+            max: STRICT_MAX_TABLES,
+        });
+    }
+    if total_memories > STRICT_MAX_MEMORIES {
+        return Err(WasmError::LimitExceeded {
+            limit: "memory count",
+            found: total_memories,
+            max: STRICT_MAX_MEMORIES,
+        });
+    }
+    if code_body_bytes >= STRICT_MIN_AVG_BYTES_THRESHOLD && defined_functions > 0 {
+        let avg = code_body_bytes / defined_functions;
+        if avg < STRICT_MIN_AVG_BYTES_PER_FN {
+            return Err(WasmError::InvalidModule {
+                message: format!(
+                    "average function body size ({avg} bytes) is below strict minimum of \
+                     {STRICT_MIN_AVG_BYTES_PER_FN} bytes"
+                ),
+            });
         }
     }
 

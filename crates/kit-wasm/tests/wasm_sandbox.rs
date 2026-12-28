@@ -816,3 +816,49 @@ fn trap_on_grow_failure_traps_limit_denials_but_preserves_out_of_fuel() {
         "expected OutOfFuel, got {oof:?}"
     );
 }
+
+#[test]
+fn long_export_names_charge_init_fuel_and_strict_limits_reject_in_prescan() {
+    // 1. Twenty distinct 8 KiB export names (~160 KiB total) must charge
+    //    proportional init fuel (~2,580 units) and fail under tiny instantiation_fuel.
+    let exports: String = (0..20)
+        .map(|i| format!(r#"(export "e{i:02}_{}" (func $f))"#, "x".repeat(8192)))
+        .collect();
+    let src = format!("(module (func $f) {exports})");
+    let wasm = wat_bytes(&src);
+    let engine = WasmEngine::new(WasmPolicy::default()).unwrap();
+    let module = engine.compile(id("long-exports"), 1, &wasm).unwrap();
+    assert!(
+        module.init_fuel() >= 2500,
+        "20 * 8 KiB export names must charge proportional init fuel, got {}",
+        module.init_fuel()
+    );
+    let linker = HostLinker::<()>::new(&engine);
+    let err = WasmInstance::instantiate(
+        &engine,
+        &module,
+        &linker,
+        CapabilitySet::new(),
+        WasmLimits {
+            instantiation_fuel: 100,
+            ..WasmLimits::default()
+        },
+        (),
+    )
+    .err()
+    .expect("tiny instantiation_fuel must reject large export tables");
+    assert_eq!(err, WasmError::OutOfFuel { fuel_used: 100 });
+
+    // 2. Module with 1,001 globals is rejected in pre-scan with LimitExceeded
+    //    BEFORE reaching wasmi's append-only engine code map.
+    let globals: String = (0..1001).map(|_| "(global i32 (i32.const 0))").collect();
+    let too_many_globals = wat_bytes(&format!("(module (func $f) {globals})"));
+    assert!(matches!(
+        engine.compile(id("many-globals"), 1, &too_many_globals),
+        Err(WasmError::LimitExceeded {
+            limit: "global count",
+            found: 1001,
+            max: 1000,
+        })
+    ));
+}

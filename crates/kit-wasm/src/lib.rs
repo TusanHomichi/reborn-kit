@@ -11,7 +11,7 @@
 //!   [`WasmPolicy::allow_floats`]).
 //! - **Bounded resources**: fuel metering on both instantiation and calls,
 //!   mandatory non-zero host-call fuel costs, linear memory and table limits via
-//!   `StoreLimits`, stack/recursion limits, and per-call host I/O byte caps.
+//!   a custom `ResourceLimiter`, stack/recursion limits, and per-call host I/O byte caps.
 //! - **Authoritative pack identity & capabilities**: every host callback receives
 //!   a [`HostCaller`] carrying the owning [`PackId`](kit_pack::manifest::PackId),
 //!   load-order layer, and granted [`CapabilitySet`](kit_runtime::CapabilitySet).
