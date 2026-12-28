@@ -1,0 +1,21 @@
+[package]
+name = "kit-runtime"
+description = "Deterministic 5-phase mod hook registry, replaceable subsystem providers, and capability-gated command buffers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kit-pack.workspace = true
+kit-state.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+kit-diag.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

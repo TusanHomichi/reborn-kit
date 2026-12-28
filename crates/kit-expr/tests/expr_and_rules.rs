@@ -854,3 +854,54 @@ fn sum_loop_count_enforces_exact_u32_max_boundary_without_truncation() {
         }
     ));
 }
+
+#[test]
+fn expr_runner_binds_program_and_rejects_steps_after_terminal_state() {
+    use kit_expr::{ExprRunner, ExprStep, NoHost};
+    use std::sync::Arc;
+
+    let sig = Signature::new(ValTy::Int);
+    let prog = Arc::new(
+        compile(
+            "1 + 2 + 3",
+            &sig,
+            &HostRegistry::new(),
+            &CompileLimits::default(),
+        )
+        .unwrap(),
+    );
+    let budget = EvalBudget::default();
+    let mut runner = ExprRunner::new(Arc::clone(&prog), &[], budget).unwrap();
+
+    // Defer mid-expression, then finish, then step again after Done.
+    let mut host = NoHost;
+    assert_eq!(runner.step(&mut host, budget, 10, 2), ExprStep::Deferred(2));
+    assert_eq!(
+        runner.step(&mut host, budget, 10, 10),
+        ExprStep::Done(Val::Int(6), 3)
+    );
+    assert_eq!(
+        runner.step(&mut host, budget, 10, 10),
+        ExprStep::Err(EvalError::AlreadyFinished, 0)
+    );
+
+    // Stepping after an error also reports AlreadyFinished without panicking.
+    let div0 = Arc::new(
+        compile(
+            "1 / 0",
+            &sig,
+            &HostRegistry::new(),
+            &CompileLimits::default(),
+        )
+        .unwrap(),
+    );
+    let mut err_runner = ExprRunner::new(div0, &[], budget).unwrap();
+    assert_eq!(
+        err_runner.step(&mut host, budget, 10, 10),
+        ExprStep::Err(EvalError::DivisionByZero, 3)
+    );
+    assert_eq!(
+        err_runner.step(&mut host, budget, 10, 10),
+        ExprStep::Err(EvalError::AlreadyFinished, 0)
+    );
+}

@@ -178,6 +178,9 @@ pub enum EvalError {
         /// Configured maximum byte length.
         limit: usize,
     },
+    /// A resumable [`crate::ExprRunner`] was stepped after already reaching a
+    /// terminal `Done` or `Err` state.
+    AlreadyFinished,
 }
 
 impl fmt::Display for EvalError {
@@ -206,6 +209,9 @@ impl fmt::Display for EvalError {
             Self::StackOverflow => f.write_str("evaluation stack overflow"),
             Self::StringTooLong { len, limit } => {
                 write!(f, "string length {len} exceeds limit of {limit} bytes")
+            }
+            Self::AlreadyFinished => {
+                f.write_str("resumable expression runner has already finished")
             }
         }
     }

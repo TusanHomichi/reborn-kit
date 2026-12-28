@@ -56,13 +56,13 @@ impl HostEnv for NoHost {
 /// are never cloned across slot loads or rule-table predicates, and host-owned
 /// strings clone in O(1).
 #[derive(Debug, Clone)]
-enum VmStr<'a> {
+pub(crate) enum VmStr<'a> {
     Borrowed(&'a str),
     Owned(Arc<str>),
 }
 
 impl VmStr<'_> {
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::Borrowed(s) => s,
             Self::Owned(s) => s,
@@ -71,7 +71,7 @@ impl VmStr<'_> {
 }
 
 #[derive(Debug, Clone)]
-enum VmVal<'a> {
+pub(crate) enum VmVal<'a> {
     Int(i64),
     Bool(bool),
     Str(VmStr<'a>),
@@ -180,9 +180,25 @@ pub fn eval_with_host(
     host: &mut dyn HostEnv,
     budget: EvalBudget,
 ) -> Result<Val, EvalError> {
-    validate_inputs(&program.signature.params, inputs, budget)?;
+    eval_with_host_counted(program, inputs, host, budget).0
+}
+
+/// Evaluates a compiled [`Program`] with `host` and returns `(result, steps_used)`
+/// on **both** success and failure so embedding runtimes (such as `kit-script`)
+/// can always charge exact expression execution cost against a shared per-tick
+/// budget.
+pub fn eval_with_host_counted(
+    program: &Program,
+    inputs: &[Val],
+    host: &mut dyn HostEnv,
+    budget: EvalBudget,
+) -> (Result<Val, EvalError>, u32) {
+    if let Err(err) = validate_inputs(&program.signature.params, inputs, budget) {
+        return (Err(err), 0);
+    }
     let mut steps = 0u32;
-    eval_with_host_validated(program, inputs, host, budget, &mut steps)
+    let res = eval_with_host_validated(program, inputs, host, budget, &mut steps);
+    (res, steps)
 }
 
 fn charge_steps(steps: &mut u32, cost: u32, limit: u32) -> Result<(), EvalError> {
@@ -409,7 +425,7 @@ pub(crate) fn eval_with_host_validated<'a>(
     Ok(result)
 }
 
-fn eval_binary<'a>(
+pub(crate) fn eval_binary<'a>(
     op: BinaryOp,
     lhs: VmVal<'a>,
     rhs: VmVal<'a>,
@@ -493,7 +509,7 @@ fn validate_shift(shift: i64, width: i64) -> Result<u32, EvalError> {
     Ok(shift as u32)
 }
 
-fn eval_builtin(builtin: Builtin, stack: &mut Vec<VmVal<'_>>) -> Result<i64, EvalError> {
+pub(crate) fn eval_builtin(builtin: Builtin, stack: &mut Vec<VmVal<'_>>) -> Result<i64, EvalError> {
     let pop_int =
         |s: &mut Vec<VmVal<'_>>| s.pop().and_then(|v| v.as_int()).expect("typechecked int");
     match builtin {
@@ -579,7 +595,7 @@ fn eval_builtin(builtin: Builtin, stack: &mut Vec<VmVal<'_>>) -> Result<i64, Eva
     }
 }
 
-fn eval_table(points: &[(i64, i64)], x: i64, interpolate: bool) -> i64 {
+pub(crate) fn eval_table(points: &[(i64, i64)], x: i64, interpolate: bool) -> i64 {
     debug_assert!(!points.is_empty());
     if x <= points[0].0 {
         return points[0].1;
