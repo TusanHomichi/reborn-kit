@@ -1,6 +1,4 @@
-# Nix build results.
-result
-result-*
+# Local environment cache.
 .direnv/
 
 # Machine-local agent notes.

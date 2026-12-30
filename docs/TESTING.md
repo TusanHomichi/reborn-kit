@@ -212,19 +212,47 @@ decoder, including the first sample on the next pass. Run
 `cargo test --manifest-path shell/Cargo.toml -p kit-audio --all-features`
 to include the optional FLAC decoder.
 
-Nix checks the [desktop workspace](../shell/Cargo.toml) separately with
-the same Rust toolchain. The `shell-test-kit-bevy-host` check runs
-`kit-bevy-host`'s ordinary suite and then the opt-in display tests on Mesa
-software Vulkan in the same build, while `shell-test-kit-audio` runs `kit-audio`'s
-suite separately. It selects the `display` integration test by name and needs no
-display server or user cache. The portable crates and the desktop workspace each
-have their own lockfile and licence allowlist.
+### Desktop and software Vulkan tests
 
-Run the GPU checks with the pinned Mesa driver and an isolated cache on
-Linux.
+[CI](../.github/workflows/ci.yml) checks the [desktop workspace](../shell/Cargo.toml)
+separately. It uses the same Rust toolchain as the portable crates and has its
+own lockfile and license allowlist. On Linux, install pkg-config, development
+files for ALSA, XKB, udev and Wayland, a Vulkan loader and Mesa Lavapipe.
+The CI workflow lists the Ubuntu packages.
+
+Run the ordinary tests from the repository root, including the optional
+audio features. The second command runs the opt-in display tests headlessly
+with a temporary cache. If the loader is outside the system search path, add
+the directory containing `libvulkan.so.1` to `LD_LIBRARY_PATH` for the tests.
+For a nonstandard driver installation, set `VK_DRIVER_FILES` to the absolute
+path of its `lvp_icd*.json` first.
 
 ```sh
-nix build --no-link -L ".#checks.$(nix eval --impure --raw --expr builtins.currentSystem).shell-test-kit-bevy-host"
+cargo test --manifest-path shell/Cargo.toml --workspace --all-features --locked
+(
+  set -eu
+  lvp=
+  for candidate in "${VK_DRIVER_FILES:-}" "${VK_ICD_FILENAMES:-}" \
+      /etc/vulkan/icd.d/lvp_icd*.json /usr/local/share/vulkan/icd.d/lvp_icd*.json \
+      /usr/share/vulkan/icd.d/lvp_icd*.json; do
+    case "$candidate" in
+      */lvp_icd*.json)
+        if [ -f "$candidate" ] && [ -r "$candidate" ]; then
+          lvp=$candidate
+          break
+        fi
+        ;;
+    esac
+  done
+  : "${lvp:?Set VK_DRIVER_FILES to the Mesa Lavapipe lvp_icd manifest}"
+  export VK_DRIVER_FILES="$lvp" VK_ICD_FILENAMES="$lvp"
+  unset DISPLAY WAYLAND_DISPLAY WGPU_ADAPTER_NAME WGPU_ADAPTER_NAME_SECONDARY
+  XDG_RUNTIME_DIR=$(mktemp -d)
+  trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+  export XDG_RUNTIME_DIR XDG_CACHE_HOME="$XDG_RUNTIME_DIR/cache"
+  cargo test --manifest-path shell/Cargo.toml --locked -p kit-bevy-host \
+    --test display -- --ignored --test-threads=1
+)
 ```
 
 The [display tests](../shell/crates/kit-bevy-host/tests/display.rs)
