@@ -2,8 +2,8 @@
 //! offscreen display, fixed-tick input, adapter attestation, and RGB24 readback
 //! API using a minimal synthetic caller.
 //!
-//! Run explicitly under lavapipe (for example via Nix with `VK_DRIVER_FILES`
-//! pointing at `lvp_icd.x86_64.json` and `cargo test --test display -- --ignored`).
+//! Run with Mesa Lavapipe and an isolated cache as described in
+//! docs/TESTING.md under “Desktop and software Vulkan tests”.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
